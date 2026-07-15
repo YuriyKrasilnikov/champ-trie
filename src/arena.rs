@@ -1,24 +1,27 @@
-//! Arena-backed storage (single-threaded).
+//! Contiguous arena-backed storage.
 
-use safe_bump::{Arena, Idx};
+use safe_bump::{Arena, Block, Idx};
 
 use crate::node::{Entry, Node};
+use crate::ops::trace::TraceCounters;
 use crate::store::{ChampStore, StoreCheckpoint};
 
-/// Single-threaded storage backend using three [`Arena`]s.
+/// Storage backend using three [`Arena`]s.
 pub struct ChampArena<K, V> {
     nodes: Arena<Node<K, V>>,
     entries: Arena<Entry<K, V>>,
     children: Arena<Idx<Node<K, V>>>,
+    tracer: TraceCounters,
 }
 
 impl<K, V> ChampArena<K, V> {
     /// Creates an empty store.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             nodes: Arena::new(),
             entries: Arena::new(),
             children: Arena::new(),
+            tracer: TraceCounters::new(),
         }
     }
 }
@@ -31,6 +34,11 @@ impl<K, V> Default for ChampArena<K, V> {
 
 impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     fn alloc_node(&mut self, node: Node<K, V>) -> Idx<Node<K, V>> {
+        assert!(
+            node.layout_is_valid(),
+            "CHAMP node bitmaps and allocation blocks disagree"
+        );
+        self.tracer.alloc_node();
         self.nodes.alloc(node)
     }
 
@@ -38,11 +46,12 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.nodes.get(idx)
     }
 
-    fn alloc_entries(
-        &mut self,
-        iter: impl IntoIterator<Item = Entry<K, V>>,
-    ) -> Option<Idx<Entry<K, V>>> {
-        self.entries.alloc_extend(iter)
+    fn alloc_entries(&mut self, iter: impl IntoIterator<Item = Entry<K, V>>) -> Block<Entry<K, V>> {
+        let result = self.entries.alloc_block(iter);
+        if !result.is_empty() {
+            self.tracer.alloc_entry_block();
+        }
+        result
     }
 
     fn get_entry(&self, idx: Idx<Entry<K, V>>) -> &Entry<K, V> {
@@ -52,8 +61,12 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     fn alloc_children(
         &mut self,
         iter: impl IntoIterator<Item = Idx<Node<K, V>>>,
-    ) -> Option<Idx<Idx<Node<K, V>>>> {
-        self.children.alloc_extend(iter)
+    ) -> Block<Idx<Node<K, V>>> {
+        let result = self.children.alloc_block(iter);
+        if !result.is_empty() {
+            self.tracer.alloc_child_block();
+        }
+        result
     }
 
     fn get_child(&self, idx: Idx<Idx<Node<K, V>>>) -> &Idx<Node<K, V>> {
@@ -76,5 +89,13 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
 
     fn arena_len(&self) -> (usize, usize, usize) {
         (self.nodes.len(), self.entries.len(), self.children.len())
+    }
+
+    fn tracer(&self) -> &TraceCounters {
+        &self.tracer
+    }
+
+    fn tracer_mut(&mut self) -> &mut TraceCounters {
+        &mut self.tracer
     }
 }

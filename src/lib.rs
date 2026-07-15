@@ -1,14 +1,18 @@
-//! Persistent hash map based on CHAMP.
+//! Rewindable hash map based on CHAMP.
 //!
 //! CHAMP (Compressed Hash-Array Mapped Prefix-tree) is a refined HAMT that
-//! guarantees **canonical form**: the same set of key-value pairs always
-//! produces the same trie structure, regardless of insertion order.
+//! keeps a canonical trie shape for hash-distinguished entries. True full-hash
+//! collision nodes are structurally canonical modulo collision-entry order.
 //!
 //! # Key properties
 //!
-//! - **Canonical form**: same contents = same structure
-//! - **O(1) structural equality**: via incrementally maintained `AdHash`
-//! - **COW structural sharing**: cheap copy, mutate-on-write
+//! - **Canonical CHAMP shape**: same contents = same structure modulo
+//!   full-hash collision-entry order
+//! - **O(1) content fingerprint**: via incrementally maintained `AdHash`
+//!   (non-adversarial setting; see `adhash` module docs for the boundary)
+//! - **Rewindable arena storage**: internal COW path-copy plus O(1)
+//!   checkpoint / O(k) rollback. This is not multi-version persistence:
+//!   the map holds a single live version and no cheap `Clone` (yet)
 //! - **Zero `unsafe`**: enforced by `#![forbid(unsafe_code)]`
 //!
 //! # References
@@ -19,19 +23,22 @@
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-#![allow(clippy::module_name_repetitions)]
+#![expect(
+    clippy::module_name_repetitions,
+    reason = "public types deliberately repeat their module name for clarity in the flattened API"
+)]
 
 use std::fmt;
+use std::sync::Arc;
 
 use safe_bump::Idx;
 
 pub mod adhash;
 pub mod iter;
-pub mod node;
-pub mod store;
+mod node;
+mod store;
 
 mod arena;
-mod arena_sync;
 mod map;
 mod map_sync;
 mod ops;
@@ -42,30 +49,38 @@ mod tests;
 pub use map::ChampMap;
 pub use map_sync::ChampMapSync;
 
-/// Saved map state for rollback.
-///
-/// Created by [`ChampMap::checkpoint`] or [`ChampMapSync::checkpoint`].
-/// Restoring via `rollback` discards all changes made after the checkpoint.
-pub struct ChampCheckpoint<K, V> {
-    /// Three-arena store checkpoint.
-    pub store: store::StoreCheckpoint<K, V>,
-    /// Root node index at checkpoint time.
-    pub root: Option<Idx<node::Node<K, V>>>,
-    /// Entry count at checkpoint time.
-    pub size: usize,
-    /// `AdHash` at checkpoint time.
-    pub adhash: u64,
+#[derive(Debug)]
+pub(crate) struct CheckpointEpoch;
+
+pub(crate) fn new_checkpoint_epoch() -> Arc<CheckpointEpoch> {
+    Arc::new(CheckpointEpoch)
 }
 
-// ChampCheckpoint contains only indices and primitives — no actual K/V data.
+/// Saved map state for rollback.
+///
+/// Created by [`ChampMap::checkpoint`]. The operation is also available on
+/// [`ChampMapSync`] through its
+/// transparent compatibility dereference. Restoring via `rollback` discards
+/// all changes made after the checkpoint.
+pub struct ChampCheckpoint<K, V> {
+    store: store::StoreCheckpoint<K, V>,
+    root: Option<Idx<node::Node<K, V>>>,
+    size: usize,
+    adhash: u64,
+    epoch: Arc<CheckpointEpoch>,
+}
 
 impl<K, V> Clone for ChampCheckpoint<K, V> {
     fn clone(&self) -> Self {
-        *self
+        Self {
+            store: self.store,
+            root: self.root,
+            size: self.size,
+            adhash: self.adhash,
+            epoch: Arc::clone(&self.epoch),
+        }
     }
 }
-
-impl<K, V> Copy for ChampCheckpoint<K, V> {}
 
 impl<K, V> fmt::Debug for ChampCheckpoint<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -13,7 +13,7 @@ pub struct Iter<'a, K, V> {
 
 impl<'a, K, V> Iter<'a, K, V> {
     /// Creates an iterator by collecting all live entries via DFS.
-    pub fn new<S: ChampStore<K, V>>(store: &'a S, root: Option<Idx<Node<K, V>>>) -> Self {
+    pub(crate) fn new<S: ChampStore<K, V>>(store: &'a S, root: Option<Idx<Node<K, V>>>) -> Self {
         let mut entries = Vec::new();
         if let Some(idx) = root {
             collect(store, idx, &mut entries);
@@ -42,6 +42,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 }
 
 impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
+impl<K, V> std::iter::FusedIterator for Iter<'_, K, V> {}
 
 /// DFS collect all `(&K, &V)` from the subtree rooted at `node_idx`.
 fn collect<'a, K, V, S: ChampStore<K, V>>(
@@ -53,30 +54,28 @@ fn collect<'a, K, V, S: ChampStore<K, V>>(
         Node::Inner {
             data_map,
             node_map,
-            data_start,
-            children_start,
+            data,
+            children,
             ..
         } => {
-            let data_len = data_map.count_ones() as usize;
-            let children_len = node_map.count_ones() as usize;
+            let data_len = usize::try_from(data_map.count_ones())
+                .expect("a 32-bit population count is at most 32 and fits usize");
+            let children_len = usize::try_from(node_map.count_ones())
+                .expect("a 32-bit population count is at most 32 and fits usize");
 
             for i in 0..data_len {
-                let e: &'a Entry<K, V> = store.get_entry(node::offset(data_start, i));
+                let e: &'a Entry<K, V> = store.get_entry(node::block_index(data, i));
                 out.push((&e.key, &e.value));
             }
 
             for i in 0..children_len {
-                let child = *store.get_child(node::offset(children_start, i));
+                let child = *store.get_child(node::block_index(children, i));
                 collect(store, child, out);
             }
         }
-        Node::Collision {
-            entries_start,
-            entries_len,
-            ..
-        } => {
-            for i in 0..usize::from(entries_len) {
-                let e: &'a Entry<K, V> = store.get_entry(node::offset(entries_start, i));
+        Node::Collision { entries, .. } => {
+            for i in 0..entries.len() {
+                let e: &'a Entry<K, V> = store.get_entry(node::block_index(entries, i));
                 out.push((&e.key, &e.value));
             }
         }

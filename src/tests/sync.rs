@@ -1,4 +1,51 @@
-use crate::ChampMapSync;
+use crate::{ChampMap, ChampMapSync};
+
+#[test]
+fn sync_facade_has_distinct_type_identity_but_one_implementation() {
+    trait FacadeIdentity {}
+
+    impl FacadeIdentity for ChampMap<u64, u64> {}
+    impl FacadeIdentity for ChampMapSync<u64, u64> {}
+
+    fn assert_identity<T: FacadeIdentity>() {}
+    assert_identity::<ChampMap<u64, u64>>();
+    assert_identity::<ChampMapSync<u64, u64>>();
+
+    assert_eq!(
+        std::mem::size_of::<ChampMap<u64, u64>>(),
+        std::mem::size_of::<ChampMapSync<u64, u64>>(),
+        "the transparent compatibility facade must add no storage"
+    );
+    assert_eq!(
+        std::mem::align_of::<ChampMap<u64, u64>>(),
+        std::mem::align_of::<ChampMapSync<u64, u64>>(),
+        "the transparent compatibility facade must preserve alignment"
+    );
+
+    let single = format!("{:?}", ChampMap::<u64, u64>::new());
+    let sync = format!("{:?}", ChampMapSync::<u64, u64>::new());
+    assert!(single.starts_with("ChampMap "));
+    assert!(sync.starts_with("ChampMapSync "));
+}
+
+#[test]
+fn sync_static_and_trait_adapter_surface_matches_the_core() {
+    let new = ChampMapSync::<u64, u64>::new();
+    let default = ChampMapSync::<u64, u64>::default();
+    assert!(new.is_empty() && default.is_empty());
+
+    let built = ChampMapSync::build_from_iter([(1_u64, 10_u64), (2, 20)]);
+    assert_eq!(built.get(&1), Some(&10));
+
+    let empty: ChampMapSync<u64, u64> = std::iter::empty().collect();
+    assert!(empty.is_empty());
+
+    let mut collected: ChampMapSync<u64, u64> = [(3, 30), (5, 50)].into_iter().collect();
+    collected.extend([(4, 40)]);
+    assert_eq!(collected[&3], 30);
+    assert_eq!((&collected).into_iter().count(), 3);
+    assert!(format!("{collected:?}").starts_with("ChampMapSync "));
+}
 
 #[test]
 fn sync_empty() {
@@ -52,6 +99,22 @@ fn sync_checkpoint_rollback() {
     assert_eq!(map.len(), 1);
     assert_eq!(map.get(&1), Some(&10));
     assert_eq!(map.get(&2), None);
+}
+
+#[test]
+fn sync_checkpoint_coexists_with_shared_readers() {
+    let mut map = ChampMapSync::new();
+    map.insert(1, 10);
+
+    std::thread::scope(|scope| {
+        let shared = &map;
+        scope.spawn(move || {
+            assert_eq!(shared.get(&1), Some(&10));
+        });
+        scope.spawn(move || {
+            let _ = shared.checkpoint();
+        });
+    });
 }
 
 #[test]

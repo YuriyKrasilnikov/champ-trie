@@ -1,0 +1,606 @@
+//! Batch extension operation with shared COW path-copy.
+
+use std::hash::Hash;
+
+use safe_bump::{Block, Idx};
+
+use crate::adhash;
+use crate::node::{self, Entry, Node};
+use crate::ops::bulk;
+use crate::ops::tree_builder::{self, PreparedEntry, PreparedEntryIndex};
+use crate::store::ChampStore;
+
+/// Outcome of applying a batch to an optional CHAMP root.
+pub struct BatchExtendOutcome<K, V> {
+    /// New root after the batch, or the old root when unchanged.
+    pub root: Option<Idx<Node<K, V>>>,
+    /// Number of keys added by the batch.
+    pub added: usize,
+    /// Wrapping `AdHash` delta to add to the map.
+    pub adhash_delta: u64,
+    /// Whether the map root and `AdHash` should be updated.
+    pub changed: bool,
+}
+
+/// Outcome of merging a non-empty batch into an existing subtree.
+pub struct BatchMergeOutcome<K, V> {
+    /// New root of the modified subtree.
+    pub node: Idx<Node<K, V>>,
+    /// Number of keys added inside this subtree.
+    pub added: usize,
+    /// Wrapping `AdHash` delta for this subtree.
+    pub adhash_delta: u64,
+}
+
+/// One inline slot of the node being rebuilt.
+///
+/// Unaffected entries remain arena indices until the operation knows that
+/// some inline slot actually changed.  This matters beyond allocation cost:
+/// cloning an unrelated user value may panic or run observable `Clone`/`Drop`
+/// code even when the old entry block can be reused unchanged.
+enum PendingInlineEntry<K, V> {
+    Reuse(Idx<Entry<K, V>>),
+    Owned(Entry<K, V>),
+}
+
+/// Field copy of an inner node taken before one-pass batch rebuilding.
+struct InnerParts<K, V> {
+    data_map: u32,
+    node_map: u32,
+    data: Block<Entry<K, V>>,
+    children: Block<Idx<Node<K, V>>>,
+    adhash: u64,
+}
+
+impl<K, V> Clone for InnerParts<K, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V> Copy for InnerParts<K, V> {}
+
+/// Output accumulated while the 32 fragment buckets are visited once.
+struct MergeAccumulator<K, V> {
+    data_map: u32,
+    node_map: u32,
+    inline_entries: Vec<PendingInlineEntry<K, V>>,
+    children: Vec<Idx<Node<K, V>>>,
+    data_changed: bool,
+    children_changed: bool,
+    added: usize,
+    adhash_delta: u64,
+}
+
+impl<K, V> MergeAccumulator<K, V> {
+    const fn new() -> Self {
+        Self {
+            data_map: 0,
+            node_map: 0,
+            inline_entries: Vec::new(),
+            children: Vec::new(),
+            data_changed: false,
+            children_changed: false,
+            added: 0,
+            adhash_delta: 0,
+        }
+    }
+}
+
+/// Applies a batch of inserts/overwrites to an optional CHAMP root.
+pub fn batch_extend_root<K, V, S, I>(
+    store: &mut S,
+    root: Option<Idx<Node<K, V>>>,
+    iter: I,
+) -> BatchExtendOutcome<K, V>
+where
+    K: Hash + Eq + Clone,
+    V: Hash + Clone,
+    S: ChampStore<K, V>,
+    I: IntoIterator<Item = (K, V)>,
+{
+    if root.is_none() {
+        let outcome = bulk::build_root(store, iter);
+        return BatchExtendOutcome {
+            root: outcome.root,
+            added: outcome.size,
+            adhash_delta: outcome.adhash,
+            changed: outcome.root.is_some(),
+        };
+    }
+
+    let entries = collect_batch(store, iter);
+    if entries.is_empty() {
+        return BatchExtendOutcome {
+            root,
+            added: 0,
+            adhash_delta: 0,
+            changed: false,
+        };
+    }
+
+    let old_root = root.expect("checked above");
+    let outcome = merge_node(store, old_root, entries, 0);
+    BatchExtendOutcome {
+        root: Some(outcome.node),
+        added: outcome.added,
+        adhash_delta: outcome.adhash_delta,
+        changed: true,
+    }
+}
+
+fn collect_batch<K, V, S, I>(store: &mut S, iter: I) -> Vec<PreparedEntry<K, V>>
+where
+    K: Hash + Eq + Clone,
+    V: Hash + Clone,
+    S: ChampStore<K, V>,
+    I: IntoIterator<Item = (K, V)>,
+{
+    let mut entries: Vec<PreparedEntry<K, V>> = Vec::new();
+    let mut index_by_key = PreparedEntryIndex::new();
+    let mut input_len = 0_usize;
+
+    for (key, value) in iter {
+        input_len += 1;
+        let key_hashes = adhash::observe_key(&key);
+        let value_fingerprint = adhash::value_fingerprint(&value);
+        let contribution = adhash::entry_adhash(key_hashes.fingerprint, value_fingerprint);
+        {
+            let t = store.tracer_mut();
+            t.hash_key();
+            t.hash_value();
+            t.create_entry();
+        }
+
+        if let Some(idx) = index_by_key.find(&entries, key_hashes.route_hash, &key) {
+            let old = &mut entries[idx];
+            old.key = key;
+            old.value = value;
+            old.contribution = contribution;
+        } else {
+            let index = entries.len();
+            entries.push(PreparedEntry {
+                route_hash: key_hashes.route_hash,
+                key,
+                value,
+                contribution,
+            });
+            index_by_key.record(key_hashes.route_hash, index);
+        }
+    }
+
+    if input_len > 0 {
+        store.tracer_mut().batch_dedup();
+    }
+
+    entries
+}
+
+fn merge_node<K, V, S>(
+    store: &mut S,
+    node_idx: Idx<Node<K, V>>,
+    entries: Vec<PreparedEntry<K, V>>,
+    shift: u32,
+) -> BatchMergeOutcome<K, V>
+where
+    K: Hash + Eq + Clone,
+    V: Hash + Clone,
+    S: ChampStore<K, V>,
+{
+    debug_assert!(!entries.is_empty());
+    store.tracer_mut().visit_node();
+    let node = *store.get_node(node_idx);
+    match node {
+        Node::Inner {
+            data_map,
+            node_map,
+            data,
+            children,
+            adhash,
+        } => merge_inner(
+            store,
+            InnerParts {
+                data_map,
+                node_map,
+                data,
+                children,
+                adhash,
+            },
+            entries,
+            shift,
+        ),
+        Node::Collision {
+            route_hash,
+            entries: old_entries,
+            adhash,
+        } => merge_collision(store, route_hash, old_entries, adhash, entries),
+    }
+}
+
+fn merge_inner<K, V, S>(
+    store: &mut S,
+    parts: InnerParts<K, V>,
+    entries: Vec<PreparedEntry<K, V>>,
+    shift: u32,
+) -> BatchMergeOutcome<K, V>
+where
+    K: Hash + Eq + Clone,
+    V: Hash + Clone,
+    S: ChampStore<K, V>,
+{
+    debug_assert_eq!(
+        parts.data.len(),
+        usize::try_from(parts.data_map.count_ones()).expect("bitmap popcount fits usize"),
+        "data bitmap/block mismatch"
+    );
+    debug_assert_eq!(
+        parts.children.len(),
+        usize::try_from(parts.node_map.count_ones()).expect("bitmap popcount fits usize"),
+        "node bitmap/block mismatch"
+    );
+    store.tracer_mut().group_by_path();
+    let mut buckets: [Vec<PreparedEntry<K, V>>; 32] = std::array::from_fn(|_| Vec::new());
+    for entry in entries {
+        let frag = usize::try_from(node::fragment(entry.route_hash, shift))
+            .expect("a 5-bit trie fragment is at most 31 and fits usize");
+        buckets[frag].push(entry);
+    }
+
+    let mut merged = MergeAccumulator::new();
+    for (frag, bucket_ref) in buckets.iter_mut().enumerate() {
+        let bucket = std::mem::take(bucket_ref);
+        let frag = u32::try_from(frag).expect("fragment bucket index <= 31");
+        let bit = node::mask(frag);
+        merge_fragment(store, parts, &mut merged, bucket, bit, shift);
+    }
+
+    let MergeAccumulator {
+        data_map,
+        node_map,
+        inline_entries,
+        children,
+        data_changed,
+        children_changed,
+        added,
+        adhash_delta,
+    } = merged;
+    let new_data = if data_changed {
+        store.tracer_mut().copy_entry_block();
+        let materialized: Vec<_> = inline_entries
+            .into_iter()
+            .map(|entry| match entry {
+                PendingInlineEntry::Reuse(idx) => clone_entry(store, idx),
+                PendingInlineEntry::Owned(entry) => entry,
+            })
+            .collect();
+        store.alloc_entries(materialized)
+    } else {
+        parts.data
+    };
+    let new_children = if children_changed {
+        store.tracer_mut().copy_child_block();
+        store.alloc_children(children)
+    } else {
+        parts.children
+    };
+
+    {
+        let t = store.tracer_mut();
+        t.copy_node();
+        t.create_inner_node();
+    }
+    debug_assert!(
+        data_map & node_map == 0,
+        "inner node bitmaps must be disjoint (data_map & node_map == 0)"
+    );
+    let node = store.alloc_node(Node::Inner {
+        data_map,
+        node_map,
+        data: new_data,
+        children: new_children,
+        adhash: parts.adhash.wrapping_add(adhash_delta),
+    });
+
+    BatchMergeOutcome {
+        node,
+        added,
+        adhash_delta,
+    }
+}
+
+/// Folds one fragment bucket into the pending inner-node rebuild.
+fn merge_fragment<K, V, S>(
+    store: &mut S,
+    parts: InnerParts<K, V>,
+    merged: &mut MergeAccumulator<K, V>,
+    bucket: Vec<PreparedEntry<K, V>>,
+    bit: u32,
+    shift: u32,
+) where
+    K: Hash + Eq + Clone,
+    V: Hash + Clone,
+    S: ChampStore<K, V>,
+{
+    let has_inline = parts.data_map & bit != 0;
+    let has_child = parts.node_map & bit != 0;
+    match (has_inline, has_child, bucket.is_empty()) {
+        (false, false, true) => {}
+        (true, false, true) => {
+            let pos = node::index(parts.data_map, bit);
+            merged.data_map = node::with_disjoint_bit(merged.data_map, bit);
+            merged
+                .inline_entries
+                .push(PendingInlineEntry::Reuse(node::block_index(
+                    parts.data, pos,
+                )));
+        }
+        (false, true, true) => {
+            let pos = node::index(parts.node_map, bit);
+            let child = *store.get_child(node::block_index(parts.children, pos));
+            {
+                let t = store.tracer_mut();
+                t.read_child();
+                t.reuse_unaffected_child();
+            }
+            merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
+            merged.children.push(child);
+        }
+        (false, false, false) => merge_empty_position(store, merged, bucket, bit, shift),
+        (true, false, false) => merge_inline_position(store, parts, merged, bucket, bit, shift),
+        (false, true, false) => merge_child_position(store, parts, merged, bucket, bit, shift),
+        _ => unreachable!("data_map and node_map are disjoint"),
+    }
+}
+
+/// Adds a non-empty batch bucket at a previously unoccupied fragment.
+fn merge_empty_position<K, V, S>(
+    store: &mut S,
+    merged: &mut MergeAccumulator<K, V>,
+    mut bucket: Vec<PreparedEntry<K, V>>,
+    bit: u32,
+    shift: u32,
+) where
+    S: ChampStore<K, V>,
+{
+    if bucket.len() == 1 {
+        let entry = bucket.pop().expect("single bucket entry");
+        merged.adhash_delta = merged.adhash_delta.wrapping_add(entry.contribution);
+        merged.added += 1;
+        merged.data_changed = true;
+        merged.data_map = node::with_disjoint_bit(merged.data_map, bit);
+        merged
+            .inline_entries
+            .push(PendingInlineEntry::Owned(entry.into_entry()));
+    } else {
+        let new_entry_count = bucket.len();
+        store.tracer_mut().rebuild_subtree();
+        let child = tree_builder::build_prepared_node(store, bucket, node::next_shift(shift));
+        merged.adhash_delta = merged.adhash_delta.wrapping_add(child.adhash);
+        merged.added += new_entry_count;
+        merged.children_changed = true;
+        merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
+        merged.children.push(child.node);
+    }
+}
+
+/// Merges a non-empty batch bucket with one existing inline entry.
+fn merge_inline_position<K, V, S>(
+    store: &mut S,
+    parts: InnerParts<K, V>,
+    merged: &mut MergeAccumulator<K, V>,
+    bucket: Vec<PreparedEntry<K, V>>,
+    bit: u32,
+    shift: u32,
+) where
+    K: Hash + Eq + Clone,
+    V: Hash + Clone,
+    S: ChampStore<K, V>,
+{
+    let pos = node::index(parts.data_map, bit);
+    let old_entry_idx = node::block_index(parts.data, pos);
+    store.tracer_mut().read_entry();
+    let old_contribution = store.get_entry(old_entry_idx).contribution;
+    let inline = merge_inline_bucket(store, old_entry_idx, bucket);
+    merged.adhash_delta = merged.adhash_delta.wrapping_add(inline.adhash_delta);
+    merged.added += inline.added;
+    merged.data_changed = true;
+
+    if let Some(entry) = inline.inline_entry {
+        merged.data_map = node::with_disjoint_bit(merged.data_map, bit);
+        merged.inline_entries.push(PendingInlineEntry::Owned(entry));
+    } else {
+        let entries = inline.child_entries.expect("child entries");
+        store.tracer_mut().rebuild_subtree();
+        let child = tree_builder::build_prepared_node(store, entries, node::next_shift(shift));
+        debug_assert_eq!(
+            child.adhash.wrapping_sub(old_contribution),
+            inline.adhash_delta
+        );
+        merged.children_changed = true;
+        merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
+        merged.children.push(child.node);
+    }
+}
+
+/// Recursively merges a non-empty batch bucket into one existing child.
+fn merge_child_position<K, V, S>(
+    store: &mut S,
+    parts: InnerParts<K, V>,
+    merged: &mut MergeAccumulator<K, V>,
+    bucket: Vec<PreparedEntry<K, V>>,
+    bit: u32,
+    shift: u32,
+) where
+    K: Hash + Eq + Clone,
+    V: Hash + Clone,
+    S: ChampStore<K, V>,
+{
+    let pos = node::index(parts.node_map, bit);
+    let old_child = *store.get_child(node::block_index(parts.children, pos));
+    store.tracer_mut().read_child();
+    let outcome = merge_node(store, old_child, bucket, node::next_shift(shift));
+    merged.adhash_delta = merged.adhash_delta.wrapping_add(outcome.adhash_delta);
+    merged.added += outcome.added;
+    merged.children_changed = true;
+    merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
+    merged.children.push(outcome.node);
+}
+
+struct InlineMerge<K, V> {
+    inline_entry: Option<Entry<K, V>>,
+    child_entries: Option<Vec<PreparedEntry<K, V>>>,
+    added: usize,
+    adhash_delta: u64,
+}
+
+fn merge_inline_bucket<K, V, S>(
+    store: &mut S,
+    old_entry_idx: Idx<Entry<K, V>>,
+    bucket: Vec<PreparedEntry<K, V>>,
+) -> InlineMerge<K, V>
+where
+    K: Eq + Clone,
+    V: Clone,
+    S: ChampStore<K, V>,
+{
+    let old_contribution = store.get_entry(old_entry_idx).contribution;
+    let mut overwrite = None;
+    let mut new_entries = Vec::new();
+
+    for entry in bucket {
+        let matches_old = {
+            let old_entry = store.get_entry(old_entry_idx);
+            entry.route_hash == old_entry.route_hash && entry.key == old_entry.key
+        };
+        store.tracer_mut().compare_key();
+        if matches_old {
+            overwrite = Some(entry);
+        } else {
+            new_entries.push(entry);
+        }
+    }
+
+    if new_entries.is_empty() {
+        let entry = overwrite.expect("non-empty bucket");
+        return InlineMerge {
+            adhash_delta: entry.contribution.wrapping_sub(old_contribution),
+            inline_entry: Some(entry.into_entry()),
+            child_entries: None,
+            added: 0,
+        };
+    }
+
+    let added = new_entries.len();
+    let old_prepared = overwrite.unwrap_or_else(|| {
+        let old_entry = store.get_entry(old_entry_idx);
+        PreparedEntry {
+            route_hash: old_entry.route_hash,
+            key: old_entry.key.clone(),
+            value: old_entry.value.clone(),
+            contribution: old_contribution,
+        }
+    });
+    let mut child_entries = Vec::with_capacity(added + 1);
+    child_entries.push(old_prepared);
+    child_entries.extend(new_entries);
+    let child_adhash = child_entries
+        .iter()
+        .fold(0_u64, |sum, entry| sum.wrapping_add(entry.contribution));
+
+    InlineMerge {
+        inline_entry: None,
+        child_entries: Some(child_entries),
+        added,
+        adhash_delta: child_adhash.wrapping_sub(old_contribution),
+    }
+}
+
+fn merge_collision<K, V, S>(
+    store: &mut S,
+    node_hash: u64,
+    old_entries: Block<Entry<K, V>>,
+    adhash: u64,
+    incoming: Vec<PreparedEntry<K, V>>,
+) -> BatchMergeOutcome<K, V>
+where
+    K: Eq + Clone,
+    V: Hash + Clone,
+    S: ChampStore<K, V>,
+{
+    debug_assert!(incoming.iter().all(|entry| entry.route_hash == node_hash));
+    let len = old_entries.len();
+    let mut pending: Vec<Option<PreparedEntry<K, V>>> = incoming.into_iter().map(Some).collect();
+    let mut merged = Vec::with_capacity(len + pending.len());
+    let mut added = 0_usize;
+    let mut adhash_delta = 0_u64;
+
+    for i in 0..len {
+        let old_entry_idx = node::block_index(old_entries, i);
+        let old_contribution = store.get_entry(old_entry_idx).contribution;
+        store.tracer_mut().read_entry();
+        let mut replacement = None;
+        for (idx, entry) in pending.iter_mut().enumerate() {
+            let Some(candidate) = entry.as_ref() else {
+                continue;
+            };
+            let matches_old = {
+                let old_entry = store.get_entry(old_entry_idx);
+                candidate.route_hash == old_entry.route_hash && candidate.key == old_entry.key
+            };
+            store.tracer_mut().compare_key();
+            if matches_old {
+                replacement = Some(idx);
+                break;
+            }
+        }
+
+        if let Some(idx) = replacement {
+            let entry = pending[idx].take().expect("replacement entry");
+            adhash_delta =
+                adhash_delta.wrapping_add(entry.contribution.wrapping_sub(old_contribution));
+            merged.push(entry.into_entry());
+        } else {
+            merged.push(clone_entry(store, old_entry_idx));
+        }
+    }
+
+    for entry in pending.into_iter().flatten() {
+        adhash_delta = adhash_delta.wrapping_add(entry.contribution);
+        added += 1;
+        merged.push(entry.into_entry());
+    }
+
+    let _serialized_len =
+        u32::try_from(merged.len()).expect("collision node length exceeds u32 capacity");
+    let entries = store.alloc_entries(merged);
+    {
+        let t = store.tracer_mut();
+        t.copy_entry_block();
+        t.copy_node();
+        t.create_collision_node();
+    }
+    let node = store.alloc_node(Node::Collision {
+        route_hash: node_hash,
+        entries,
+        adhash: adhash.wrapping_add(adhash_delta),
+    });
+
+    BatchMergeOutcome {
+        node,
+        added,
+        adhash_delta,
+    }
+}
+
+fn clone_entry<K: Clone, V: Clone, S: ChampStore<K, V>>(
+    store: &S,
+    idx: Idx<Entry<K, V>>,
+) -> Entry<K, V> {
+    let entry = store.get_entry(idx);
+    Entry {
+        route_hash: entry.route_hash,
+        key: entry.key.clone(),
+        value: entry.value.clone(),
+        contribution: entry.contribution,
+    }
+}

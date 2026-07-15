@@ -1,143 +1,176 @@
-//! Non-functional requirement tests: asymptotic complexity, memory, COW sharing.
+//! Deterministic non-functional witnesses: routed work, memory and COW sharing.
 //!
-//! These tests verify quantitative properties of the CHAMP trie:
-//! - O(log₃₂ n) get/insert/remove
-//! - O(n) total memory
-//! - O(D) allocations per COW mutation
-//! - O(1) checkpoint/rollback
-//! - O(n) iteration
+//! Wall-clock ratios do not prove asymptotic complexity and are unstable under
+//! scheduler and cache interference. These tests therefore assert structural
+//! events from the exact production traversal instead:
+//! - collision-free lookup visits at most the 13 inner hash levels;
+//! - insert/remove trace work is bounded by the fixed route depth;
+//! - a true full-hash collision bucket contributes an explicit linear `c` term;
+//! - total arena storage is linear on the representative build family;
+//! - one COW mutation allocates `O(d)` items;
+//! - checkpointing leaves every arena cursor unchanged;
+//! - iteration yields every live entry exactly once.
+//!
+//! Here `d <= 13` for the 64-bit/5-bit route and `c` is the number of keys in
+//! the selected full-hash collision bucket. The implementation contract is
+//! therefore `O(d + c)`, not an unconditional `O(log n)` claim.
 
-use std::hint::black_box;
-use std::time::Instant;
+use std::hash::{Hash, Hasher};
 
-/// Measures wall-clock time of a closure in nanoseconds.
-fn measure_ns<F: FnMut()>(mut f: F) -> u64 {
-    let start = Instant::now();
-    f();
-    start.elapsed().as_nanos() as u64
+use crate::ops::get::LookupWork;
+use crate::ops::trace::TraceCounters;
+use crate::{ChampMap, ChampMapSync};
+
+fn inner_level_bound() -> u64 {
+    u64::from(crate::node::MAX_SHIFT / crate::node::BITS_PER_LEVEL + 1)
 }
 
-/// Runs `f` multiple times and returns median time in nanoseconds.
-fn median_ns<F: FnMut()>(iterations: u32, mut f: F) -> u64 {
-    let mut times: Vec<u64> = (0..iterations).map(|_| measure_ns(&mut f)).collect();
-    times.sort_unstable();
-    times[times.len() / 2]
+fn routed_node_bound() -> u64 {
+    inner_level_bound()
+        .checked_add(1)
+        .expect("one collision-node level fits u64")
+}
+
+fn assert_collision_free_lookup_bound(work: LookupWork, context: &str) {
+    assert!(
+        work.visit_node <= inner_level_bound(),
+        "{context}: {} node visits exceed the 13-level route bound",
+        work.visit_node
+    );
+    assert!(
+        work.read_entry <= 1,
+        "{context}: a collision-free route read {} entries",
+        work.read_entry
+    );
+    assert!(
+        work.compare_key <= work.read_entry,
+        "{context}: key comparisons cannot exceed entry reads: {work:?}"
+    );
+    assert_eq!(
+        work.read_child.checked_add(1),
+        Some(work.visit_node),
+        "{context}: every non-root node visit must follow exactly one child read: {work:?}"
+    );
+}
+
+#[cfg(test)]
+fn assert_routed_mutation_bound(trace: &TraceCounters, operations: u64, context: &str) {
+    let event_bound = operations
+        .checked_mul(routed_node_bound())
+        .expect("test operation bound fits u64");
+    assert_eq!(
+        trace.hash_key, operations,
+        "{context}: every operation hashes its key exactly once"
+    );
+    assert!(
+        trace.visit_node <= event_bound,
+        "{context}: {} node visits exceed {event_bound}",
+        trace.visit_node
+    );
+    assert!(
+        trace.read_entry <= event_bound,
+        "{context}: {} entry reads exceed {event_bound}",
+        trace.read_entry
+    );
+    assert!(
+        trace.read_child <= event_bound,
+        "{context}: {} child reads exceed {event_bound}",
+        trace.read_child
+    );
+    assert!(
+        trace.compare_key <= event_bound,
+        "{context}: {} key comparisons exceed {event_bound}",
+        trace.compare_key
+    );
+}
+
+fn scaled_per_entry(total: usize, n: u64) -> u128 {
+    u128::try_from(total).expect("arena item count fits u128") * 1_000 / u128::from(n)
 }
 
 macro_rules! nfr_tests {
-    ($mod_name:ident, $map_type:ty, iter_bound = $iter_bound:expr) => {
+    ($mod_name:ident, $map_type:ty) => {
         mod $mod_name {
             use super::*;
 
-            // =================================================================
-            // Asymptotic: O(log₃₂ n) operations
-            // =================================================================
+            // =============================================================
+            // Routed operations: O(d + c), d <= 13
+            // =============================================================
 
-            /// get time grows sublinearly with map size.
-            ///
-            /// log₃₂(1_000) ≈ 2.0, log₃₂(100_000) ≈ 3.3
-            /// So 100x more entries should yield < 2x slower gets.
-            /// We use 5x headroom for CI noise.
+            /// The exact production lookup stays inside the fixed route depth
+            /// when the representative map has no full-hash collision node.
             #[test]
-            fn get_sublinear() {
-                let small = build_map::<$map_type>(1_000);
-                let large = build_map::<$map_type>(100_000);
+            fn lookup_work_is_hash_depth_bounded() {
+                for &n in &[1_000_u64, 100_000] {
+                    let map = build_map::<$map_type>(n);
+                    assert!(
+                        !map.has_full_hash_collision(),
+                        "the collision-free premise must be witnessed for n={n}"
+                    );
 
-                let t_small = median_ns(11, || {
-                    for i in 0_u64..1_000 {
-                        black_box(small.get(&i));
+                    for key in 0_u64..1_000 {
+                        let (value, work) = map.get_with_lookup_work(&key);
+                        assert_eq!(value.copied(), Some(key), "missing key {key} at n={n}");
+                        assert_eq!(work.read_entry, 1, "found key must read one entry");
+                        assert_eq!(work.compare_key, 1, "found key must compare once");
+                        assert_collision_free_lookup_bound(
+                            work,
+                            &format!("present key {key}, n={n}"),
+                        );
                     }
-                });
-                let t_large = median_ns(11, || {
-                    for i in 0_u64..1_000 {
-                        black_box(large.get(&i));
-                    }
-                });
 
-                let ratio = t_large as f64 / t_small as f64;
-                assert!(
-                    ratio < 5.0,
-                    "get ratio {ratio:.2}x exceeds 5x bound (small={t_small}ns, large={t_large}ns)"
-                );
+                    let missing = n
+                        .checked_add(1_000_000)
+                        .expect("test key range fits u64");
+                    let (value, work) = map.get_with_lookup_work(&missing);
+                    assert!(value.is_none());
+                    assert_collision_free_lookup_bound(work, &format!("missing key, n={n}"));
+                }
             }
 
-            /// insert time grows sublinearly with map size.
-            ///
-            /// Uses checkpoint/rollback to isolate mutation measurement
-            /// from O(n) map construction.
+            /// A large collision-free base does not make insert traversal
+            /// exceed one fixed hash route per operation.
+            #[cfg(test)]
             #[test]
-            fn insert_sublinear() {
-                let mut small = build_map::<$map_type>(1_000);
-                let cp_small = small.checkpoint();
-                let t_small = median_ns(11, || {
-                    for i in 1_000_u64..2_000 {
-                        small.insert(i, i);
-                    }
-                    black_box(&small);
-                    small.rollback(cp_small);
-                });
+            fn insert_work_is_hash_depth_bounded() {
+                const OPERATIONS: u64 = 1_000;
+                let mut map = build_map::<$map_type>(100_000);
+                assert!(!map.has_full_hash_collision());
+                map.tracer_mut().reset();
 
-                let mut large = build_map::<$map_type>(100_000);
-                let cp_large = large.checkpoint();
-                let t_large = median_ns(11, || {
-                    for i in 100_000_u64..101_000 {
-                        large.insert(i, i);
-                    }
-                    black_box(&large);
-                    large.rollback(cp_large);
-                });
+                for key in 100_000_u64..101_000 {
+                    assert!(map.insert(key, key).is_none());
+                }
 
-                let ratio = t_large as f64 / t_small as f64;
-                assert!(
-                    ratio < 5.0,
-                    "insert ratio {ratio:.2}x exceeds 5x bound (small={t_small}ns, large={t_large}ns)"
-                );
+                assert!(!map.has_full_hash_collision());
+                assert_routed_mutation_bound(map.tracer(), OPERATIONS, "insert");
+                assert_eq!(map.tracer().hash_value, OPERATIONS);
             }
 
-            /// remove time grows sublinearly with map size.
-            ///
-            /// Uses checkpoint/rollback to isolate mutation measurement.
+            /// A large collision-free base does not make remove traversal
+            /// exceed one fixed hash route per operation.
+            #[cfg(test)]
             #[test]
-            fn remove_sublinear() {
-                let mut small = build_map::<$map_type>(2_000);
-                let cp_small = small.checkpoint();
-                let t_small = median_ns(11, || {
-                    for i in 0_u64..1_000 {
-                        small.remove(&i);
-                    }
-                    black_box(&small);
-                    small.rollback(cp_small);
-                });
+            fn remove_work_is_hash_depth_bounded() {
+                const OPERATIONS: u64 = 1_000;
+                let mut map = build_map::<$map_type>(101_000);
+                assert!(!map.has_full_hash_collision());
+                map.tracer_mut().reset();
 
-                let mut large = build_map::<$map_type>(101_000);
-                let cp_large = large.checkpoint();
-                let t_large = median_ns(11, || {
-                    for i in 0_u64..1_000 {
-                        large.remove(&i);
-                    }
-                    black_box(&large);
-                    large.rollback(cp_large);
-                });
+                for key in 0_u64..OPERATIONS {
+                    assert_eq!(map.remove(&key), Some(key));
+                }
 
-                let ratio = t_large as f64 / t_small as f64;
-                assert!(
-                    ratio < 5.0,
-                    "remove ratio {ratio:.2}x exceeds 5x bound (small={t_small}ns, large={t_large}ns)"
-                );
+                assert!(!map.has_full_hash_collision());
+                assert_routed_mutation_bound(map.tracer(), OPERATIONS, "remove");
+                assert_eq!(map.tracer().hash_value, 0);
             }
 
-            // =================================================================
-            // Memory: O(n) total arena size
-            // =================================================================
+            // =============================================================
+            // Memory: O(n) total arena size on the build family
+            // =============================================================
 
             /// Total arena allocations grow linearly with entry count.
-            ///
-            /// For a CHAMP trie with n entries:
-            /// - entries arena: exactly n live entries (plus COW dead copies)
-            /// - nodes arena: O(n) nodes
-            /// - children arena: O(n) child pointers
-            ///
-            /// Total should be bounded by c*n for reasonable c.
             #[test]
             fn memory_linear() {
                 let sizes = [1_000_u64, 10_000, 50_000];
@@ -147,31 +180,26 @@ macro_rules! nfr_tests {
                     let map = build_map::<$map_type>(n);
                     let (nodes, entries, children) = map.arena_len();
                     let total = nodes + entries + children;
-                    let ratio = total as f64 / n as f64;
-                    ratios.push(ratio);
+                    ratios.push(scaled_per_entry(total, n));
                 }
 
-                // Ratios should be roughly constant (within 2x of each other).
-                let min = ratios.iter().copied().fold(f64::INFINITY, f64::min);
-                let max = ratios.iter().copied().fold(0.0_f64, f64::max);
+                let min = ratios.iter().copied().min().expect("sizes is nonempty");
+                let max = ratios.iter().copied().max().expect("sizes is nonempty");
                 assert!(
-                    max / min < 2.0,
-                    "memory ratio not constant: ratios={ratios:?} (min={min:.2}, max={max:.2})"
+                    max < min.saturating_mul(2),
+                    "memory ratio not constant: scaled ratios={ratios:?} (min={min}, max={max})"
                 );
             }
 
-            // =================================================================
-            // COW: O(D) allocations per single mutation
-            // =================================================================
+            // =============================================================
+            // COW: O(d) allocations per single collision-free mutation
+            // =============================================================
 
-            /// Single insert allocates O(D) new nodes, not O(n).
-            ///
-            /// D = max depth = 13. Each insert path-copies at most D nodes,
-            /// plus 1 entry, plus up to D children pointers.
-            /// Total delta should be bounded by a small constant.
+            /// Single insert allocates route-bounded storage, not `O(n)`.
             #[test]
             fn cow_single_insert() {
                 let mut map = build_map::<$map_type>(100_000);
+                assert!(!map.has_full_hash_collision());
                 let before = map.arena_len();
                 map.insert(999_999, 999_999);
                 let after = map.arena_len();
@@ -181,10 +209,6 @@ macro_rules! nfr_tests {
                 let delta_children = after.2 - before.2;
                 let total_delta = delta_nodes + delta_entries + delta_children;
 
-                // Max depth 13, so path-copy creates at most ~13 nodes,
-                // ~13 entry arrays, ~13 children arrays.
-                // With flattening, actual delta should be much less.
-                // Use generous bound of 200 total items.
                 assert!(
                     total_delta < 200,
                     "single insert allocated {total_delta} items \
@@ -192,10 +216,11 @@ macro_rules! nfr_tests {
                 );
             }
 
-            /// Single remove allocates O(D) new nodes, not O(n).
+            /// Single remove allocates route-bounded storage, not `O(n)`.
             #[test]
             fn cow_single_remove() {
                 let mut map = build_map::<$map_type>(100_000);
+                assert!(!map.has_full_hash_collision());
                 let before = map.arena_len();
                 map.remove(&50_000);
                 let after = map.arena_len();
@@ -212,110 +237,81 @@ macro_rules! nfr_tests {
                 );
             }
 
-            // =================================================================
-            // Checkpoint: O(1) time and space
-            // =================================================================
+            // =============================================================
+            // Checkpoint: fixed state projection, zero arena allocation
+            // =============================================================
 
-            /// Checkpoint creation time is constant regardless of map size.
+            /// Both checkpoint entry points preserve all arena cursors. The
+            /// traced entry point records exactly its one instrumentation event.
             #[test]
-            fn checkpoint_constant_time() {
-                let small = build_map::<$map_type>(1_000);
-                let large = build_map::<$map_type>(100_000);
+            fn checkpoint_has_constant_structural_work() {
+                for &n in &[0_u64, 1_000, 100_000] {
+                    let mut map = build_map::<$map_type>(n);
+                    let before = map.arena_len();
 
-                let t_small = median_ns(11, || {
-                    black_box(small.checkpoint());
-                });
-                let t_large = median_ns(11, || {
-                    black_box(large.checkpoint());
-                });
+                    let plain = map.checkpoint();
+                    assert_eq!(map.arena_len(), before, "plain checkpoint allocated at n={n}");
+                    assert!(map.has_live_checkpoints());
+                    drop(plain);
+                    assert!(!map.has_live_checkpoints());
 
-                // Both should be near-instant. Allow 10x for noise.
-                let ratio = if t_small == 0 { 1.0 } else { t_large as f64 / t_small as f64 };
-                assert!(
-                    ratio < 10.0,
-                    "checkpoint ratio {ratio:.2}x exceeds 10x (small={t_small}ns, large={t_large}ns)"
-                );
-            }
+                    map.tracer_mut().reset();
+                    let traced = map.checkpoint_traced();
+                    assert_eq!(map.arena_len(), before, "traced checkpoint allocated at n={n}");
+                    assert!(map.has_live_checkpoints());
 
-            /// Checkpoint is zero-allocation (arena sizes unchanged).
-            #[test]
-            fn checkpoint_zero_alloc() {
-                let map = build_map::<$map_type>(10_000);
-                let before = map.arena_len();
-                let _cp = map.checkpoint();
-                let after = map.arena_len();
-                assert_eq!(before, after, "checkpoint should not allocate");
-            }
-
-            // =================================================================
-            // Iter: O(n) time
-            // =================================================================
-
-            /// Iteration time scales linearly with entry count.
-            #[test]
-            fn iter_linear() {
-                let small = build_map::<$map_type>(10_000);
-                let large = build_map::<$map_type>(100_000);
-
-                let t_small = median_ns(11, || {
-                    let mut count = 0_u64;
-                    for (k, v) in small.iter() {
-                        count += black_box(*k) + black_box(*v);
-                    }
-                    black_box(count);
-                });
-                let t_large = median_ns(11, || {
-                    let mut count = 0_u64;
-                    for (k, v) in large.iter() {
-                        count += black_box(*k) + black_box(*v);
-                    }
-                    black_box(count);
-                });
-
-                // 10x entries → time should be ~10x in theory.
-                // Debug mode inflates the ratio: no inlining, bounds checks,
-                // cache pressure from larger working sets (1.6MB at 100K).
-                // SharedArena (chunked) adds OnceLock indirection on top.
-                // Bound catches O(n²) regression (would be 100x+), not exact linearity.
-                let bound: f64 = $iter_bound;
-                let ratio = t_large as f64 / t_small as f64;
-                assert!(
-                    ratio < bound,
-                    "iter ratio {ratio:.2}x exceeds {bound}x for 10x entries \
-                     (small={t_small}ns, large={t_large}ns)"
-                );
-                // Also verify it's not sublinear (at least 2x for 10x entries).
-                assert!(
-                    ratio > 2.0,
-                    "iter suspiciously fast: ratio {ratio:.2}x for 10x entries — \
-                     possible dead code elimination"
-                );
-            }
-
-            /// Iter yields exactly `len()` entries.
-            #[test]
-            fn iter_count_matches_len() {
-                for &n in &[0_u64, 1, 10, 100, 1_000, 10_000] {
-                    let map = build_map::<$map_type>(n);
+                    let mut expected = TraceCounters::new();
+                    expected.checkpoint_create();
                     assert_eq!(
-                        map.iter().count(),
-                        map.len(),
-                        "iter count != len for n={n}"
+                        *map.tracer(),
+                        expected,
+                        "checkpoint emitted non-constant executor work at n={n}"
                     );
+                    drop(traced);
+                    assert!(!map.has_live_checkpoints());
                 }
             }
 
-            // =================================================================
-            // Helper
-            // =================================================================
+            // =============================================================
+            // Iteration: exact O(n) output witness
+            // =============================================================
+
+            /// The eager DFS iterator yields each live entry exactly once and
+            /// its exact-size witness decreases by one per yielded entry.
+            #[test]
+            fn iteration_covers_every_entry_once() {
+                for &n in &[0_u64, 1, 10, 1_000, 10_000] {
+                    let map = build_map::<$map_type>(n);
+                    let expected_len = usize::try_from(n).expect("test size fits usize");
+                    let mut seen = vec![false; expected_len];
+                    let mut iter = map.iter();
+                    assert_eq!(iter.len(), expected_len);
+                    assert_eq!(iter.size_hint(), (expected_len, Some(expected_len)));
+
+                    let mut yielded = 0_usize;
+                    while let Some((key, value)) = iter.next() {
+                        let index = usize::try_from(*key).expect("test key fits usize");
+                        assert!(index < expected_len, "iterator yielded foreign key {key}");
+                        assert_eq!(*value, *key);
+                        assert!(!seen[index], "iterator yielded duplicate key {key}");
+                        seen[index] = true;
+                        yielded += 1;
+                        assert_eq!(iter.len(), expected_len - yielded);
+                    }
+
+                    assert_eq!(yielded, expected_len);
+                    assert!(seen.into_iter().all(|entry_seen| entry_seen));
+                    assert_eq!(iter.size_hint(), (0, Some(0)));
+                }
+            }
 
             fn build_map<M>(n: u64) -> M
             where
                 M: Default + MapInsert,
             {
                 let mut map = M::default();
-                for i in 0..n {
-                    map.map_insert(i, i);
+                for key in 0..n {
+                    map.map_insert(key, key);
                 }
                 map
             }
@@ -323,22 +319,68 @@ macro_rules! nfr_tests {
     };
 }
 
-/// Trait to abstract over insert for both map types.
+/// Trait used only to construct both facade types in the shared witnesses.
 trait MapInsert {
     fn map_insert(&mut self, key: u64, value: u64);
 }
 
-impl MapInsert for crate::ChampMap<u64, u64> {
+impl MapInsert for ChampMap<u64, u64> {
     fn map_insert(&mut self, key: u64, value: u64) {
         self.insert(key, value);
     }
 }
 
-impl MapInsert for crate::ChampMapSync<u64, u64> {
+impl MapInsert for ChampMapSync<u64, u64> {
     fn map_insert(&mut self, key: u64, value: u64) {
         self.insert(key, value);
     }
 }
 
-nfr_tests!(single, crate::ChampMap<u64, u64>, iter_bound = 60.0);
-nfr_tests!(sync, crate::ChampMapSync<u64, u64>, iter_bound = 60.0);
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FullCollisionKey(u32);
+
+impl Hash for FullCollisionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        0xC011_1DE5_u64.hash(state);
+    }
+}
+
+macro_rules! collision_lookup_case {
+    ($map_type:ty) => {{
+        const BUCKET_LEN: u32 = 256;
+        let mut map = <$map_type>::new();
+        for key in 0..BUCKET_LEN {
+            assert!(map.insert(FullCollisionKey(key), key).is_none());
+        }
+        assert!(map.has_full_hash_collision());
+
+        let (first, first_work) = map.get_with_lookup_work(&FullCollisionKey(0));
+        assert_eq!(first.copied(), Some(0));
+        assert_eq!(first_work.read_entry, 1);
+        assert_eq!(first_work.compare_key, 1);
+
+        let last_key = BUCKET_LEN - 1;
+        let (last, last_work) = map.get_with_lookup_work(&FullCollisionKey(last_key));
+        assert_eq!(last.copied(), Some(last_key));
+        assert_eq!(last_work.read_entry, u64::from(BUCKET_LEN));
+        assert_eq!(last_work.compare_key, u64::from(BUCKET_LEN));
+        assert_eq!(last_work.visit_node, routed_node_bound());
+
+        let (missing, missing_work) = map.get_with_lookup_work(&FullCollisionKey(BUCKET_LEN));
+        assert!(missing.is_none());
+        assert_eq!(missing_work.read_entry, u64::from(BUCKET_LEN));
+        assert_eq!(missing_work.compare_key, u64::from(BUCKET_LEN));
+        assert_eq!(missing_work.visit_node, routed_node_bound());
+    }};
+}
+
+/// Pins the `+ c` term so future documentation or tests cannot silently turn
+/// the collision-free route bound into a false worst-case `O(log n)` claim.
+#[test]
+fn full_hash_collision_lookup_has_explicit_linear_bucket_term() {
+    collision_lookup_case!(ChampMap<FullCollisionKey, u32>);
+    collision_lookup_case!(ChampMapSync<FullCollisionKey, u32>);
+}
+
+nfr_tests!(primary, ChampMap<u64, u64>);
+nfr_tests!(compatibility, ChampMapSync<u64, u64>);

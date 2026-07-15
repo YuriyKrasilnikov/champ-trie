@@ -1,6 +1,6 @@
 [package]
 name = "champ-trie"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Yuriy Krasilnikov <YuriyKrasilnikov@users.noreply.github.com>"]
 edition = "2024"
 rust-version = "1.93"
@@ -9,17 +9,62 @@ repository = "https://github.com/YuriyKrasilnikov/champ-trie"
 homepage = "https://github.com/YuriyKrasilnikov/champ-trie"
 documentation = "https://docs.rs/champ-trie"
 readme = "README.md"
-description = "Persistent hash map based on CHAMP — canonical form, O(1) structural equality via AdHash, COW structural sharing"
+include = [
+    "/src/**",
+    "/benches/**",
+    "/README.md",
+    "/LICENSE",
+    "/NOTICE",
+    "/Cargo.toml",
+]
+description = "Rewindable hash map based on CHAMP — canonical shape, O(1) content fingerprint via AdHash, arena-backed COW with checkpoint/rollback"
 categories = ["data-structures"]
-keywords = ["persistent", "hashmap", "champ", "canonical", "immutable"]
+keywords = ["hashmap", "champ", "canonical", "adhash", "arena"]
 
 [dependencies]
-safe-bump = "0.2.1"
+safe-bump = { version = "0.3.0", path = "../safe-bump" }
+
+[lib]
+bench = false
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+# Makes every `#[expect(...)]` self-cleaning: clippy fails the moment an
+# expectation stops being met, so a suppression cannot outlive its cause.
+unfulfilled_lint_expectations = "deny"
 
 [lints.clippy]
 all = "deny"
 pedantic = "deny"
 nursery = "deny"
+as_conversions = "deny"
+
+[dev-dependencies]
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "construction"
+harness = false
+
+[[bench]]
+name = "lookup"
+harness = false
+
+[[bench]]
+name = "mutation"
+harness = false
+
+[[bench]]
+name = "batch"
+harness = false
+
+[[bench]]
+name = "rollback"
+harness = false
+
+[[bench]]
+name = "collisions"
+harness = false
+
+[workspace]
+resolver = "3"

@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use crate::ChampMap;
+use crate::{ChampMap, ChampMapSync};
 
 /// A key type with a controllable hash value for testing hash collisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +83,7 @@ fn overwrite_in_collision() {
 
     let mut map = ChampMap::new();
     map.insert(k1.clone(), "old");
-    map.insert(k2.clone(), "val2");
+    map.insert(k2, "val2");
     map.insert(k1.clone(), "new");
 
     assert_eq!(map.len(), 2);
@@ -121,4 +122,101 @@ fn mixed_collisions_and_normal() {
     assert_eq!(map.get(&collide_a), Some(&"a"));
     assert_eq!(map.get(&collide_b), Some(&"b"));
     assert_eq!(map.get(&normal), Some(&"c"));
+}
+
+// ---------------------------------------------------------------------------
+// Wide collision buckets — one 64-bit hash, hundreds of distinct keys
+// ---------------------------------------------------------------------------
+
+/// Every key in a bucket shares this 64-bit hash.
+const WIDE_HASH: u64 = 0x00CD_0FF1_CE00_1234;
+
+/// Builds `n` distinct keys that all collide on [`WIDE_HASH`], paired with
+/// distinct values.
+fn wide_bucket(n: u32) -> Vec<(CollidingKey, u64)> {
+    (0..n)
+        .map(|i| {
+            let value = u64::from(i).wrapping_mul(31).wrapping_add(7);
+            (CollidingKey::new(i, WIDE_HASH), value)
+        })
+        .collect()
+}
+
+/// Asserts a CHAMP map's live contents equal a reference `HashMap` by length,
+/// per-key lookup and full-iteration multiset.
+macro_rules! assert_same_contents {
+    ($map:expr, $reference:expr) => {{
+        let map = &$map;
+        let reference: &HashMap<CollidingKey, u64> = &$reference;
+        assert_eq!(map.len(), reference.len(), "length mismatch");
+        for (key, value) in reference {
+            assert_eq!(map.get(key), Some(value), "get mismatch for id {}", key.id);
+        }
+        let collected: HashMap<CollidingKey, u64> = map
+            .iter()
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
+        assert_eq!(&collected, reference, "iteration multiset mismatch");
+    }};
+}
+
+/// Runs the differential collision-bucket suite for one map backend across
+/// every public write path and remove-half. `255` sat exactly at the old `u8` ceiling;
+/// `256` and `300` overflowed it and used to panic.
+macro_rules! wide_collision_differential {
+    ($name:ident, $map_ty:ty) => {
+        #[test]
+        fn $name() {
+            for &n in &[255_u32, 256, 300] {
+                let pairs = wide_bucket(n);
+                let reference: HashMap<CollidingKey, u64> = pairs.iter().cloned().collect();
+                assert_eq!(reference.len(), pairs.len(), "keys must stay distinct");
+
+                let mut insert_loop = <$map_ty>::new();
+                for (key, value) in &pairs {
+                    assert_eq!(insert_loop.insert(key.clone(), *value), None);
+                }
+                assert_same_contents!(insert_loop, reference);
+
+                assert_same_contents!(<$map_ty>::build_from_iter(pairs.clone()), reference);
+
+                let mut batched = <$map_ty>::new();
+                batched.batch_extend(pairs.clone());
+                assert_same_contents!(batched, reference);
+
+                let mut pruned = <$map_ty>::new();
+                for (key, value) in &pairs {
+                    pruned.insert(key.clone(), *value);
+                }
+                let mut surviving = reference.clone();
+                for (key, value) in &pairs {
+                    if key.id % 2 == 0 {
+                        assert_eq!(pruned.remove(key), Some(*value));
+                        surviving.remove(key);
+                    }
+                }
+                assert_same_contents!(pruned, surviving);
+            }
+        }
+    };
+}
+
+wide_collision_differential!(wide_collision_bucket_matches_hashmap, ChampMap<CollidingKey, u64>);
+wide_collision_differential!(
+    wide_collision_bucket_matches_hashmap_sync,
+    ChampMapSync<CollidingKey, u64>
+);
+
+/// Pin the 64-bit representation size of lineage-aware arena capabilities.
+///
+/// The old 40-byte node relied on forgeable word-sized base indices. A stamped
+/// index is two words and a bounded block is three; the resulting 72-byte node
+/// makes the memory tradeoff explicit. A future compact representation must
+/// update this regression together with the ABA and foreign-arena tests.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn node_size_accounts_for_capability_descriptors() {
+    assert_eq!(std::mem::size_of::<safe_bump::Idx<u8>>(), 16);
+    assert_eq!(std::mem::size_of::<safe_bump::Block<u8>>(), 24);
+    assert_eq!(std::mem::size_of::<crate::node::Node<u64, u64>>(), 72);
 }

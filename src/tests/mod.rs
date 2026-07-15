@@ -1,10 +1,16 @@
 mod adhash;
 mod basic;
+mod batch;
+mod bulk;
 mod canonical;
 mod collision;
 mod completeness;
 mod nfr;
+mod panic_safety;
 mod persistence;
+mod rebuild;
+mod remove_promotion;
 mod stress;
 mod sync;
+mod trace;
 mod traits;

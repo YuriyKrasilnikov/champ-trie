@@ -1,8 +1,10 @@
 //! Storage abstraction for CHAMP trie operations.
 
-use safe_bump::{Checkpoint, Idx};
+use safe_bump::{Block, Checkpoint, Idx};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::node::{Entry, Node};
+use crate::ops::trace::TraceCounters;
 
 /// Saved state of the three storage arenas.
 pub struct StoreCheckpoint<K, V> {
@@ -26,8 +28,9 @@ impl<K, V> Copy for StoreCheckpoint<K, V> {}
 
 /// Storage backend for CHAMP operations.
 ///
-/// Abstracts over [`Arena`](safe_bump::Arena) (single-thread) and
-/// [`SharedArena`](safe_bump::SharedArena) (multi-thread) backends.
+/// The storage contract exposes bounded allocation blocks instead of raw base
+/// indices. Every offset used by CHAMP operations must lie inside the
+/// allocation that produced it.
 pub trait ChampStore<K, V> {
     /// Allocates a single node, returning its index.
     fn alloc_node(&mut self, node: Node<K, V>) -> Idx<Node<K, V>>;
@@ -35,22 +38,17 @@ pub trait ChampStore<K, V> {
     /// Returns a reference to the node at `idx`.
     fn get_node(&self, idx: Idx<Node<K, V>>) -> &Node<K, V>;
 
-    /// Allocates a contiguous block of entries, returning the index of the
-    /// first one. Returns `None` if the iterator is empty.
-    fn alloc_entries(
-        &mut self,
-        iter: impl IntoIterator<Item = Entry<K, V>>,
-    ) -> Option<Idx<Entry<K, V>>>;
+    /// Allocates a contiguous block of entries.
+    fn alloc_entries(&mut self, iter: impl IntoIterator<Item = Entry<K, V>>) -> Block<Entry<K, V>>;
 
     /// Returns a reference to the entry at `idx`.
     fn get_entry(&self, idx: Idx<Entry<K, V>>) -> &Entry<K, V>;
 
-    /// Allocates a contiguous block of child node indices, returning the
-    /// index of the first one. Returns `None` if the iterator is empty.
+    /// Allocates a contiguous block of child node indices.
     fn alloc_children(
         &mut self,
         iter: impl IntoIterator<Item = Idx<Node<K, V>>>,
-    ) -> Option<Idx<Idx<Node<K, V>>>>;
+    ) -> Block<Idx<Node<K, V>>>;
 
     /// Returns a reference to the child index at `idx`.
     fn get_child(&self, idx: Idx<Idx<Node<K, V>>>) -> &Idx<Node<K, V>>;
@@ -66,4 +64,36 @@ pub trait ChampStore<K, V> {
     ///
     /// Includes dead COW copies — reflects true memory footprint.
     fn arena_len(&self) -> (usize, usize, usize);
+
+    /// Returns a shared reference to the operation counters.
+    fn tracer(&self) -> &TraceCounters;
+
+    /// Returns an exclusive reference to the operation counters.
+    fn tracer_mut(&mut self) -> &mut TraceCounters;
+}
+
+/// Runs one unpublished COW mutation and rewinds every arena allocation if
+/// user code or an internal invariant panics before the caller publishes the
+/// returned root.
+///
+/// Trace counters intentionally remain an audit of attempted work. If a user
+/// destructor itself panics during rollback, the logical map still points
+/// only into the pre-operation prefix, but cleanup may retain an unreachable
+/// suffix; that is the same explicitly documented boundary as public
+/// checkpoint rollback.
+pub fn rollback_allocations_on_unwind<K, V, S, R>(
+    store: &mut S,
+    operation: impl FnOnce(&mut S) -> R,
+) -> R
+where
+    S: ChampStore<K, V>,
+{
+    let checkpoint = store.checkpoint();
+    match catch_unwind(AssertUnwindSafe(|| operation(store))) {
+        Ok(result) => result,
+        Err(payload) => {
+            store.rollback(checkpoint);
+            resume_unwind(payload);
+        }
+    }
 }

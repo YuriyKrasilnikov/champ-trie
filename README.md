@@ -1,58 +1,71 @@
 # champ-trie
 
-Persistent hash map for Rust based on CHAMP (Compressed Hash-Array Mapped Prefix-tree).
+Rewindable hash map for Rust based on CHAMP (Compressed Hash-Array Mapped
+Prefix-tree).
 
-**Canonical form. O(1) structural equality. Arena-backed COW.**
+**Canonical CHAMP shape. O(1) content fingerprint. Arena-backed COW with
+checkpoint/rollback.**
+
+[![Benchmarks](https://github.com/YuriyKrasilnikov/champ-trie/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/YuriyKrasilnikov/champ-trie/actions/workflows/benchmarks.yml)
 
 ## Why champ-trie?
 
 | Feature | `champ-trie` | `im` | `rpds` | `hash-trie` |
 |---------|-------------|------|--------|-------------|
 | Algorithm | **CHAMP** | HAMT | HAMT | HAMT |
-| Canonical form | **yes** | no | no | no |
-| O(1) equality | **yes** (`AdHash`) | no (O(n)) | no (O(n)) | no |
+| Canonical form | **yes, modulo full-hash collision entry order** | no | no | no |
+| O(1) content fingerprint | **yes** (`AdHash`) | no | no | no |
 | Inline data in nodes | **yes** | no (leaf only) | no (leaf only) | no |
-| Structural sharing | **COW** | COW | COW | COW |
+| Multi-version persistence | no (single live version) | yes | yes | yes |
+| Checkpoint/rollback | **yes** | no | no | no |
 | Node ownership | **Arena** (sole owner) | `Arc<T>` | `Arc<T>` | `Arc<T>` |
 | `unsafe` in public API | **none** | yes | no | no |
-| Checkpoint/rollback | **yes** | no | no | no |
-| Thread-safe variant | **yes** (`ChampMapSync`) | yes (`Arc`) | yes (`Arc`) | yes (`Arc`) |
+| Shared-reader `Send`/`Sync` | **yes** (both facades, when `K`/`V` qualify) | yes (`Arc`) | yes (`Arc`) | yes (`Arc`) |
 
 Existing persistent map crates ([`im`](https://crates.io/crates/im),
 [`rpds`](https://crates.io/crates/rpds)) use classic HAMT. `champ-trie`
 implements the CHAMP algorithm (Steindorfer & Vinju, OOPSLA 2015), which
-provides three properties HAMT lacks:
+provides properties HAMT lacks:
 
-- **Canonical form**: same set of key-value pairs always produces the same
-  trie structure, regardless of insertion order. Classic HAMT does not
-  guarantee this — the structure depends on history.
-- **`AdHash`**: O(1) structural equality via incrementally maintained hash.
-  Mathematically a group homomorphism `(P_fin(K x V), triangle) -> (Z/2^64, +)`.
-  No need to traverse the entire trie for equality checks.
+- **Canonical form under a fixed route projection**: in one route-hash policy,
+  the same set of key-value pairs produces the same CHAMP shape modulo ordering
+  inside true full-hash collision nodes. Classic HAMT does not guarantee this —
+  the structure depends on history. The current policy uses deterministic
+  `DefaultHasher`; its algorithm is not a Rust stability guarantee, so the
+  shape is not a cross-toolchain persistence format.
+- **`AdHash`**: O(1) probabilistic content fingerprint via incrementally
+  maintained wrapping arithmetic. No traversal is required for fingerprint
+  comparison, and insert/remove update the value in constant time. It is
+  unkeyed and non-cryptographic; do not use it for trust decisions.
 - **Compact layout**: key-value pairs stored inline in interior nodes at the
-  shallowest unique level, reducing pointer chasing and improving cache
-  locality compared to HAMT's leaf-only storage.
+  shallowest unique level, reducing pointer chasing compared with HAMT's
+  leaf-only layout. Actual latency and memory use still depend on key/value
+  sizes, hashing, equality, cloning, dropping, allocator behavior and host
+  cache topology; benchmark your own workload.
+
+## What "rewindable" means (and what it does not)
+
+`champ-trie` holds **one live version** of the map. Interior mutation uses
+COW path-copy into an arena, and the arena cursor gives O(1) `checkpoint`
+plus O(k) `rollback` — speculative mutations that can be undone. There is
+no cheap `Clone` and no API for two coexisting versions; if you need
+multi-version persistence today, use `im`/`rpds`.
 
 ## Arena ownership — why not `Rc`/`Arc`?
 
-Persistent data structures require structural sharing: multiple versions of
-the map share interior nodes. The standard approach (`im`, `rpds`) uses
-`Arc<Node>` — reference counting with shared ownership.
+`champ-trie` uses [`safe-bump`](https://crates.io/crates/safe-bump) arenas.
+The arena is owned by the map — no manual arena management:
 
-`champ-trie` uses [`safe-bump`](https://crates.io/crates/safe-bump) arenas
-instead. The arena is owned by the map — no manual arena management:
-
-- **Sole ownership**: arena owns all nodes. No reference counting. No shared
-  ownership.
+- **Sole ownership**: arena owns all nodes. No reference counting.
 - **Bump allocation**: O(1) allocation. No per-node heap overhead.
 - **Checkpoint/rollback**: speculative mutations — allocate tentatively,
   validate invariants, then keep or discard.
 - **Batch deallocation**: drop the map to free everything at once. No
   cascading `Arc::drop` traversals.
 
-The tradeoff: dead nodes from COW operations remain in the arena until the
-map is dropped. Mitigated by checkpoint/rollback for speculative operations
-and by compaction for long-lived maps.
+The tradeoff: dead slots from COW operations remain in the arena until the
+map is dropped or explicitly compacted with `extend_rebuild_whole_map` (or
+when the application creates a fresh map from the live entries).
 
 ## Usage
 
@@ -61,15 +74,15 @@ use champ_trie::ChampMap;
 
 // Standard mutable API — arena managed internally
 let mut map = ChampMap::new();
-assert_eq!(map.insert("alice", 1), None);       // new key → None
+assert_eq!(map.insert("alice", 1), None);        // new key → None
 assert_eq!(map.insert("alice", 2), Some(1));     // update → old value
 assert_eq!(map.get(&"alice"), Some(&2));
 
-assert_eq!(map.remove(&"alice"), Some(2));        // removed → value
-assert_eq!(map.remove(&"alice"), None);            // missing → None
+assert_eq!(map.remove(&"alice"), Some(2));       // removed → value
+assert_eq!(map.remove(&"alice"), None);          // missing → None
 
-// O(1) equality via AdHash — canonical form guarantees
-// same contents → same adhash, regardless of insertion order
+// O(1) content fingerprint via AdHash — same contents produce the same
+// fingerprint, regardless of insertion order
 let mut a = ChampMap::new();
 a.insert("x", 1);
 a.insert("y", 2);
@@ -85,19 +98,122 @@ assert_eq!(a.len(), b.len());
 ```rust
 use champ_trie::ChampMapSync;
 
-// Thread-safe variant — same API, SharedArena backend
+// Transparent compatibility facade — one implementation and backend, but a
+// distinct Rust type identity for downstream trait coherence.
 let mut map = ChampMapSync::new();
-assert_eq!(map.insert("key", 42), None);  // Send + Sync, wait-free reads
+assert_eq!(map.insert("key", 42), None);  // Send + Sync
 ```
 
-## Choosing a backend
+### Bulk construction and extension
 
-| Type | Backend | Threading | Overhead |
-|------|---------|-----------|----------|
-| `ChampMap<K, V>` | `Arena<T>` | single-thread | zero |
-| `ChampMapSync<K, V>` | `SharedArena<T>` | `Send + Sync` | OnceLock per slot |
+Collecting an iterator builds the trie directly. Extending an existing map is
+a no-op for an empty iterator, inserts a single item directly, and uses the
+batch merge for two or more items. Duplicate keys and full-hash collisions are
+supported on every path; the last value for a duplicate key wins.
 
-Same algorithm, same guarantees. Choose by type.
+```rust
+use champ_trie::ChampMap;
+
+let mut map: ChampMap<_, _> = [(1, "one"), (2, "two")].into_iter().collect();
+map.extend([(2, "updated"), (3, "three")]);
+
+assert_eq!(map.get(&2), Some(&"updated"));
+assert_eq!(map.get(&3), Some(&"three"));
+```
+
+`build_from_iter` and `batch_extend` expose those bulk operations directly.
+`extend_rebuild_whole_map` is an explicit compaction operation: it rebuilds
+live contents in fresh storage and invalidates older checkpoints when a
+replacement actually occurs.
+
+## Benchmarks
+
+The repository contains Criterion benchmarks for the public workloads that
+distinguish the CHAMP implementation:
+
+- unique and duplicate-heavy construction, comparing direct bulk build,
+  repeated insertion, and `std::collections::HashMap`;
+- present and missing lookup, full iteration, and constant-time `AdHash`;
+- deterministic mixed insert/overwrite/remove traces;
+- the public `Extend` boundary at batches of one and two, larger batch merge,
+  repeated insertion, and explicit whole-map rebuild;
+- checkpoint creation and repeatable speculative extend/remove followed by
+  rollback;
+- construction and first/last/missing lookup under deliberate full-hash
+  collision buckets.
+
+Run the current v0.3 suite with:
+
+```console
+cargo bench --locked
+```
+
+A separate release harness compares the published v0.2.0 implementation with
+the current v0.3 source in one process on identical common-operation inputs:
+
+```console
+cargo bench --locked --manifest-path benchmarks/release-comparison/Cargo.toml
+```
+
+That cross-version harness covers ordinary and compatibility-facade construction,
+lookup, build-plus-disjoint-extend, existing-map disjoint and full-overlap
+updates, speculative rollback, and full-collision lookup. The end-to-end
+build-plus-extend group includes base construction in the timed region. The
+two update-only groups instead construct a fresh equivalent base outside each
+timed region and measure only `extend`; separating those projections prevents
+construction cost from being misattributed to mutation. The v0.3-only bulk
+APIs remain in the current suite, where each is compared with its real
+insert-loop or rebuild alternative instead of inventing a v0.2 API that never
+existed.
+
+Timing is accompanied by executable cross-version quality witnesses. They verify
+the v0.2 255-entry collision limit versus a live 256-entry v0.3 bucket, the
+transparent v0.3 compatibility facade, and transactional rejection of a
+checkpoint from discarded history. See
+[`benchmarks/release-comparison/QUALITY.md`](https://github.com/YuriyKrasilnikov/champ-trie/blob/main/benchmarks/release-comparison/QUALITY.md).
+
+The release report is deliberately diagnostic. Its workload manifest makes
+missing, extra, or duplicate observations fatal, while its confidence
+intervals remain Criterion's separate marginal intervals. It does not label
+endpoint arithmetic as a paired ratio interval and does not choose the
+production strategy from a single hosted run.
+The workflow additionally publishes balanced AB/BA raw observations with
+pair IDs and content witnesses for downstream analysis; it deliberately does
+not claim a performance winner from one hosted run.
+
+Criterion writes local reports under `target/criterion`. The GitHub
+`Benchmarks` workflow first checks out the already released `safe-bump`
+`v0.3.0` sibling required by `champ-trie`, compiles every harness on pull
+requests, and runs both current and cross-version release suites on `main`, version
+tags, a weekly schedule, and manual dispatch. Full runs publish both Criterion reports, raw
+output, a host passport, and a generated diagnostic point-ratio table carrying
+each function's separate marginal confidence interval; the delta table is
+also written to the job summary and deliberately makes no paired verdict.
+
+`HashMap` is a familiar mutable-map baseline, not a claim of identical safety,
+hash policy, canonicality, rollback, or fingerprint semantics. Wall-clock
+results depend on compiler, CPU, operating system, and runner load. Compare
+runs from the same host class and inspect the attached passport; one hosted
+run is evidence for that environment, not a portable latency guarantee.
+
+## Map facades and concurrency
+
+| Type | Backend | Auto-traits | Mutation | Per-slot synchronization |
+|------|---------|-------------|----------|--------------------------|
+| `ChampMap<K, V>` | contiguous `Arena<T>` | `Send + Sync`¹ | `&mut self` | none |
+| `ChampMapSync<K, V>` | transparent facade over `ChampMap<K, V>` | `Send + Sync`¹ | `&mut self` | none |
+
+¹ Auto-derived, present exactly when `K` and `V` are `Send`/`Sync`.
+
+Both types are `Send + Sync` and mutate only through `&mut self`, so neither
+offers concurrent writes through a shared `&` — there is no wait-free or
+lock-free write path on either. `ChampMapSync<K,V>` is a zero-overhead
+`#[repr(transparent)]` compatibility newtype that dereferences to the single
+`ChampMap<K,V>` implementation. This keeps distinct Rust type identities (so
+downstream trait implementations do not overlap), while every instance
+method and storage path is shared. The `Sync` name does not claim
+stronger mutation semantics. Sharing one map for writing across threads means
+exclusive handoff (`Mutex`, a channel, a scoped join), not `Arc` aliasing.
 
 ## Design
 
@@ -112,20 +228,26 @@ invariant: data_map & node_map == 0
 Entries are stored at the **shallowest level** where their hash prefix is
 unique. When a collision occurs, both entries migrate to a deeper subtree.
 When deletion reduces a subtree to a single entry, it migrates back to the
-parent (inlining). This bidirectional migration maintains canonical form.
+parent (inlining). This bidirectional migration maintains the canonical CHAMP
+shape. True full-hash collision nodes preserve insertion order internally, so
+their structural canonicality is modulo collision-entry permutation.
 
 ### Complexity
 
 | Operation | Time | Notes |
 |-----------|------|-------|
-| `get` | O(log₃₂ n) | depth ≤ 13 for 64-bit hash |
-| `insert` | O(log₃₂ n) | COW path copy |
-| `remove` | O(log₃₂ n) | COW path copy + inlining |
+| `get` | O(d + c) | `d ≤ 13` routed inner levels; `c` entries inspected in a selected full-hash collision bucket |
+| `insert` | O(d + c) | COW route copy plus collision-bucket scan/copy |
+| `remove` | O(d + c) | COW route copy + inlining plus collision-bucket scan/copy |
 | `adhash` | O(1) | incrementally maintained |
-| `checkpoint` | O(1) | saves three arena cursors |
+| `checkpoint` | O(1) | saves three arena cursors and fixed map metadata |
 | `rollback` | O(k) | k = items allocated since checkpoint |
-| `iter` | O(n) | DFS collect |
+| `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
+
+For collision-free routes the trie has at most 13 routed inner levels. Keys
+that share one full route hash use a collision bucket, so lookup and mutation
+within that bucket are linear in its size.
 
 ### Trait bounds
 
@@ -134,7 +256,7 @@ parent (inlining). This bidirectional migration maintains canonical form.
 
 `Clone` is required for COW path-copy — entries must be cloned into
 new arena slots when interior nodes are copied.
-`V: Hash` is required for `AdHash` (O(1) structural equality).
+`V: Hash` is required for `AdHash` (O(1) content fingerprinting).
 
 ### Standard traits
 
@@ -144,11 +266,20 @@ new arena slots when interior nodes are copied.
 
 ## Limitations
 
-- **Arena waste**: COW path copying leaves dead nodes in the arena.
-  Mitigated by checkpoint/rollback for speculative operations.
-- **Hash collisions**: true 64-bit hash collisions (probability ~1/2⁶⁴)
-  are handled correctly via collision nodes with linear search by `Eq`.
-  Both entries are preserved — no data loss.
+- **Single live version**: no cheap `Clone`, no coexisting map versions;
+  checkpoint/rollback is linear undo, not branching history.
+- **Arena waste**: COW path copying leaves dead slots in the arena.
+  Mitigated by checkpoint/rollback for speculative operations and by
+  explicit rebuild for long-lived maps.
+- **Hash collisions**: equal route hashes are handled correctly via collision
+  nodes with linear search by `Eq`.
+  A single 64-bit hash bucket holds up to `u32::MAX` colliding keys; every
+  entry is preserved — no data loss. The current deterministic, unkeyed route
+  policy is not a HashDoS boundary: chosen inputs or a `Hash` implementation
+  that emits identical descriptions can deliberately create a linear bucket.
+- **`AdHash` blind spots**: different contents can share a fingerprint. The
+  route hash affects CHAMP shape and lookup but not `AdHash`. Always compare
+  entries when certainty is required.
 
 ## References
 

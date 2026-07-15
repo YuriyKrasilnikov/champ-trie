@@ -1,0 +1,25 @@
+champ-trie-release-workloads-v1
+release/construction	64
+release/construction	1024
+release/construction	65536
+release/sync_construction	64
+release/sync_construction	1024
+release/sync_construction	16384
+release/lookup_present	64
+release/lookup_present	1024
+release/lookup_present	65536
+release/build_and_extend_disjoint	2
+release/build_and_extend_disjoint	1024
+release/build_and_extend_disjoint	65536
+release/extend_disjoint_update_only	2
+release/extend_disjoint_update_only	1024
+release/extend_disjoint_update_only	65536
+release/extend_full_overlap_update_only	2
+release/extend_full_overlap_update_only	1024
+release/extend_full_overlap_update_only	65536
+release/speculative_insert_rollback	1
+release/speculative_insert_rollback	64
+release/speculative_insert_rollback	1024
+release/full_collision_lookup_last	8
+release/full_collision_lookup_last	64
+release/full_collision_lookup_last	255

@@ -1,5 +1,12 @@
-//! Trie operations: get, insert, remove.
+//! Trie operations.
 
+pub mod batch;
+pub mod bulk;
+#[cfg(test)]
+pub mod fingerprint;
 pub mod get;
 pub mod insert;
+pub mod rebuild;
 pub mod remove;
+pub mod trace;
+pub mod tree_builder;

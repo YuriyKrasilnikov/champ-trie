@@ -1,30 +1,51 @@
-//! Single-threaded CHAMP map.
+//! Primary CHAMP map implementation.
 
 use std::fmt;
 use std::hash::Hash;
 use std::ops;
-
-use safe_bump::Idx;
+use std::sync::Arc;
 
 use crate::ChampCheckpoint;
 use crate::adhash;
 use crate::arena::ChampArena;
 use crate::iter::Iter;
-use crate::node::{self, Entry, Node};
+use crate::ops::batch;
+use crate::ops::bulk;
 use crate::ops::get::get_recursive;
-use crate::ops::insert::insert_recursive;
-use crate::ops::remove::{RemoveOutcome, remove_recursive};
-use crate::store::ChampStore;
+#[cfg(test)]
+use crate::ops::get::{LookupWork, contains_collision_node, get_recursive_with_work};
+use crate::ops::insert::insert_root;
+use crate::ops::rebuild;
+use crate::ops::remove::{RemoveOutcome, promote_root, remove_recursive};
+#[cfg(test)]
+use crate::ops::trace::TraceCounters;
+use crate::store::{ChampStore, rollback_allocations_on_unwind};
 
-/// Persistent hash map based on a CHAMP trie, single-threaded.
+/// Rewindable hash map based on a CHAMP trie.
 ///
-/// Same set of key-value pairs always produces the same trie structure
-/// (canonical form), enabling O(1) structural equality via [`adhash`](Self::adhash).
+/// "Rewindable" — one live version with checkpoint/rollback; interior
+/// mutation uses COW path-copy into the arena. Not multi-version
+/// persistence: there is no cheap `Clone` of a map snapshot.
+///
+/// Same set of key-value pairs produces the same CHAMP shape modulo
+/// full-hash collision-entry order, enabling O(1) content fingerprinting via
+/// [`adhash`](Self::adhash).
+///
+/// # Panic safety
+///
+/// Every unpublished COW mutation checkpoints the three arenas. If user
+/// `Hash`/`Eq`/`Clone` code or an internal invariant unwinds, allocations from
+/// that operation are rolled back before the panic is resumed; the published
+/// root, length, fingerprint and arena lengths remain unchanged. A user `Drop`
+/// implementation that itself panics during cleanup is the unavoidable weaker
+/// boundary documented by [`rollback`](Self::rollback): logical state remains
+/// valid, but an unreachable arena suffix may remain retained.
 pub struct ChampMap<K, V> {
     store: ChampArena<K, V>,
     root: Option<safe_bump::Idx<crate::node::Node<K, V>>>,
     size: usize,
     adhash: u64,
+    checkpoint_epoch: Arc<crate::CheckpointEpoch>,
 }
 
 // ---------------------------------------------------------------------------
@@ -34,12 +55,13 @@ pub struct ChampMap<K, V> {
 impl<K, V> ChampMap<K, V> {
     /// Creates an empty map.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             store: ChampArena::new(),
             root: None,
             size: 0,
             adhash: 0,
+            checkpoint_epoch: crate::new_checkpoint_epoch(),
         }
     }
 
@@ -57,8 +79,13 @@ impl<K, V> ChampMap<K, V> {
 
     /// Returns the current `AdHash` value.
     ///
-    /// Two maps with the same `AdHash` and the same length contain the same
-    /// entries with overwhelming probability (2⁻⁶⁴ collision chance).
+    /// Matching `AdHash` and length is a fast probabilistic precheck for equal
+    /// contents; callers that need certainty must compare entries.
+    ///
+    /// Each entry contributes the amount captured when its value was last
+    /// stored, so the `AdHash` reflects the key-value multiset as of each
+    /// insert or replace. Mutating a value in place afterwards — through a
+    /// shared-mutability wrapper — is not tracked and does not update it.
     #[must_use]
     pub const fn adhash(&self) -> u64 {
         self.adhash
@@ -67,11 +94,24 @@ impl<K, V> ChampMap<K, V> {
     /// Saves the current map state for later rollback.
     #[must_use]
     pub fn checkpoint(&self) -> ChampCheckpoint<K, V> {
+        self.checkpoint_raw()
+    }
+
+    /// Saves state while recording the operation in test counters.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn checkpoint_traced(&mut self) -> ChampCheckpoint<K, V> {
+        self.store.tracer_mut().checkpoint_create();
+        self.checkpoint_raw()
+    }
+
+    fn checkpoint_raw(&self) -> ChampCheckpoint<K, V> {
         ChampCheckpoint {
             store: self.store.checkpoint(),
             root: self.root,
             size: self.size,
             adhash: self.adhash,
+            epoch: Arc::clone(&self.checkpoint_epoch),
         }
     }
 
@@ -84,14 +124,123 @@ impl<K, V> ChampMap<K, V> {
         self.store.arena_len()
     }
 
+    /// Returns test-only operation counters.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn tracer(&self) -> &TraceCounters {
+        self.store.tracer()
+    }
+
+    /// Returns mutable test-only operation counters.
+    #[cfg(test)]
+    pub(crate) fn tracer_mut(&mut self) -> &mut TraceCounters {
+        self.store.tracer_mut()
+    }
+
+    /// Returns whether at least one checkpoint token for the current epoch is
+    /// alive outside the map.
+    #[must_use]
+    pub fn has_live_checkpoints(&self) -> bool {
+        Arc::strong_count(&self.checkpoint_epoch) > 1
+    }
+
     /// Restores the map to a previously saved checkpoint.
     ///
-    /// All changes made after the checkpoint are discarded.
+    /// All changes made after the checkpoint are discarded. A successful
+    /// rollback opens a new checkpoint epoch: every checkpoint created before
+    /// it becomes stale — the one just applied and any taken on the discarded
+    /// branch alike — so replaying an older checkpoint panics instead of
+    /// reviving arena slots that later work has reused. Take a fresh
+    /// checkpoint after rolling back to roll back again.
+    ///
+    /// Rollback restores the map's structural state (entries, layout, length,
+    /// fingerprint). It cannot rewind interior mutability inside stored keys or
+    /// values (`Cell`/`RefCell`/atomics payloads keep their current contents)
+    /// nor any state outside the map.
+    ///
+    /// # Examples
+    ///
+    /// Structural state is rewound while an interior-mutable payload keeps its
+    /// mutated contents:
+    ///
+    /// ```
+    /// use champ_trie::ChampMap;
+    /// use std::cell::Cell;
+    /// use std::hash::{Hash, Hasher};
+    ///
+    /// // A value whose `Hash` is stable (keyed on `tag`) around an
+    /// // interior-mutable `Cell` that is deliberately excluded from the hash.
+    /// #[derive(Clone)]
+    /// struct Payload {
+    ///     tag: u64,
+    ///     counter: Cell<u64>,
+    /// }
+    ///
+    /// impl Hash for Payload {
+    ///     fn hash<H: Hasher>(&self, state: &mut H) {
+    ///         self.tag.hash(state);
+    ///     }
+    /// }
+    ///
+    /// let mut map = ChampMap::new();
+    /// map.insert(1u64, Payload { tag: 7, counter: Cell::new(100) });
+    ///
+    /// let checkpoint = map.checkpoint();
+    /// let len_before = map.len();
+    /// let adhash_before = map.adhash();
+    ///
+    /// // Mutate the stored value's interior in place — `AdHash` never sees it.
+    /// map.get(&1u64).unwrap().counter.set(999);
+    /// // Grow the map structurally; this moves both `len` and the fingerprint.
+    /// map.insert(2u64, Payload { tag: 8, counter: Cell::new(200) });
+    ///
+    /// assert_eq!(map.len(), len_before + 1);
+    /// assert_ne!(map.adhash(), adhash_before);
+    ///
+    /// map.rollback(checkpoint);
+    ///
+    /// // Structural state is back: the second entry, `len`, and `AdHash`.
+    /// assert_eq!(map.len(), len_before);
+    /// assert_eq!(map.adhash(), adhash_before);
+    /// assert!(map.get(&2u64).is_none());
+    ///
+    /// // The interior mutation survived — rollback cannot rewind a `Cell`.
+    /// assert_eq!(map.get(&1u64).unwrap().counter.get(), 999);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if the checkpoint belongs to another map, was taken before a
+    /// whole-map rebuild that actually ran, or was superseded by a later
+    /// successful rollback. The check runs before any state changes, so a
+    /// caught validation panic leaves the map exactly as it was. A destructor
+    /// of a discarded key or value may also panic. In that case the checkpoint
+    /// state has already been published and remains usable after the panic is
+    /// caught; storage may retain an unreachable suffix that cleanup did not
+    /// finish dropping.
     pub fn rollback(&mut self, cp: ChampCheckpoint<K, V>) {
-        self.store.rollback(cp.store);
-        self.root = cp.root;
-        self.size = cp.size;
-        self.adhash = cp.adhash;
+        let ChampCheckpoint {
+            store,
+            root,
+            size,
+            adhash,
+            epoch,
+        } = cp;
+        assert!(
+            Arc::ptr_eq(&epoch, &self.checkpoint_epoch),
+            "foreign or stale checkpoint"
+        );
+
+        // Publish a complete logical state before running user destructors in
+        // arena rollback. If one of them panics, every live index still lies
+        // in the checkpoint prefix; only unreachable post-checkpoint storage
+        // can remain partially retained.
+        self.root = root;
+        self.size = size;
+        self.adhash = adhash;
+        self.checkpoint_epoch = crate::new_checkpoint_epoch();
+        self.store.tracer_mut().rollback_arena();
+        self.store.rollback(store);
     }
 }
 
@@ -104,13 +253,30 @@ impl<K: Hash + Eq, V> ChampMap<K, V> {
     #[must_use]
     pub fn get(&self, key: &K) -> Option<&V> {
         let root = self.root?;
-        get_recursive(&self.store, root, adhash::hash_one(key), key, 0)
+        get_recursive(&self.store, root, adhash::route_hash(key), key, 0)
+    }
+
+    /// Returns the lookup result together with the exact structural work from
+    /// the same traversal used by [`get`](Self::get).
+    #[cfg(test)]
+    pub(crate) fn get_with_lookup_work(&self, key: &K) -> (Option<&V>, LookupWork) {
+        let Some(root) = self.root else {
+            return (None, LookupWork::default());
+        };
+        get_recursive_with_work(&self.store, root, adhash::route_hash(key), key, 0)
     }
 
     /// Returns `true` if the map contains the given key.
     #[must_use]
     pub fn contains_key(&self, key: &K) -> bool {
         self.get(key).is_some()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_full_hash_collision(&self) -> bool {
+        self.root
+            .is_some_and(|root| contains_collision_node(&self.store, root))
     }
 }
 
@@ -119,72 +285,164 @@ impl<K: Hash + Eq, V> ChampMap<K, V> {
 // ---------------------------------------------------------------------------
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
+    /// Builds a map directly from an iterator without repeated COW inserts.
+    ///
+    /// Duplicate keys keep their first structural position and the last key-value representation wins.
+    #[must_use]
+    pub fn build_from_iter<I>(iter: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+    {
+        let mut map = Self::new();
+        let outcome = bulk::build_root(&mut map.store, iter);
+        map.root = outcome.root;
+        map.size = outcome.size;
+        map.adhash = outcome.adhash;
+        if map.root.is_some() {
+            let t = map.store.tracer_mut();
+            t.update_root();
+            t.update_adhash();
+        }
+        map
+    }
+
+    /// Extends the map with a batch-aware COW merge.
+    ///
+    /// Duplicate keys in the batch keep their first structural position and
+    /// the last key-value representation wins.
+    pub fn batch_extend<I>(&mut self, iter: I)
+    where
+        I: IntoIterator<Item = (K, V)>,
+    {
+        let root = self.root;
+        let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
+            batch::batch_extend_root(store, root, iter)
+        });
+        if !outcome.changed {
+            return;
+        }
+
+        self.root = outcome.root;
+        self.size += outcome.added;
+        self.adhash = self.adhash.wrapping_add(outcome.adhash_delta);
+        {
+            let t = self.store.tracer_mut();
+            t.update_root();
+            t.update_adhash();
+        }
+    }
+
+    /// Extends the map by rebuilding all live entries into compact storage.
+    ///
+    /// This is an explicit whole-map rebuild for reclaiming storage retained by
+    /// earlier COW updates. It is not the default `Extend` behavior and
+    /// invalidates checkpoints taken before a rebuild that actually runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a single 64-bit hash would gather more than `u32::MAX`
+    /// colliding entries.
+    pub fn extend_rebuild_whole_map<I>(&mut self, iter: I)
+    where
+        I: IntoIterator<Item = (K, V)>,
+    {
+        let entries: Vec<(K, V)> = iter.into_iter().collect();
+        let Some(prepared) = rebuild::prepare_rebuild_input(&mut self.store, self.root, entries)
+        else {
+            return;
+        };
+
+        // Build into independent storage. If user code or allocation panics,
+        // the currently published map remains untouched.
+        let mut replacement = ChampArena::new();
+        *replacement.tracer_mut() = *self.store.tracer();
+        replacement.tracer_mut().rebuild_subtree();
+        let outcome = bulk::build_prepared_root(&mut replacement, prepared);
+        if outcome.root.is_some() {
+            let t = replacement.tracer_mut();
+            t.update_root();
+            t.update_adhash();
+        }
+
+        // Publish the complete replacement before dropping old user values.
+        let retired = std::mem::replace(&mut self.store, replacement);
+        self.root = outcome.root;
+        self.size = outcome.size;
+        self.adhash = outcome.adhash;
+        self.checkpoint_epoch = crate::new_checkpoint_epoch();
+        drop(retired);
+    }
+
     /// Inserts a key-value pair into the map.
     ///
     /// Returns `None` if the key was new, or `Some(old_value)` if an existing
     /// value was replaced.
     ///
-    /// # Panics
-    ///
-    /// Panics if internal arena allocation returns an unexpected `None`.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let hash = adhash::hash_one(&key);
-        let entry = Entry { hash, key, value };
-
-        if let Some(root) = self.root {
-            let outcome = insert_recursive(&mut self.store, root, entry, 0);
-            self.root = Some(outcome.node);
-            self.adhash = self.adhash.wrapping_add(outcome.adhash_delta);
-            if outcome.old_value.is_none() {
-                self.size += 1;
-            }
-            outcome.old_value
-        } else {
-            let value_hash = adhash::hash_one(&entry.value);
-            let contribution = adhash::entry_adhash(hash, value_hash);
-            let frag = node::fragment(hash, 0);
-            let bit = node::mask(frag);
-            let data_start = self
-                .store
-                .alloc_entries(std::iter::once(entry))
-                .expect("single entry");
-            let new_node = self.store.alloc_node(Node::Inner {
-                data_map: bit,
-                node_map: 0,
-                data_start,
-                children_start: Idx::from_raw(0),
-                adhash: contribution,
-            });
-            self.root = Some(new_node);
-            self.size = 1;
-            self.adhash = contribution;
-            None
+        let root = self.root;
+        let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
+            insert_root(store, root, key, value)
+        });
+        self.root = Some(outcome.node);
+        self.adhash = self.adhash.wrapping_add(outcome.adhash_delta);
+        {
+            let t = self.store.tracer_mut();
+            t.update_root();
+            t.update_adhash();
         }
+        if outcome.old_value.is_none() {
+            self.size += 1;
+        }
+        outcome.old_value
     }
 
     /// Removes a key from the map. Returns the removed value, or `None` if
     /// the key was not present.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let root = self.root?;
-        let hash = adhash::hash_one(key);
-        match remove_recursive(&mut self.store, root, hash, key, 0) {
-            RemoveOutcome::NotFound => None,
-            RemoveOutcome::Removed {
-                node,
-                adhash_delta,
-                removed_value,
-            } => {
-                self.root = node;
-                self.size -= 1;
-                self.adhash = self.adhash.wrapping_sub(adhash_delta);
-                Some(removed_value)
+        let route_hash = adhash::route_hash(key);
+        self.store.tracer_mut().hash_key();
+        let removed = rollback_allocations_on_unwind(&mut self.store, |store| {
+            match remove_recursive(store, root, route_hash, key, 0) {
+                RemoveOutcome::NotFound => None,
+                RemoveOutcome::Removed {
+                    adhash_delta,
+                    removed_value,
+                } => Some((None, adhash_delta, removed_value)),
+                RemoveOutcome::Promoted {
+                    entry_idx,
+                    contribution,
+                    adhash_delta,
+                    removed_value,
+                } => {
+                    // The whole tree collapsed to one survivor; only the
+                    // root may hold a single-entry node, so it is
+                    // materialized here.
+                    let node = promote_root(store, entry_idx, contribution);
+                    Some((Some(node), adhash_delta, removed_value))
+                }
+                RemoveOutcome::Replaced {
+                    node,
+                    adhash_delta,
+                    removed_value,
+                } => Some((Some(node), adhash_delta, removed_value)),
             }
+        });
+        let (new_root, adhash_delta, removed_value) = removed?;
+        self.root = new_root;
+        self.size -= 1;
+        self.adhash = self.adhash.wrapping_sub(adhash_delta);
+        {
+            let t = self.store.tracer_mut();
+            t.update_root();
+            t.update_adhash();
         }
+        Some(removed_value)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Iterator stubs
+// Iteration
 // ---------------------------------------------------------------------------
 
 impl<K, V> ChampMap<K, V> {
@@ -192,6 +450,25 @@ impl<K, V> ChampMap<K, V> {
     #[must_use]
     pub fn iter(&self) -> Iter<'_, K, V> {
         Iter::new(&self.store, self.root)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test-only structural representation
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+impl<K: Hash, V: Hash> ChampMap<K, V> {
+    /// Encodes the live tree for exact comparisons inside the test suite.
+    #[must_use]
+    pub(crate) fn structural_bytes(&self) -> Vec<u8> {
+        crate::ops::fingerprint::structural_bytes(&self.store, self.root)
+    }
+
+    #[cfg(test)]
+    /// Hashes the test-only structural encoding.
+    pub(crate) fn structural_digest(&self) -> u64 {
+        crate::ops::fingerprint::structural_digest(&self.store, self.root)
     }
 }
 
@@ -216,17 +493,25 @@ impl<K, V> fmt::Debug for ChampMap<K, V> {
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> Extend<(K, V)> for ChampMap<K, V> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
-        for (k, v) in iter {
-            self.insert(k, v);
-        }
+        let mut iter = iter.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let Some(second) = iter.next() else {
+            self.insert(first.0, first.1);
+            return;
+        };
+        self.batch_extend(
+            std::iter::once(first)
+                .chain(std::iter::once(second))
+                .chain(iter),
+        );
     }
 }
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> FromIterator<(K, V)> for ChampMap<K, V> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
-        let mut map = Self::new();
-        map.extend(iter);
-        map
+        Self::build_from_iter(iter)
     }
 }
 
