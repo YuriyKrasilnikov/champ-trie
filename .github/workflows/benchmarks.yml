@@ -59,6 +59,9 @@ jobs:
       - name: Compile current-version benchmarks
         run: cargo +1.96.0 bench --locked --no-run
 
+      - name: Test current version on the MSRV toolchain
+        run: cargo +1.96.0 test --locked
+
       - name: Compile v0.2.0 to v0.3.0 comparison
         run: >-
           CARGO_TARGET_DIR=target/release-comparison
@@ -88,6 +91,25 @@ jobs:
 
       - name: Verify benchmark report contract
         run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
+
+      - name: Record a two-repetition smoke raw-pair file
+        run: >-
+          CARGO_TARGET_DIR=target/release-comparison
+          cargo +1.96.0 run --locked --release
+          --manifest-path benchmarks/release-comparison/Cargo.toml
+          --bin raw_pairs -- --repetitions 2
+          > benchmark-raw-pairs-smoke.tsv
+
+      - name: Validate the smoke raw-pair file
+        run: >-
+          python3 benchmarks/validate_raw_pairs.py
+          benchmark-raw-pairs-smoke.tsv
+          --manifest benchmarks/release-comparison/workloads.tsv
+          --manifest-header champ-trie-release-workloads-v1
+          --schema champ-trie-paired-raw-v2
+          --baseline v0.2.0
+          --candidate v0.3.0
+          --repetitions 2
 
   benchmark-run:
     name: Run and publish benchmarks
@@ -172,9 +194,9 @@ jobs:
           benchmark-raw-pairs.tsv
           --manifest benchmarks/release-comparison/workloads.tsv
           --manifest-header champ-trie-release-workloads-v1
-          --schema champ-trie-raw-pairs-v1
-          --previous v0.2.0
-          --current v0.3.0
+          --schema champ-trie-paired-raw-v2
+          --baseline v0.2.0
+          --candidate v0.3.0
           --repetitions 15
 
       - name: "[5/6] Render release delta"

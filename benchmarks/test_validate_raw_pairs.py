@@ -31,17 +31,17 @@ class RawPairValidationTests(unittest.TestCase):
     @staticmethod
     def header() -> list[str]:
         return [
-            "champ-trie-raw-pairs-v1",
+            "champ-trie-paired-raw-v2",
             "pair_id\tgroup\tparameter\trepetition\torder\tposition\tversion\telapsed_ns\twitness",
         ]
 
     @staticmethod
     def rows() -> list[str]:
         return [
-            "release/construction:64:0\trelease/construction\t64\t0\tprevious-current\t0\tv0.2.0\t100\t0123456789abcdef",
-            "release/construction:64:0\trelease/construction\t64\t0\tprevious-current\t1\tv0.3.0\t80\t0123456789abcdef",
-            "release/construction:64:1\trelease/construction\t64\t1\tcurrent-previous\t0\tv0.3.0\t81\tfedcba9876543210",
-            "release/construction:64:1\trelease/construction\t64\t1\tcurrent-previous\t1\tv0.2.0\t101\tfedcba9876543210",
+            "release/construction:64:0\trelease/construction\t64\t0\tbaseline-candidate\t0\tv0.2.0\t100\t0123456789abcdef",
+            "release/construction:64:0\trelease/construction\t64\t0\tbaseline-candidate\t1\tv0.3.0\t80\t0123456789abcdef",
+            "release/construction:64:1\trelease/construction\t64\t1\tcandidate-baseline\t0\tv0.3.0\t81\tfedcba9876543210",
+            "release/construction:64:1\trelease/construction\t64\t1\tcandidate-baseline\t1\tv0.2.0\t101\tfedcba9876543210",
         ]
 
     def validate(self, rows: list[str]) -> subprocess.CompletedProcess[str]:
@@ -56,10 +56,10 @@ class RawPairValidationTests(unittest.TestCase):
                 "--manifest-header",
                 "champ-trie-release-workloads-v1",
                 "--schema",
-                "champ-trie-raw-pairs-v1",
-                "--previous",
+                "champ-trie-paired-raw-v2",
+                "--baseline",
                 "v0.2.0",
-                "--current",
+                "--candidate",
                 "v0.3.0",
                 "--repetitions",
                 "2",
@@ -91,6 +91,20 @@ class RawPairValidationTests(unittest.TestCase):
         result = self.validate(rows)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("content witness mismatch", result.stderr)
+
+    def test_zero_elapsed_observation_is_rejected(self) -> None:
+        rows = self.rows()
+        rows[0] = rows[0].replace("\t100\t", "\t0\t")
+        result = self.validate(rows)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid position or elapsed", result.stderr)
+
+    def test_order_vocabulary_drift_is_rejected(self) -> None:
+        rows = self.rows()
+        rows[0] = rows[0].replace("baseline-candidate", "previous-current")
+        result = self.validate(rows)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("raw-pair order mismatch", result.stderr)
 
 
 if __name__ == "__main__":

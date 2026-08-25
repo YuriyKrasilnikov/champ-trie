@@ -4,9 +4,10 @@ mod support;
 use std::hint::black_box;
 use std::time::Instant;
 
-use champ_trie_current::{ChampMap as CurrentMap, ChampMapSync as CurrentSync};
+// Baseline is champ-trie v0.2.0; candidate is the current working version.
+use champ_trie_current::{ChampMap as CandidateMap, ChampMapSync as CandidateSync};
 use champ_trie_release_comparison::{parameters, workloads};
-use champ_trie_v2::{ChampMap as PreviousMap, ChampMapSync as PreviousSync};
+use champ_trie_v2::{ChampMap as BaselineMap, ChampMapSync as BaselineSync};
 use support::{
     CollidingKey, colliding_entries, disjoint_entries, overlapping_entries, unique_entries,
     usize_to_u64,
@@ -17,7 +18,7 @@ const DEFAULT_REPETITIONS: usize = 15;
 
 #[derive(Clone, Copy)]
 struct Observation {
-    elapsed_ns: u128,
+    elapsed_ns: u64,
     witness: u64,
 }
 
@@ -78,6 +79,16 @@ impl Progress {
     }
 }
 
+fn elapsed_ns(started: Instant) -> u64 {
+    let elapsed = u64::try_from(started.elapsed().as_nanos())
+        .expect("benchmark interval fits u64 nanoseconds");
+    assert!(
+        elapsed > 0,
+        "zero-length benchmark interval: the clock cannot resolve this observation"
+    );
+    elapsed
+}
+
 fn repetitions() -> usize {
     let arguments: Vec<_> = std::env::args().collect();
     match arguments.as_slice() {
@@ -111,7 +122,7 @@ fn content_witness<K>(len: usize, keys: &[K], mut lookup: impl FnMut(&K) -> Opti
 fn timed<T>(operation: impl FnOnce() -> T, witness: impl FnOnce(&T) -> u64) -> Observation {
     let started = Instant::now();
     let value = black_box(operation());
-    let elapsed_ns = started.elapsed().as_nanos();
+    let elapsed_ns = elapsed_ns(started);
     Observation {
         elapsed_ns,
         witness: witness(&value),
@@ -138,20 +149,20 @@ fn run_pairs(
     group: &str,
     parameter: usize,
     repetitions: usize,
-    mut previous: impl FnMut() -> Observation,
-    mut current: impl FnMut() -> Observation,
+    mut baseline: impl FnMut() -> Observation,
+    mut candidate: impl FnMut() -> Observation,
 ) {
     progress.begin_workload(group, parameter);
     for _ in 0..WARMUPS {
-        black_box(previous());
-        black_box(current());
+        black_box(baseline());
+        black_box(candidate());
     }
 
     for repetition in 0..repetitions {
         let pair_id = format!("{group}:{parameter}:{repetition}");
         if repetition % 2 == 0 {
-            let before = previous();
-            let after = current();
+            let before = baseline();
+            let after = candidate();
             assert_eq!(
                 before.witness, after.witness,
                 "content witness mismatch for {pair_id}"
@@ -160,7 +171,7 @@ fn run_pairs(
                 group,
                 parameter,
                 repetition,
-                "previous-current",
+                "baseline-candidate",
                 0,
                 "v0.2.0",
                 before,
@@ -169,14 +180,14 @@ fn run_pairs(
                 group,
                 parameter,
                 repetition,
-                "previous-current",
+                "baseline-candidate",
                 1,
                 "v0.3.0",
                 after,
             );
         } else {
-            let before = current();
-            let after = previous();
+            let before = candidate();
+            let after = baseline();
             assert_eq!(
                 before.witness, after.witness,
                 "content witness mismatch for {pair_id}"
@@ -185,7 +196,7 @@ fn run_pairs(
                 group,
                 parameter,
                 repetition,
-                "current-previous",
+                "candidate-baseline",
                 0,
                 "v0.3.0",
                 before,
@@ -194,7 +205,7 @@ fn run_pairs(
                 group,
                 parameter,
                 repetition,
-                "current-previous",
+                "candidate-baseline",
                 1,
                 "v0.2.0",
                 after,
@@ -217,13 +228,13 @@ fn construction(progress: &mut Progress, repetitions: usize) {
             repetitions,
             || {
                 timed(
-                    || PreviousMap::from_iter(black_box(entries.as_slice()).iter().copied()),
+                    || BaselineMap::from_iter(black_box(entries.as_slice()).iter().copied()),
                     |map| content_witness(map.len(), &keys, |key| map.get(key).copied()),
                 )
             },
             || {
                 timed(
-                    || CurrentMap::from_iter(black_box(entries.as_slice()).iter().copied()),
+                    || CandidateMap::from_iter(black_box(entries.as_slice()).iter().copied()),
                     |map| content_witness(map.len(), &keys, |key| map.get(key).copied()),
                 )
             },
@@ -243,13 +254,13 @@ fn sync_construction(progress: &mut Progress, repetitions: usize) {
             repetitions,
             || {
                 timed(
-                    || PreviousSync::from_iter(black_box(entries.as_slice()).iter().copied()),
+                    || BaselineSync::from_iter(black_box(entries.as_slice()).iter().copied()),
                     |map| content_witness(map.len(), &keys, |key| map.get(key).copied()),
                 )
             },
             || {
                 timed(
-                    || CurrentSync::from_iter(black_box(entries.as_slice()).iter().copied()),
+                    || CandidateSync::from_iter(black_box(entries.as_slice()).iter().copied()),
                     |map| content_witness(map.len(), &keys, |key| map.get(key).copied()),
                 )
             },
@@ -262,14 +273,14 @@ fn lookup(progress: &mut Progress, repetitions: usize) {
     for size in parameters(group) {
         let entries = unique_entries(size);
         let queries: Vec<_> = entries.iter().map(|(key, _)| *key).collect();
-        let previous = PreviousMap::from_iter(entries.iter().copied());
-        let current = CurrentMap::from_iter(entries.iter().copied());
-        let previous_witness =
-            content_witness(previous.len(), &queries, |key| previous.get(key).copied());
-        let current_witness =
-            content_witness(current.len(), &queries, |key| current.get(key).copied());
+        let baseline = BaselineMap::from_iter(entries.iter().copied());
+        let candidate = CandidateMap::from_iter(entries.iter().copied());
+        let baseline_witness =
+            content_witness(baseline.len(), &queries, |key| baseline.get(key).copied());
+        let candidate_witness =
+            content_witness(candidate.len(), &queries, |key| candidate.get(key).copied());
         assert_eq!(
-            previous_witness, current_witness,
+            baseline_witness, candidate_witness,
             "lookup fixtures differ across versions"
         );
         let expected_checksum = entries
@@ -286,12 +297,12 @@ fn lookup(progress: &mut Progress, repetitions: usize) {
                     || {
                         black_box(queries.as_slice())
                             .iter()
-                            .map(|key| *previous.get(key).expect("key is present"))
+                            .map(|key| *baseline.get(key).expect("key is present"))
                             .fold(0_u64, u64::wrapping_add)
                     },
                     |checksum| {
                         assert_eq!(*checksum, expected_checksum);
-                        previous_witness
+                        baseline_witness
                     },
                 )
             },
@@ -300,12 +311,12 @@ fn lookup(progress: &mut Progress, repetitions: usize) {
                     || {
                         black_box(queries.as_slice())
                             .iter()
-                            .map(|key| *current.get(key).expect("key is present"))
+                            .map(|key| *candidate.get(key).expect("key is present"))
                             .fold(0_u64, u64::wrapping_add)
                     },
                     |checksum| {
                         assert_eq!(*checksum, expected_checksum);
-                        current_witness
+                        candidate_witness
                     },
                 )
             },
@@ -332,7 +343,7 @@ fn build_and_extend(progress: &mut Progress, repetitions: usize) {
                 timed(
                     || {
                         let mut map =
-                            PreviousMap::from_iter(black_box(base.as_slice()).iter().copied());
+                            BaselineMap::from_iter(black_box(base.as_slice()).iter().copied());
                         map.extend(black_box(batch.as_slice()).iter().copied());
                         map
                     },
@@ -343,7 +354,7 @@ fn build_and_extend(progress: &mut Progress, repetitions: usize) {
                 timed(
                     || {
                         let mut map =
-                            CurrentMap::from_iter(black_box(base.as_slice()).iter().copied());
+                            CandidateMap::from_iter(black_box(base.as_slice()).iter().copied());
                         map.extend(black_box(batch.as_slice()).iter().copied());
                         map
                     },
@@ -370,10 +381,10 @@ fn extend_disjoint_update_only(progress: &mut Progress, repetitions: usize) {
             size,
             repetitions,
             || {
-                let mut map = PreviousMap::from_iter(base.iter().copied());
+                let mut map = BaselineMap::from_iter(base.iter().copied());
                 let started = Instant::now();
                 map.extend(black_box(batch.as_slice()).iter().copied());
-                let elapsed_ns = started.elapsed().as_nanos();
+                let elapsed_ns = elapsed_ns(started);
                 let witness = content_witness(map.len(), &keys, |key| map.get(key).copied());
                 Observation {
                     elapsed_ns,
@@ -381,10 +392,10 @@ fn extend_disjoint_update_only(progress: &mut Progress, repetitions: usize) {
                 }
             },
             || {
-                let mut map = CurrentMap::from_iter(base.iter().copied());
+                let mut map = CandidateMap::from_iter(base.iter().copied());
                 let started = Instant::now();
                 map.extend(black_box(batch.as_slice()).iter().copied());
-                let elapsed_ns = started.elapsed().as_nanos();
+                let elapsed_ns = elapsed_ns(started);
                 let witness = content_witness(map.len(), &keys, |key| map.get(key).copied());
                 Observation {
                     elapsed_ns,
@@ -407,10 +418,10 @@ fn extend_full_overlap_update_only(progress: &mut Progress, repetitions: usize) 
             size,
             repetitions,
             || {
-                let mut map = PreviousMap::from_iter(base.iter().copied());
+                let mut map = BaselineMap::from_iter(base.iter().copied());
                 let started = Instant::now();
                 map.extend(black_box(batch.as_slice()).iter().copied());
-                let elapsed_ns = started.elapsed().as_nanos();
+                let elapsed_ns = elapsed_ns(started);
                 let witness = content_witness(map.len(), &keys, |key| map.get(key).copied());
                 Observation {
                     elapsed_ns,
@@ -418,10 +429,10 @@ fn extend_full_overlap_update_only(progress: &mut Progress, repetitions: usize) 
                 }
             },
             || {
-                let mut map = CurrentMap::from_iter(base.iter().copied());
+                let mut map = CandidateMap::from_iter(base.iter().copied());
                 let started = Instant::now();
                 map.extend(black_box(batch.as_slice()).iter().copied());
-                let elapsed_ns = started.elapsed().as_nanos();
+                let elapsed_ns = elapsed_ns(started);
                 let witness = content_witness(map.len(), &keys, |key| map.get(key).copied());
                 Observation {
                     elapsed_ns,
@@ -438,8 +449,8 @@ fn rollback(progress: &mut Progress, repetitions: usize) {
         let base = unique_entries(1_024);
         let batch = disjoint_entries(1_024, batch_len);
         let keys: Vec<_> = base.iter().map(|(key, _)| *key).collect();
-        let mut previous = PreviousMap::from_iter(base.iter().copied());
-        let mut current = CurrentMap::from_iter(base.iter().copied());
+        let mut baseline = BaselineMap::from_iter(base.iter().copied());
+        let mut candidate = CandidateMap::from_iter(base.iter().copied());
         run_pairs(
             progress,
             group,
@@ -447,12 +458,12 @@ fn rollback(progress: &mut Progress, repetitions: usize) {
             repetitions,
             || {
                 let started = Instant::now();
-                let checkpoint = previous.checkpoint();
-                previous.extend(black_box(batch.as_slice()).iter().copied());
-                previous.rollback(checkpoint);
-                let elapsed_ns = started.elapsed().as_nanos();
+                let checkpoint = baseline.checkpoint();
+                baseline.extend(black_box(batch.as_slice()).iter().copied());
+                baseline.rollback(checkpoint);
+                let elapsed_ns = elapsed_ns(started);
                 let witness =
-                    content_witness(previous.len(), &keys, |key| previous.get(key).copied());
+                    content_witness(baseline.len(), &keys, |key| baseline.get(key).copied());
                 Observation {
                     elapsed_ns,
                     witness,
@@ -460,12 +471,12 @@ fn rollback(progress: &mut Progress, repetitions: usize) {
             },
             || {
                 let started = Instant::now();
-                let checkpoint = current.checkpoint();
-                current.extend(black_box(batch.as_slice()).iter().copied());
-                current.rollback(checkpoint);
-                let elapsed_ns = started.elapsed().as_nanos();
+                let checkpoint = candidate.checkpoint();
+                candidate.extend(black_box(batch.as_slice()).iter().copied());
+                candidate.rollback(checkpoint);
+                let elapsed_ns = elapsed_ns(started);
                 let witness =
-                    content_witness(current.len(), &keys, |key| current.get(key).copied());
+                    content_witness(candidate.len(), &keys, |key| candidate.get(key).copied());
                 Observation {
                     elapsed_ns,
                     witness,
@@ -479,8 +490,8 @@ fn collision_lookup(progress: &mut Progress, repetitions: usize) {
     let group = "release/full_collision_lookup_last";
     for size in parameters(group) {
         let entries = colliding_entries(size);
-        let previous = PreviousMap::from_iter(entries.iter().cloned());
-        let current = CurrentMap::from_iter(entries.iter().cloned());
+        let baseline = BaselineMap::from_iter(entries.iter().cloned());
+        let candidate = CandidateMap::from_iter(entries.iter().cloned());
         let key = CollidingKey::new(usize_to_u64(size - 1));
         run_pairs(
             progress,
@@ -489,13 +500,13 @@ fn collision_lookup(progress: &mut Progress, repetitions: usize) {
             repetitions,
             || {
                 timed(
-                    || previous.get(black_box(&key)).copied(),
+                    || baseline.get(black_box(&key)).copied(),
                     |value| value.unwrap_or(u64::MAX),
                 )
             },
             || {
                 timed(
-                    || current.get(black_box(&key)).copied(),
+                    || candidate.get(black_box(&key)).copied(),
                     |value| value.unwrap_or(u64::MAX),
                 )
             },
@@ -506,7 +517,7 @@ fn collision_lookup(progress: &mut Progress, repetitions: usize) {
 fn main() {
     let repetitions = repetitions();
     let mut progress = Progress::new(repetitions);
-    println!("champ-trie-raw-pairs-v1");
+    println!("champ-trie-paired-raw-v2");
     println!(
         "pair_id\tgroup\tparameter\trepetition\torder\tposition\tversion\telapsed_ns\twitness"
     );

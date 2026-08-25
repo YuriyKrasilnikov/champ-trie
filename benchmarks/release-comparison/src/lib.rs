@@ -17,10 +17,7 @@ pub fn workloads() -> Vec<(&'static str, usize)> {
     workloads_from_manifest(WORKLOAD_MANIFEST, "champ-trie-release-workloads-v1")
 }
 
-fn workloads_from_manifest<'a>(
-    manifest: &'a str,
-    expected_header: &str,
-) -> Vec<(&'a str, usize)> {
+fn workloads_from_manifest<'a>(manifest: &'a str, expected_header: &str) -> Vec<(&'a str, usize)> {
     let mut lines = manifest.lines();
     assert_eq!(
         lines.next(),
