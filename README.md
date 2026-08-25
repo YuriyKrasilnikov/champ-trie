@@ -179,7 +179,7 @@ missing, extra, or duplicate observations fatal, while its confidence
 intervals remain Criterion's separate marginal intervals. It does not label
 endpoint arithmetic as a paired ratio interval and does not choose the
 production strategy from a single hosted run.
-The workflow additionally publishes balanced AB/BA raw observations with
+The workflow additionally publishes alternating AB/BA raw observations with
 pair IDs and content witnesses for downstream analysis; it deliberately does
 not claim a performance winner from one hosted run.
 

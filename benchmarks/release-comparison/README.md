@@ -36,7 +36,7 @@ confidence intervals remain marginal estimates; the report does not construct
 or claim a paired ratio confidence interval.
 
 The `raw_pairs` binary executes the same closed logical workload matrix in
-balanced AB/BA order and emits exact pair IDs, execution positions, versions,
+alternating AB/BA order and emits exact pair IDs, execution positions, versions,
 elapsed nanoseconds, and deterministic content witnesses. Its update-only
 timer has the same fresh-base boundary as the Criterion harness:
 

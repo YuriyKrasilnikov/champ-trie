@@ -20,7 +20,7 @@ Criterion's public report contains marginal intervals and a point ratio only.
 It is diagnostic evidence, not a paired statistical verdict or evidence of
 runtime dominance.
 
-The raw runner adds balanced execution order and pair identity. Its content
+The raw runner adds alternating execution order and pair identity. Its content
 witness is a hard validity gate: timing from semantically different results is
 rejected instead of compared. Raw timing still requires an external host
 passport, controlled repeated runs, and paired analysis appropriate to the
