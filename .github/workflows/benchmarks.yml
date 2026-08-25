@@ -53,37 +53,37 @@ jobs:
           path: safe-bump
           persist-credentials: false
 
-      - name: Install Rust 1.93
-        run: rustup toolchain install 1.93.0 --profile minimal --component clippy
+      - name: Install Rust 1.96
+        run: rustup toolchain install 1.96.0 --profile minimal --component clippy
 
       - name: Compile current-version benchmarks
-        run: cargo +1.93.0 bench --locked --no-run
+        run: cargo +1.96.0 bench --locked --no-run
 
       - name: Compile v0.2.0 to v0.3.0 comparison
         run: >-
           CARGO_TARGET_DIR=target/release-comparison
-          cargo +1.93.0 bench --locked
+          cargo +1.96.0 bench --locked
           --manifest-path benchmarks/release-comparison/Cargo.toml
           --no-run
 
       - name: Compile raw paired runner
         run: >-
           CARGO_TARGET_DIR=target/release-comparison
-          cargo +1.93.0 build --locked --release
+          cargo +1.96.0 build --locked --release
           --manifest-path benchmarks/release-comparison/Cargo.toml
           --bin raw_pairs
 
       - name: Lint release comparison
         run: >-
           CARGO_TARGET_DIR=target/release-comparison
-          cargo +1.93.0 clippy --locked
+          cargo +1.96.0 clippy --locked
           --manifest-path benchmarks/release-comparison/Cargo.toml
           --all-targets -- -D warnings
 
       - name: Verify cross-version quality witnesses
         run: >-
           CARGO_TARGET_DIR=target/release-comparison
-          cargo +1.93.0 test --locked
+          cargo +1.96.0 test --locked
           --manifest-path benchmarks/release-comparison/Cargo.toml
 
       - name: Verify benchmark report contract
@@ -110,8 +110,8 @@ jobs:
           path: safe-bump
           persist-credentials: false
 
-      - name: Install Rust 1.93
-        run: rustup toolchain install 1.93.0 --profile minimal
+      - name: Install Rust 1.96
+        run: rustup toolchain install 1.96.0 --profile minimal
 
       - name: Record runner passport
         run: |
@@ -122,8 +122,8 @@ jobs:
             echo "runner_name=${RUNNER_NAME}"
             echo "runner_os=${RUNNER_OS}"
             echo "runner_arch=${RUNNER_ARCH}"
-            rustc +1.93.0 -Vv
-            cargo +1.93.0 -Vv
+            rustc +1.96.0 -Vv
+            cargo +1.96.0 -Vv
             uname -a
             lscpu
           } > benchmark-host.txt
@@ -137,7 +137,7 @@ jobs:
           for index in "${!benches[@]}"; do
             bench=${benches[$index]}
             echo "benchmark_progress phase=1/6 harness=$((index + 1))/${total} workload=- repetition=- name=${bench} status=running"
-            cargo +1.93.0 bench --locked --bench "${bench}" 2>&1 |
+            cargo +1.96.0 bench --locked --bench "${bench}" 2>&1 |
               tee -a benchmark-output-current.txt
             echo "benchmark_progress phase=1/6 harness=$((index + 1))/${total} workload=- repetition=- name=${bench} status=complete"
           done
@@ -147,7 +147,7 @@ jobs:
           set -o pipefail
           CARGO_TARGET_DIR="${PWD}/target/release-comparison" \
           CRITERION_HOME="${PWD}/target/release-comparison/criterion" \
-            cargo +1.93.0 bench --locked \
+            cargo +1.96.0 bench --locked \
               --manifest-path benchmarks/release-comparison/Cargo.toml \
               2>&1 |
             python3 benchmarks/stream_criterion_progress.py \
@@ -161,7 +161,7 @@ jobs:
       - name: "[3/6] Record balanced raw pairs"
         run: >-
           CARGO_TARGET_DIR="${PWD}/target/release-comparison"
-          cargo +1.93.0 run --locked --release
+          cargo +1.96.0 run --locked --release
           --manifest-path benchmarks/release-comparison/Cargo.toml
           --bin raw_pairs -- --repetitions 15
           > benchmark-raw-pairs.tsv

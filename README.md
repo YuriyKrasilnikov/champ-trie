@@ -8,6 +8,8 @@ checkpoint/rollback.**
 
 [![Benchmarks](https://github.com/YuriyKrasilnikov/champ-trie/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/YuriyKrasilnikov/champ-trie/actions/workflows/benchmarks.yml)
 
+The minimum supported Rust version is 1.96.
+
 ## Why champ-trie?
 
 | Feature | `champ-trie` | `im` | `rpds` | `hash-trie` |
