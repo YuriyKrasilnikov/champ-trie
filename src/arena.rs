@@ -4,7 +4,7 @@ use safe_bump::{Arena, Block, Idx};
 
 use crate::node::{Entry, Node};
 use crate::ops::trace::TraceCounters;
-use crate::store::{ChampStore, StoreCheckpoint};
+use crate::store::{ChampStore, StoreCheckpoint, StoreCheckpointError};
 
 /// Storage backend using three [`Arena`]s.
 pub struct ChampArena<K, V> {
@@ -79,6 +79,19 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             entries: self.entries.checkpoint(),
             children: self.children.checkpoint(),
         }
+    }
+
+    fn validate_checkpoint(&self, cp: StoreCheckpoint<K, V>) -> Result<(), StoreCheckpointError> {
+        self.nodes
+            .validate_checkpoint(cp.nodes)
+            .map_err(StoreCheckpointError::Nodes)?;
+        self.entries
+            .validate_checkpoint(cp.entries)
+            .map_err(StoreCheckpointError::Entries)?;
+        self.children
+            .validate_checkpoint(cp.children)
+            .map_err(StoreCheckpointError::Children)?;
+        Ok(())
     }
 
     fn rollback(&mut self, cp: StoreCheckpoint<K, V>) {

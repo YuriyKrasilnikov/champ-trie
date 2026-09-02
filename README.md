@@ -49,9 +49,14 @@ provides properties HAMT lacks:
 
 `champ-trie` holds **one live version** of the map. Interior mutation uses
 COW path-copy into an arena, and the arena cursor gives O(1) `checkpoint`
-plus O(k) `rollback` — speculative mutations that can be undone. There is
-no cheap `Clone` and no API for two coexisting versions; if you need
-multi-version persistence today, use `im`/`rpds`.
+plus O(k) `rollback` — speculative mutations that can be undone. A checkpoint
+stays valid for as long as its saved arena prefix is untouched, so rolling
+back to an inner checkpoint and later rolling back further to an earlier,
+outer one is supported; a checkpoint on a branch a rollback or whole-map
+rebuild discarded is rejected, even once unrelated later work has regrown the
+arena to a coincidentally equal length. There is no cheap `Clone` and no API
+for two coexisting versions; if you need multi-version persistence today, use
+`im`/`rpds`.
 
 ## Arena ownership — why not `Rc`/`Arc`?
 
@@ -170,8 +175,14 @@ existed.
 
 Timing is accompanied by executable cross-version quality witnesses. They verify
 the v0.2 255-entry collision limit versus a live 256-entry v0.3 bucket, the
-transparent v0.3 compatibility facade, and transactional rejection of a
-checkpoint from discarded history. See
+v0.2 duplicated sync backend versus the size-transparent v0.3 compatibility
+facade, and v0.2's replay of a checkpoint from a discarded branch once a later
+branch — same shape or differently shaped — regrows the arenas at least as far:
+silently, when every arena clears that bar, and non-transactionally otherwise,
+truncating whichever arenas do clear it before panicking on the one that does
+not and leaving the live map broken. v0.3 rejects every one of these before
+any mutation, by validating each arena's own allocation-tail stamp instead of
+a bare length. See
 [`benchmarks/release-comparison/QUALITY.md`](https://github.com/YuriyKrasilnikov/champ-trie/blob/main/benchmarks/release-comparison/QUALITY.md).
 
 The release report is deliberately diagnostic. Its workload manifest makes
@@ -184,10 +195,12 @@ pair IDs and content witnesses for downstream analysis; it deliberately does
 not claim a performance winner from one hosted run.
 
 Criterion writes local reports under `target/criterion`. The GitHub
-`Benchmarks` workflow first checks out the already released `safe-bump`
-`v0.3.0` sibling required by `champ-trie`, compiles every harness on pull
-requests, and runs both current and cross-version release suites on `main`, version
-tags, a weekly schedule, and manual dispatch. Full runs publish both Criterion reports, raw
+`Benchmarks` workflow checks out the `safe-bump` repository at tag `v0.3.0`,
+which must exist on GitHub before this crate's own release — `champ-trie`
+`0.3.0` depends on the published `safe-bump` `0.3.0` — compiles every harness
+on pull requests, and runs both current and cross-version release suites on
+`main`, version tags, a weekly schedule, and manual dispatch. Full runs
+publish both Criterion reports, raw
 output, a host passport, and a generated diagnostic point-ratio table carrying
 each function's separate marginal confidence interval; the delta table is
 also written to the job summary and deliberately makes no paired verdict.
@@ -269,7 +282,12 @@ new arena slots when interior nodes are copied.
 ## Limitations
 
 - **Single live version**: no cheap `Clone`, no coexisting map versions;
-  checkpoint/rollback is linear undo, not branching history.
+  checkpoint/rollback is undo along the map's one arena history, not
+  branching persistence. A checkpoint stays valid as long as its saved arena
+  prefix is untouched, so rolling back to an inner checkpoint and then
+  further back to an earlier, outer one is supported; a checkpoint on a
+  branch a rollback or whole-map rebuild discarded is rejected, even once
+  later work regrows the arena to a coincidentally equal length.
 - **Arena waste**: COW path copying leaves dead slots in the arena.
   Mitigated by checkpoint/rollback for speculative operations and by
   explicit rebuild for long-lived maps.

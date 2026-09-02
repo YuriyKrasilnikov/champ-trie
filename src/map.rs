@@ -137,8 +137,15 @@ impl<K, V> ChampMap<K, V> {
         self.store.tracer_mut()
     }
 
-    /// Returns whether at least one checkpoint token for the current epoch is
-    /// alive outside the map.
+    /// Returns whether at least one [`ChampCheckpoint`] handle taken since
+    /// this map was constructed (or since its last whole-map rebuild) is
+    /// still alive outside the map.
+    ///
+    /// A handle stops counting once it is consumed — applied via
+    /// [`rollback`](Self::rollback) or dropped — regardless of whether its
+    /// saved prefix would still validate. This reports outstanding handles,
+    /// not whether a specific checkpoint would currently roll back
+    /// successfully.
     #[must_use]
     pub fn has_live_checkpoints(&self) -> bool {
         Arc::strong_count(&self.checkpoint_epoch) > 1
@@ -146,12 +153,20 @@ impl<K, V> ChampMap<K, V> {
 
     /// Restores the map to a previously saved checkpoint.
     ///
-    /// All changes made after the checkpoint are discarded. A successful
-    /// rollback opens a new checkpoint epoch: every checkpoint created before
-    /// it becomes stale — the one just applied and any taken on the discarded
-    /// branch alike — so replaying an older checkpoint panics instead of
-    /// reviving arena slots that later work has reused. Take a fresh
-    /// checkpoint after rolling back to roll back again.
+    /// All changes made after the checkpoint are discarded. A checkpoint
+    /// stays valid for as long as the arena prefix it names is untouched:
+    /// rolling back to an inner checkpoint does not by itself invalidate an
+    /// earlier, outer checkpoint whose shorter prefix was never overwritten,
+    /// so rolling back further to that outer checkpoint afterward is
+    /// supported — checkpoint/rollback is undo along the map's one arena
+    /// history, not branching persistence. A checkpoint taken on a branch
+    /// that a later rollback discarded, or whose prefix a whole-map rebuild
+    /// replaced, is rejected — even once unrelated later work has regrown
+    /// the arenas to a coincidentally equal length, since each arena stamps
+    /// its own allocation tail and an equal-length replacement is
+    /// distinguished from the original. Replaying a clone of an
+    /// already-applied checkpoint remains valid as long as its prefix is
+    /// still untouched.
     ///
     /// Rollback restores the map's structural state (entries, layout, length,
     /// fingerprint). It cannot rewind interior mutability inside stored keys or
@@ -208,16 +223,46 @@ impl<K, V> ChampMap<K, V> {
     /// assert_eq!(map.get(&1u64).unwrap().counter.get(), 999);
     /// ```
     ///
+    /// Rolling back to an inner checkpoint leaves an earlier, outer one
+    /// valid — its shorter prefix was never overwritten — so undo can
+    /// continue further back along the same history:
+    ///
+    /// ```
+    /// use champ_trie::ChampMap;
+    ///
+    /// let mut map = ChampMap::new();
+    /// map.insert(1u64, 10u64);
+    /// let outer = map.checkpoint();
+    /// map.insert(2, 20);
+    /// let inner = map.checkpoint();
+    /// map.insert(3, 30);
+    ///
+    /// map.rollback(inner);
+    /// assert_eq!(map.len(), 2);
+    ///
+    /// // `outer` predates `inner`; its prefix was never touched by the
+    /// // rollback above, so it is still valid.
+    /// map.rollback(outer);
+    /// assert_eq!(map.len(), 1);
+    /// assert_eq!(map.get(&1u64), Some(&10));
+    /// ```
+    ///
     /// # Panics
     ///
-    /// Panics if the checkpoint belongs to another map, was taken before a
-    /// whole-map rebuild that actually ran, or was superseded by a later
-    /// successful rollback. The check runs before any state changes, so a
-    /// caught validation panic leaves the map exactly as it was. A destructor
-    /// of a discarded key or value may also panic. In that case the checkpoint
-    /// state has already been published and remains usable after the panic is
-    /// caught; storage may retain an unreachable suffix that cleanup did not
-    /// finish dropping.
+    /// Panics if the checkpoint belongs to another map, if a whole-map
+    /// rebuild has replaced the arena it names, or if any part of its saved
+    /// prefix — in any of the three internal arenas — has since been
+    /// discarded and overwritten, whether by a rollback that ran past it or
+    /// by unrelated work that regrew the arena to a coincidentally equal
+    /// length. All three arenas are validated before any state changes, so a
+    /// checkpoint that fails this validation is rejected atomically: no
+    /// arena is touched and the map is left exactly as it was. A successful
+    /// validation only guarantees the following rollback cannot fail *that*
+    /// check again — it does not guarantee the rollback returns normally. A
+    /// destructor of a discarded key or value may still panic. In that case
+    /// the checkpoint state has already been published and remains usable
+    /// after the panic is caught; storage may retain an unreachable suffix
+    /// that cleanup did not finish dropping.
     pub fn rollback(&mut self, cp: ChampCheckpoint<K, V>) {
         let ChampCheckpoint {
             store,
@@ -226,19 +271,24 @@ impl<K, V> ChampMap<K, V> {
             adhash,
             epoch,
         } = cp;
-        assert!(
-            Arc::ptr_eq(&epoch, &self.checkpoint_epoch),
-            "foreign or stale checkpoint"
-        );
+        if let Err(error) = self.store.validate_checkpoint(store) {
+            panic!("foreign or stale checkpoint: {error}");
+        }
+        // `rollback` takes `cp` by value so that applying it also consumes
+        // this handle: `epoch` is not read for validation anymore, but
+        // dropping it here still stops it from counting toward
+        // `has_live_checkpoints`.
+        drop(epoch);
 
-        // Publish a complete logical state before running user destructors in
-        // arena rollback. If one of them panics, every live index still lies
-        // in the checkpoint prefix; only unreachable post-checkpoint storage
-        // can remain partially retained.
+        // Publish a complete logical state before running user destructors
+        // in arena rollback. Validation above guarantees no arena can reject
+        // its checkpoint; the only remaining failure is a panicking
+        // destructor in a discarded value, in which case every live index
+        // still lies in the checkpoint prefix, and only unreachable
+        // post-checkpoint storage can remain partially retained.
         self.root = root;
         self.size = size;
         self.adhash = adhash;
-        self.checkpoint_epoch = crate::new_checkpoint_epoch();
         self.store.tracer_mut().rollback_arena();
         self.store.rollback(store);
     }

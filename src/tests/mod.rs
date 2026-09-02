@@ -1,4 +1,5 @@
 mod adhash;
+mod adhash_oracle;
 mod basic;
 mod batch;
 mod bulk;
