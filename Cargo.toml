@@ -18,9 +18,9 @@ include = [
     "/NOTICE",
     "/Cargo.toml",
 ]
-description = "Rewindable hash map based on CHAMP — canonical shape, O(1) content fingerprint via AdHash, arena-backed COW with checkpoint/rollback"
+description = "Rewindable persistent hash map on CHAMP with O(1) content fingerprint and checkpoint rollback"
 categories = ["data-structures"]
-keywords = ["hashmap", "champ", "canonical", "adhash", "arena"]
+keywords = ["hashmap", "persistent", "immutable", "champ", "rollback"]
 
 [dependencies]
 safe-bump = { version = "0.3.0", path = "../safe-bump" }

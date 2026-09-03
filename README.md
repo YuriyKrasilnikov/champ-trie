@@ -309,4 +309,4 @@ new arena slots when interior nodes are copied.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](https://github.com/YuriyKrasilnikov/champ-trie/blob/main/LICENSE).
