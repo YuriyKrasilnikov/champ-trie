@@ -45,6 +45,12 @@ under "Changed".
 
 ### Changed
 
+- **Breaking:** `ChampMap::adhash` reports a different value than 0.2.0 for
+  the same set of entries. Key and value fingerprints are now derived from
+  one hash observation per value with a domain constant and a bijective
+  finalizer, so a fingerprint persisted under 0.2.0 does not compare equal
+  under 0.3.0 and has to be recomputed. Equality within one version is
+  unaffected.
 - **Breaking:** `ChampCheckpoint` is no longer `Copy` and its fields are no
   longer public; it stays `Clone`. Rolling back a clone of an already-applied
   checkpoint remains valid as long as its saved arena prefix is still
@@ -91,10 +97,11 @@ under "Changed".
   output with a domain-specific constant and running it through a fixed
   full-avalanche 64-bit finalizer; the finalizer is a bijection, so distinct
   domain constants still yield disjoint fingerprints. This redefines the
-  three fingerprint functions' output values; none were ever published (0.2.0
-  exposed only an undifferentiated `adhash::hash_one`), so no compatibility
-  promise is broken. `adhash::entry_adhash`'s formula and mixing seeds, which
-  0.2.0 did publish, are unchanged.
+  three fingerprint functions' output values, and with them the value
+  `ChampMap::adhash` reports for a given set of entries; see the breaking
+  note above. `adhash::entry_adhash`'s formula and mixing seeds, which 0.2.0
+  did publish, are unchanged, so the group structure is the same and only its
+  inputs moved.
 - `ChampMap`'s checkpoint-liveness token is now allocated lazily on the first
   `checkpoint()` call (`OnceLock<Arc<CheckpointEpoch>>`) instead of eagerly in
   `new()` and after every whole-map rebuild. A map that never checkpoints no
