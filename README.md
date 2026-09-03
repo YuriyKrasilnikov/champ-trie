@@ -12,20 +12,17 @@ The minimum supported Rust version is 1.96.
 
 ## Why champ-trie?
 
-| Feature | `champ-trie` | `im` | `rpds` | `hash-trie` |
-|---------|-------------|------|--------|-------------|
-| Algorithm | **CHAMP** | HAMT | HAMT | HAMT |
-| Canonical form | **yes, modulo full-hash collision entry order** | no | no | no |
+| Feature | `champ-trie` | `rpds` | `imbl` | `im` |
+|---------|-------------|--------|--------|------|
 | O(1) content fingerprint | **yes** (`AdHash`) | no | no | no |
-| Inline data in nodes | **yes** | no (leaf only) | no (leaf only) | no |
-| Multi-version persistence | no (single live version) | yes | yes | yes |
-| Checkpoint/rollback | **yes** | no | no | no |
-| Node ownership | **Arena** (sole owner) | `Arc<T>` | `Arc<T>` | `Arc<T>` |
-| `unsafe` in public API | **none** | yes | no | no |
-| Shared-reader `Send`/`Sync` | **yes** (both facades, when `K`/`V` qualify) | yes (`Arc`) | yes (`Arc`) | yes (`Arc`) |
+| Checkpoint and rollback | **yes** | no | no | no |
+| Canonical shape for equal content | **yes, modulo full-hash collision entry order** | no | no | no |
+| Multi-version persistence | no, one live version | yes | yes | yes |
+| `unsafe` anywhere in the chain | **none**, `#![forbid(unsafe_code)]` | in `archery` | in `imbl-sized-chunks` | in `sized-chunks` |
 
-Existing persistent map crates ([`im`](https://crates.io/crates/im),
-[`rpds`](https://crates.io/crates/rpds)) use classic HAMT. `champ-trie`
+Existing persistent map crates ([`rpds`](https://crates.io/crates/rpds),
+[`imbl`](https://crates.io/crates/imbl), [`im`](https://crates.io/crates/im))
+use classic HAMT. `champ-trie`
 implements the CHAMP algorithm (Steindorfer & Vinju, OOPSLA 2015), which
 provides properties HAMT lacks:
 
