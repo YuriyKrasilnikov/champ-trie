@@ -5,7 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - 2026-09-02
+## [0.3.0] - 2026-09-03
+
+This release rebuilds the hot paths and picks up validated arena handles.
+Building a map, building it in parallel and merging disjoint batches are
+several times faster than 0.2.0 once a map holds a thousand entries or more,
+and a handle into the backing arena is now rejected when it is stale instead
+of reading whatever value later took its slot. Maps of a handful of entries
+and short speculative rollbacks are slower than 0.2.0; the measured picture is
+under "Changed".
 
 ### Added
 
@@ -107,8 +115,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   batch at each level, instead of unconditionally probing all 32 fragments.
 - A single-host paired diagnostic comparison against the published v0.2.0
   crate (`benchmarks/release-comparison`) shows bulk construction, the
-  compatibility facade's construction, batch extension, and lookup on large
-  maps several times faster than v0.2.0. Construction and lookups on small
+  compatibility facade's construction and batch extension several times
+  faster than v0.2.0 on maps of a thousand entries and more, and lookup on
+  large maps roughly twice as fast. Construction and lookups on small
   maps (tens to about a thousand entries) remain somewhat slower than
   v0.2.0, because every trie hop now validates the arena capability behind
   it instead of trusting a bare index. Speculative insert-then-rollback
