@@ -253,14 +253,10 @@ their structural canonicality is modulo collision-entry permutation.
 | `insert` | O(d + c) | COW route copy plus collision-bucket scan/copy |
 | `remove` | O(d + c) | COW route copy + inlining plus collision-bucket scan/copy |
 | `adhash` | O(1) | incrementally maintained |
-| `checkpoint` | O(1), O(log s) right after a rollback | saves three arena cursors and fixed map metadata; each cursor reads its arena's archived segments when no allocation followed the last rollback |
+| `checkpoint` | O(1) | saves three arena cursors and fixed map metadata |
 | `rollback` | O(k) | k = items allocated since checkpoint |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
-
-Here `s` is the number of segments an arena still distinguishes after a
-rollback, reset or drain. A map that never rolls back keeps `s` at zero, and a
-speculative loop that rolls back to the same state keeps it at one.
 
 For collision-free routes the trie has at most 13 routed inner levels. Keys
 that share one full route hash use a collision bucket, so lookup and mutation

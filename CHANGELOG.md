@@ -74,7 +74,7 @@ under "Changed".
   256-entry bucket (and up to `u32::MAX` in principle).
 - `Extend` and `FromIterator` route through the new batch/bulk machinery
   instead of one `insert` call per item.
-- Checkpoint/rollback validity now depends on `safe-bump` 0.3.0's per-arena
+- Checkpoint/rollback validity now depends on `safe-bump` 0.3's per-arena
   allocation-tail-stamp validation (`Arena::validate_checkpoint`) across all
   three internal arenas (nodes, entries, children) instead of 0.2.0's bare
   saved lengths, which only checked `checkpoint.len <= current.len` per arena.
@@ -88,7 +88,7 @@ under "Changed".
   check could not distinguish, and could partially, non-transactionally apply
   when only some of the three arenas cleared that bar).
 - Raised the minimum supported Rust version from 1.93 to 1.96.
-- `safe-bump` dependency raised from `0.2.1` to `0.3.0`.
+- `safe-bump` dependency raised from `0.2.1` to `0.3.1`.
 - `adhash::route_hash`, `adhash::key_fingerprint`, and `adhash::value_fingerprint`
   now derive their three domains from one raw `DefaultHasher` observation of
   the hashed value instead of a separate, domain-prefix-seeded `DefaultHasher`

@@ -29,7 +29,7 @@ as nanoseconds:
   the arenas that do clear it before panicking on the one that does not,
   leaving the live map non-transactionally broken — an ordinary read afterward
   itself panics with an internal index-out-of-bounds. v0.3.0 depends on
-  `safe-bump` 0.3.0's per-arena allocation-tail stamp instead of a bare
+  `safe-bump` 0.3's per-arena allocation-tail stamp instead of a bare
   length: `ChampMap::rollback` validates all three arenas — nodes, entries,
   children — before changing anything, so a checkpoint whose prefix in *any*
   arena was discarded and replaced is rejected outright, before any mutation,
