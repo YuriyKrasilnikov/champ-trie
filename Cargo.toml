@@ -23,7 +23,7 @@ categories = ["data-structures"]
 keywords = ["hashmap", "persistent", "immutable", "champ", "rollback"]
 
 [dependencies]
-safe-bump = { version = "0.3.0", path = "../safe-bump" }
+safe-bump = "0.3.0"
 
 [lib]
 bench = false
