@@ -195,10 +195,8 @@ pair IDs and content witnesses for downstream analysis; it deliberately does
 not claim a performance winner from one hosted run.
 
 Criterion writes local reports under `target/criterion`. The GitHub
-`Benchmarks` workflow checks out the `safe-bump` repository at tag `v0.3.0`,
-which must exist on GitHub before this crate's own release — `champ-trie`
-`0.3.0` depends on the published `safe-bump` `0.3.0` — compiles every harness
-on pull requests, and runs both current and cross-version release suites on
+`Benchmarks` workflow compiles every harness on pull requests, and runs both
+current and cross-version release suites on
 `main`, version tags, a weekly schedule, and manual dispatch. Full runs
 publish both Criterion reports, raw
 output, a host passport, and a generated diagnostic point-ratio table carrying
