@@ -7,13 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - 2026-09-03
 
-This release rebuilds the hot paths and picks up validated arena handles.
-Building a map, building it in parallel and merging disjoint batches are
-several times faster than 0.2.0 once a map holds a thousand entries or more,
-and a handle into the backing arena is now rejected when it is stale instead
-of reading whatever value later took its slot. Maps of a handful of entries
-and short speculative rollbacks are slower than 0.2.0; the measured picture is
-under "Changed".
+This release adds three things 0.2.0 did not have: a checkpoint that can be
+rolled back, an O(1) content fingerprint, and a canonical trie shape. It also
+builds and merges large maps faster, and it makes every arena handle
+validated, which costs a lookup more than 0.2.0 charged. Take it for building
+and merging; weigh it if your workload is lookup-bound. The measured picture
+is under "Changed".
 
 ### Added
 
@@ -120,19 +119,20 @@ under "Changed".
 - Batch merge (`ChampMap::batch_extend` into an existing subtree) visits only
   the CHAMP fragments occupied by the old node or touched by the incoming
   batch at each level, instead of unconditionally probing all 32 fragments.
-- A single-host paired diagnostic comparison against the published v0.2.0
-  crate (`benchmarks/release-comparison`) shows bulk construction, the
-  compatibility facade's construction and batch extension several times
-  faster than v0.2.0 on maps of a thousand entries and more, and lookup on
-  large maps roughly twice as fast. Construction and lookups on small
-  maps (tens to about a thousand entries) remain somewhat slower than
-  v0.2.0, because every trie hop now validates the arena capability behind
-  it instead of trusting a bare index. Speculative insert-then-rollback
-  cycles on small maps remain markedly slower than v0.2.0, because a
-  rollback validates and truncates three arenas and restores the map's
-  summary fields, rather than comparing one saved length. This comparison is
-  a single-host paired diagnostic protocol, not a portable performance
-  guarantee — see `benchmarks/release-comparison/QUALITY.md`.
+- Measured against the published v0.2.0 by the repository benchmark workflow
+  with two estimators in one run, the paired alternating-order protocol and
+  same-process Criterion medians. At 65536 entries v0.3.0 builds in 0.43 to
+  0.51 of v0.2.0's time and merges in 0.42 to 0.62; `ChampMapSync` builds
+  16384 entries in 0.14, a figure that grows with core count and was taken
+  on four cores.
+- The same run costs 1.11 to 1.34 for lookup at every size, 1.09 to 1.42
+  inside a full-hash collision bucket, 1.5 to 3.2 on maps of a handful of
+  entries, and 2.6 to 4.4 for an insert-then-rollback cycle at 64 entries or
+  fewer. Every trie hop validates its arena handle instead of trusting a
+  bare index, the handle is 16 bytes wide rather than an offset, and a
+  rollback validates and truncates three arenas. Diagnostic figures from one
+  host; the protocol and its limits are in
+  `benchmarks/release-comparison/QUALITY.md`.
 
 ## [0.2.0] - 2026-02-23
 

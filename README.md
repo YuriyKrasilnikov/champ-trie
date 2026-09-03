@@ -53,7 +53,7 @@ outer one is supported; a checkpoint on a branch a rollback or whole-map
 rebuild discarded is rejected, even once unrelated later work has regrown the
 arena to a coincidentally equal length. There is no cheap `Clone` and no API
 for two coexisting versions; if you need multi-version persistence today, use
-`im`/`rpds`.
+`rpds` or `imbl`.
 
 ## Arena ownership — why not `Rc`/`Arc`?
 
@@ -170,6 +170,16 @@ APIs remain in the current suite, where each is compared with its real
 insert-loop or rebuild alternative instead of inventing a v0.2 API that never
 existed.
 
+On the four-core runner the workflow uses, v0.3.0 builds a 65536-entry map in
+0.43 to 0.51 of v0.2.0's time and merges one in 0.42 to 0.62; `ChampMapSync`
+builds 16384 entries in 0.14, a figure that grows with core count. It costs
+1.11 to 1.34 for lookup at every size, 1.09 to 1.42 inside a collision
+bucket, 1.5 to 3.2 on maps of a handful of entries, and 2.6 to 4.4 for an
+insert-then-rollback cycle at 64 entries or fewer: every trie hop validates
+its arena handle instead of trusting a bare offset, and the handle is 16
+bytes wide. Both estimators agree on every direction. Diagnostic figures from
+one host, not portable guarantees.
+
 Timing is accompanied by executable cross-version quality witnesses. They verify
 the v0.2 255-entry collision limit versus a live 256-entry v0.3 bucket, the
 v0.2 duplicated sync backend versus the size-transparent v0.3 compatibility
@@ -192,13 +202,12 @@ pair IDs and content witnesses for downstream analysis; it deliberately does
 not claim a performance winner from one hosted run.
 
 Criterion writes local reports under `target/criterion`. The GitHub
-`Benchmarks` workflow compiles every harness on pull requests, and runs both
-current and cross-version release suites on
-`main`, version tags, a weekly schedule, and manual dispatch. Full runs
-publish both Criterion reports, raw
-output, a host passport, and a generated diagnostic point-ratio table carrying
-each function's separate marginal confidence interval; the delta table is
-also written to the job summary and deliberately makes no paired verdict.
+`Benchmarks` workflow compiles every harness on pull requests and runs both
+the current and the cross-version suites on `main`, version tags, a weekly
+schedule, and manual dispatch. Full runs publish both Criterion reports, raw
+output, a host passport, and a generated diagnostic point-ratio table
+carrying each function's separate marginal confidence interval; the delta
+table is also written to the job summary and makes no paired verdict.
 
 `HashMap` is a familiar mutable-map baseline, not a claim of identical safety,
 hash policy, canonicality, rollback, or fingerprint semantics. Wall-clock
