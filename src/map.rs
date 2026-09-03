@@ -3,7 +3,7 @@
 use std::fmt;
 use std::hash::Hash;
 use std::ops;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::ChampCheckpoint;
 use crate::adhash;
@@ -14,7 +14,7 @@ use crate::ops::bulk;
 use crate::ops::get::get_recursive;
 #[cfg(test)]
 use crate::ops::get::{LookupWork, contains_collision_node, get_recursive_with_work};
-use crate::ops::insert::insert_root;
+use crate::ops::insert::{insert_root, prepare_entry};
 use crate::ops::rebuild;
 use crate::ops::remove::{RemoveOutcome, promote_root, remove_recursive};
 #[cfg(test)]
@@ -45,7 +45,13 @@ pub struct ChampMap<K, V> {
     root: Option<safe_bump::Idx<crate::node::Node<K, V>>>,
     size: usize,
     adhash: u64,
-    checkpoint_epoch: Arc<crate::CheckpointEpoch>,
+    // Lazily materialized: a map that never calls `checkpoint` never pays
+    // for the epoch token's heap allocation. `OnceLock` keeps the shared,
+    // `&self`-taking `checkpoint` safe under concurrent callers (see
+    // `sync_checkpoint_coexists_with_shared_readers`): the first caller
+    // performs the one allocation and every racing caller observes the same
+    // `Arc`.
+    checkpoint_epoch: OnceLock<Arc<crate::CheckpointEpoch>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -55,13 +61,13 @@ pub struct ChampMap<K, V> {
 impl<K, V> ChampMap<K, V> {
     /// Creates an empty map.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             store: ChampArena::new(),
             root: None,
             size: 0,
             adhash: 0,
-            checkpoint_epoch: crate::new_checkpoint_epoch(),
+            checkpoint_epoch: OnceLock::new(),
         }
     }
 
@@ -106,12 +112,15 @@ impl<K, V> ChampMap<K, V> {
     }
 
     fn checkpoint_raw(&self) -> ChampCheckpoint<K, V> {
+        let epoch = self
+            .checkpoint_epoch
+            .get_or_init(crate::new_checkpoint_epoch);
         ChampCheckpoint {
             store: self.store.checkpoint(),
             root: self.root,
             size: self.size,
             adhash: self.adhash,
-            epoch: Arc::clone(&self.checkpoint_epoch),
+            epoch: Arc::clone(epoch),
         }
     }
 
@@ -148,7 +157,9 @@ impl<K, V> ChampMap<K, V> {
     /// successfully.
     #[must_use]
     pub fn has_live_checkpoints(&self) -> bool {
-        Arc::strong_count(&self.checkpoint_epoch) > 1
+        self.checkpoint_epoch
+            .get()
+            .is_some_and(|epoch| Arc::strong_count(epoch) > 1)
     }
 
     /// Restores the map to a previously saved checkpoint.
@@ -364,15 +375,40 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     where
         I: IntoIterator<Item = (K, V)>,
     {
-        let root = self.root;
-        let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
-            batch::batch_extend_root(store, root, iter)
-        });
-        if !outcome.changed {
+        // Hashing and duplicate-key collapsing (`bulk::prepare_entries` /
+        // `batch::collect_batch`) touch only the input iterator and plain
+        // `Vec`/`HashMap` scratch space, never the arena, so a panic there
+        // has nothing to unwind. Only the construction/merge step that
+        // follows allocates and needs `rollback_allocations_on_unwind`.
+        let Some(old_root) = self.root else {
+            let prepared = bulk::prepare_entries(&mut self.store, iter);
+            if prepared.entries.is_empty() {
+                return;
+            }
+            let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
+                bulk::build_prepared_root(store, prepared)
+            });
+            let Some(new_root) = outcome.root else {
+                return;
+            };
+            self.root = Some(new_root);
+            self.size += outcome.size;
+            self.adhash = self.adhash.wrapping_add(outcome.adhash);
+            let t = self.store.tracer_mut();
+            t.update_root();
+            t.update_adhash();
+            return;
+        };
+
+        let entries = batch::collect_batch(&mut self.store, iter);
+        if entries.is_empty() {
             return;
         }
+        let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
+            batch::merge_node(store, old_root, entries, 0)
+        });
 
-        self.root = outcome.root;
+        self.root = Some(outcome.node);
         self.size += outcome.added;
         self.adhash = self.adhash.wrapping_add(outcome.adhash_delta);
         {
@@ -419,7 +455,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         self.root = outcome.root;
         self.size = outcome.size;
         self.adhash = outcome.adhash;
-        self.checkpoint_epoch = crate::new_checkpoint_epoch();
+        self.checkpoint_epoch = OnceLock::new();
         drop(retired);
     }
 
@@ -430,8 +466,12 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     ///
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let root = self.root;
+        // Hashing the key and value touches no arena state, so a panic from
+        // user `Hash` here has nothing to roll back; only grafting the
+        // entry into the tree below can leave orphaned allocations behind.
+        let entry = prepare_entry(&mut self.store, key, value);
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
-            insert_root(store, root, key, value)
+            insert_root(store, root, entry)
         });
         self.root = Some(outcome.node);
         self.adhash = self.adhash.wrapping_add(outcome.adhash_delta);

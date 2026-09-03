@@ -1,6 +1,5 @@
 //! Direct build-from-empty operation for CHAMP maps.
 
-use std::collections::HashMap;
 use std::hash::Hash;
 
 use safe_bump::Idx;
@@ -97,7 +96,7 @@ where
         store.tracer_mut().batch_dedup();
     }
 
-    validate_collision_capacity(&entries);
+    index_by_key.validate_collision_capacity();
 
     PreparedBuildInput {
         size: entries.len(),
@@ -128,17 +127,5 @@ where
         root: Some(root.node),
         size: prepared.size,
         adhash: prepared.adhash,
-    }
-}
-
-fn validate_collision_capacity<K, V>(entries: &[PreparedEntry<K, V>]) {
-    let mut counts: HashMap<u64, usize> = HashMap::new();
-    for entry in entries {
-        let count = counts.entry(entry.route_hash).or_insert(0);
-        *count += 1;
-        assert!(
-            u32::try_from(*count).is_ok(),
-            "collision node length exceeds u32 capacity"
-        );
     }
 }

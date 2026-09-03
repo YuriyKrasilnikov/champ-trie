@@ -6,21 +6,8 @@ use safe_bump::{Block, Idx};
 
 use crate::adhash;
 use crate::node::{self, Entry, Node};
-use crate::ops::bulk;
 use crate::ops::tree_builder::{self, PreparedEntry, PreparedEntryIndex};
 use crate::store::ChampStore;
-
-/// Outcome of applying a batch to an optional CHAMP root.
-pub struct BatchExtendOutcome<K, V> {
-    /// New root after the batch, or the old root when unchanged.
-    pub root: Option<Idx<Node<K, V>>>,
-    /// Number of keys added by the batch.
-    pub added: usize,
-    /// Wrapping `AdHash` delta to add to the map.
-    pub adhash_delta: u64,
-    /// Whether the map root and `AdHash` should be updated.
-    pub changed: bool,
-}
 
 /// Outcome of merging a non-empty batch into an existing subtree.
 pub struct BatchMergeOutcome<K, V> {
@@ -87,49 +74,16 @@ impl<K, V> MergeAccumulator<K, V> {
     }
 }
 
-/// Applies a batch of inserts/overwrites to an optional CHAMP root.
-pub fn batch_extend_root<K, V, S, I>(
-    store: &mut S,
-    root: Option<Idx<Node<K, V>>>,
-    iter: I,
-) -> BatchExtendOutcome<K, V>
-where
-    K: Hash + Eq + Clone,
-    V: Hash + Clone,
-    S: ChampStore<K, V>,
-    I: IntoIterator<Item = (K, V)>,
-{
-    if root.is_none() {
-        let outcome = bulk::build_root(store, iter);
-        return BatchExtendOutcome {
-            root: outcome.root,
-            added: outcome.size,
-            adhash_delta: outcome.adhash,
-            changed: outcome.root.is_some(),
-        };
-    }
-
-    let entries = collect_batch(store, iter);
-    if entries.is_empty() {
-        return BatchExtendOutcome {
-            root,
-            added: 0,
-            adhash_delta: 0,
-            changed: false,
-        };
-    }
-
-    let old_root = root.expect("checked above");
-    let outcome = merge_node(store, old_root, entries, 0);
-    BatchExtendOutcome {
-        root: Some(outcome.node),
-        added: outcome.added,
-        adhash_delta: outcome.adhash_delta,
-        changed: true,
-    }
-}
-
-fn collect_batch<K, V, S, I>(store: &mut S, iter: I) -> Vec<PreparedEntry<K, V>>
+/// Hashes and duplicate-collapses a raw input batch against an existing
+/// subtree without touching the arena.
+///
+/// This is the fallible-user-`Hash`-only prefix of a non-empty-root batch
+/// merge: every key/value observation and the `PreparedEntryIndex` dedup
+/// pass here read and write only the input iterator, a plain `Vec`, and a
+/// plain `HashMap` — never the arena — so a panic from user `Hash` here has
+/// no arena allocation to unwind. Only [`merge_node`], which follows and
+/// does allocate, needs rollback-on-panic protection.
+pub fn collect_batch<K, V, S, I>(store: &mut S, iter: I) -> Vec<PreparedEntry<K, V>>
 where
     K: Hash + Eq + Clone,
     V: Hash + Clone,
@@ -176,7 +130,15 @@ where
     entries
 }
 
-fn merge_node<K, V, S>(
+/// Merges already-prepared entries into an existing subtree via COW
+/// path-copy.
+///
+/// Allocation and fallible user `Clone` (copying survivor entries into the
+/// rebuilt blocks) are interleaved throughout this recursive rebuild, so
+/// every call is expected to run inside [`rollback_allocations_on_unwind`].
+///
+/// [`rollback_allocations_on_unwind`]: crate::store::rollback_allocations_on_unwind
+pub fn merge_node<K, V, S>(
     store: &mut S,
     node_idx: Idx<Node<K, V>>,
     entries: Vec<PreparedEntry<K, V>>,
@@ -240,17 +202,30 @@ where
     );
     store.tracer_mut().group_by_path();
     let mut buckets: [Vec<PreparedEntry<K, V>>; 32] = std::array::from_fn(|_| Vec::new());
+    // Every fragment already occupied by the old node must still be visited
+    // — even with an empty bucket — so its inline entry or child is carried
+    // over into the rebuilt bitmap order; every fragment a batch entry
+    // lands on must be visited too. Fragments touched by neither can only
+    // produce another no-op, so tracking the union up front lets the loop
+    // below skip straight past them instead of probing all 32 positions.
+    let mut touched = parts.data_map | parts.node_map;
     for entry in entries {
-        let frag = usize::try_from(node::fragment(entry.route_hash, shift))
-            .expect("a 5-bit trie fragment is at most 31 and fits usize");
-        buckets[frag].push(entry);
+        let frag = node::fragment(entry.route_hash, shift);
+        touched |= node::mask(frag);
+        let frag_index =
+            usize::try_from(frag).expect("a 5-bit trie fragment is at most 31 and fits usize");
+        buckets[frag_index].push(entry);
     }
 
     let mut merged = MergeAccumulator::new();
-    for (frag, bucket_ref) in buckets.iter_mut().enumerate() {
-        let bucket = std::mem::take(bucket_ref);
-        let frag = u32::try_from(frag).expect("fragment bucket index <= 31");
+    let mut remaining = touched;
+    while remaining != 0 {
+        let frag = remaining.trailing_zeros();
         let bit = node::mask(frag);
+        remaining &= !bit;
+        let frag_index =
+            usize::try_from(frag).expect("a 5-bit trie fragment is at most 31 and fits usize");
+        let bucket = std::mem::take(&mut buckets[frag_index]);
         merge_fragment(store, parts, &mut merged, bucket, bit, shift);
     }
 

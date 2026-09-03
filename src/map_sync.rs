@@ -39,7 +39,7 @@ pub struct ChampMapSync<K, V>(ChampMap<K, V>);
 impl<K, V> ChampMapSync<K, V> {
     /// Creates an empty map.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self(ChampMap::new())
     }
 }

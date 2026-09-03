@@ -16,7 +16,7 @@ pub struct ChampArena<K, V> {
 
 impl<K, V> ChampArena<K, V> {
     /// Creates an empty store.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             nodes: Arena::new(),
             entries: Arena::new(),

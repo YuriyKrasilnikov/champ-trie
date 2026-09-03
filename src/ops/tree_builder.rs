@@ -78,6 +78,32 @@ impl PreparedEntryIndex {
             },
         }
     }
+
+    /// Validates that no route bucket gathered more entries than a
+    /// collision node's `u32` length field can hold.
+    ///
+    /// Reuses the route buckets `record` already grouped during input
+    /// preparation instead of re-scanning the deduplicated entries into a
+    /// second, freshly built `route_hash -> count` map: every bucket's size
+    /// is already exactly `RouteIndices::One`'s implicit `1` or
+    /// `RouteIndices::Many`'s vector length.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any route hash gathered more than `u32::MAX` colliding
+    /// entries — the same boundary [`build_prepared_node`] enforces at
+    /// actual collision-node construction, checked here first so bulk
+    /// preparation can fail before any arena mutation begins.
+    pub fn validate_collision_capacity(&self) {
+        for indices in self.by_route.values() {
+            if let RouteIndices::Many(indices) = indices {
+                assert!(
+                    u32::try_from(indices.len()).is_ok(),
+                    "collision node length exceeds u32 capacity"
+                );
+            }
+        }
+    }
 }
 
 impl<K, V> PreparedEntry<K, V> {

@@ -85,6 +85,28 @@ fn v03_sync_facade_is_storage_transparent() {
 // — no branch identity — and `rollback` only asserts each length does not
 // exceed the current one. A checkpoint from a *discarded* branch that named a
 // length beyond the live arena is still caught by that assert — that scenario
+// Finds a key whose v0.3 (current) route hash does *not* share `other`'s
+// root fragment (lowest 5 bits), and that is not one of `exclude`.
+//
+// `champ_trie`'s route hash now derives its three domains from one raw hash
+// observation instead of a domain-prefix-seeded `DefaultHasher` per domain
+// (see `champ_trie::adhash`), which incidentally reassigns which small
+// integers share a root fragment. The literal key that witnesses this
+// scenario's inline (non-split) shape is therefore chosen relative to v0.3's
+// own route hash instead of relying on a hardcoded literal staying lucky
+// across an internal hash-scheme change — mirroring
+// `find_v02_root_fragment_collision` below for the opposite (non-colliding)
+// property.
+fn find_current_non_colliding_key(other: u64, exclude: &[u64]) -> u64 {
+    let target = champ_trie_current::adhash::route_hash(&other) & 0x1F;
+    (2..5000u64)
+        .find(|candidate| {
+            champ_trie_current::adhash::route_hash(candidate) & 0x1F != target
+                && !exclude.contains(candidate)
+        })
+        .expect("a non-colliding key exists within 5000 candidates")
+}
+
 // alone is not a differential witness, since v0.2 already rejects it
 // correctly. But once a rollback shrinks the arenas and a *different*, later
 // branch happens to regrow them back to the exact same lengths, the
@@ -170,7 +192,11 @@ fn v03_rejects_a_checkpoint_from_a_discarded_branch_transactionally() {
     let current_discarded = current.checkpoint();
     let current_discarded_arena_len = current.arena_len();
     current.rollback(current_retained);
-    current.insert(3, 99);
+    // Stays inline alongside `1` under v0.3's own route hash — unlike the
+    // literal `3` used on the v0.2 side above, which is free to (and does)
+    // collide with `1`'s root fragment under v0.3's reworked route hash.
+    let replacement_key = find_current_non_colliding_key(1, &[1, 2]);
+    current.insert(replacement_key, 99);
     assert_eq!(
         current.arena_len(),
         current_discarded_arena_len,
@@ -183,7 +209,7 @@ fn v03_rejects_a_checkpoint_from_a_discarded_branch_transactionally() {
         current.len(),
         current.adhash(),
         current.get(&1).copied(),
-        current.get(&3).copied(),
+        current.get(&replacement_key).copied(),
     );
     let result = catch_unwind(AssertUnwindSafe(|| current.rollback(current_discarded)));
     assert!(
@@ -195,7 +221,7 @@ fn v03_rejects_a_checkpoint_from_a_discarded_branch_transactionally() {
             current.len(),
             current.adhash(),
             current.get(&1).copied(),
-            current.get(&3).copied()
+            current.get(&replacement_key).copied()
         ),
         before,
         "a rejected rollback must leave the map untouched"

@@ -64,19 +64,18 @@ impl<K, V> Clone for InnerInsertLayout<K, V> {
 
 impl<K, V> Copy for InnerInsertLayout<K, V> {}
 
-/// Inserts a key-value pair at the map root, creating the root when absent.
+/// Hashes and packages a key-value pair into an [`Entry`] without touching
+/// the arena.
 ///
-/// This is the single root-level insert used by the map implementation.
-///
-pub fn insert_root<K, V, S>(
-    store: &mut S,
-    root: Option<Idx<Node<K, V>>>,
-    key: K,
-    value: V,
-) -> RootInsertOutcome<K, V>
+/// `K::hash` and `V::hash` are user code and may panic; since nothing here
+/// allocates, such a panic leaves no arena state to unwind. This
+/// deliberately runs outside `rollback_allocations_on_unwind` — only
+/// grafting the resulting entry into the tree ([`insert_root`]) allocates,
+/// so only that step needs rollback-on-panic protection.
+pub fn prepare_entry<K, V, S>(store: &mut S, key: K, value: V) -> Entry<K, V>
 where
-    K: Hash + Eq + Clone,
-    V: Hash + Clone,
+    K: Hash,
+    V: Hash,
     S: ChampStore<K, V>,
 {
     let key_hashes = adhash::observe_key(&key);
@@ -92,6 +91,26 @@ where
         contribution,
     };
     store.tracer_mut().create_entry();
+    entry
+}
+
+/// Grafts an already-prepared entry at the map root, creating the root when
+/// absent.
+///
+/// This is the single root-level insert used by the map implementation.
+///
+pub fn insert_root<K, V, S>(
+    store: &mut S,
+    root: Option<Idx<Node<K, V>>>,
+    entry: Entry<K, V>,
+) -> RootInsertOutcome<K, V>
+where
+    K: Hash + Eq + Clone,
+    V: Hash + Clone,
+    S: ChampStore<K, V>,
+{
+    let route_hash = entry.route_hash;
+    let contribution = entry.contribution;
 
     if let Some(root) = root {
         let outcome = insert_recursive(store, root, entry, 0);
