@@ -1,0 +1,57 @@
+//! Storage footprint of a [`ChampMap`].
+
+use std::mem::size_of;
+
+use safe_bump::Idx;
+
+use crate::memory::{ArenaCounts, MemoryReport};
+use crate::node::{Entry, Node};
+use crate::ops::memory::live_counts;
+use crate::store::ChampStore;
+
+use super::ChampMap;
+
+impl<K, V> ChampMap<K, V> {
+    /// Returns the total number of allocated items in each arena:
+    /// `(nodes, entries, children)`.
+    ///
+    /// Includes dead COW copies — reflects true memory footprint. The same
+    /// counts, together with live and capacity counts, are available from
+    /// [`memory_report`](Self::memory_report).
+    #[must_use]
+    pub fn arena_len(&self) -> (usize, usize, usize) {
+        self.store.arena_len()
+    }
+
+    /// Reports allocated, live and reserved slots of the three arenas,
+    /// with the byte size of one slot in each.
+    ///
+    /// Allocated and capacity counts are read in O(1); live counts walk the
+    /// trie, O(n) in the number of entries. Every count is exact at the
+    /// moment of the call. Bytes are the slot sizes of this map's key and
+    /// value types times the counts, without the arenas' fixed headers and
+    /// without heap memory the keys and values own themselves.
+    #[must_use]
+    pub fn memory_report(&self) -> MemoryReport {
+        let (nodes, entries, children) = self.store.arena_len();
+        let (nodes_cap, entries_cap, children_cap) = self.store.arena_capacity();
+        MemoryReport {
+            allocated: ArenaCounts {
+                nodes,
+                entries,
+                children,
+            },
+            capacity: ArenaCounts {
+                nodes: nodes_cap,
+                entries: entries_cap,
+                children: children_cap,
+            },
+            live: live_counts(&self.store, self.root),
+            slot_bytes: ArenaCounts {
+                nodes: size_of::<Node<K, V>>(),
+                entries: size_of::<Entry<K, V>>(),
+                children: size_of::<Idx<Node<K, V>>>(),
+            },
+        }
+    }
+}

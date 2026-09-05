@@ -86,6 +86,10 @@ pub trait ChampStore<K, V> {
     /// Includes dead COW copies — reflects true memory footprint.
     fn arena_len(&self) -> (usize, usize, usize);
 
+    /// Returns how many items each arena can hold before its backing storage
+    /// grows: `(nodes, entries, children)`.
+    fn arena_capacity(&self) -> (usize, usize, usize);
+
     /// Returns a shared reference to the operation counters.
     fn tracer(&self) -> &TraceCounters;
 

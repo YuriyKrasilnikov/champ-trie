@@ -6,6 +6,7 @@ pub mod bulk;
 pub mod fingerprint;
 pub mod get;
 pub mod insert;
+pub mod memory;
 pub mod rebuild;
 pub mod remove;
 pub mod trace;

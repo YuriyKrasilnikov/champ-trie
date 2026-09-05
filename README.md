@@ -265,6 +265,7 @@ their structural canonicality is modulo collision-entry permutation.
 | `rollback` | O(k) | k = items allocated since checkpoint |
 | `validate_checkpoint` | O(1) | checks the three saved arena cursors, mutates nothing |
 | `try_rollback` | O(k) | validated rollback; a rejected checkpoint is returned as an error |
+| `memory_report` | O(n) | walks the live trie; allocated and capacity counts are O(1) |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
 
@@ -303,7 +304,8 @@ new arena slots when interior nodes are copied.
   resident against 144 MiB for `build_from_iter` on the same entries (one
   host, release build). Build in bulk with `build_from_iter` or
   `batch_extend`; use checkpoint/rollback for speculative operations and
-  `extend_rebuild_whole_map` for long-lived maps.
+  `extend_rebuild_whole_map` for long-lived maps; `memory_report` shows the
+  allocated, live and dead slots of each arena at any moment.
 - **Hash collisions**: equal route hashes are handled correctly via collision
   nodes with linear search by `Eq`.
   A single 64-bit hash bucket holds up to `u32::MAX` colliding keys; every

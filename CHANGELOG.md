@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arena that rejected it (`CheckpointArena`) and the saved and current
   lengths. `rollback` keeps its panicking contract on top of it. Both are
   available on `ChampMapSync` through its dereference.
+- `ChampMap::memory_report` returns a `MemoryReport`: allocated, live and
+  reserved slots of the three arenas (`ArenaCounts`) with the byte size of
+  one slot in each, so the storage a rebuild would reclaim can be read
+  before deciding to rebuild.
 
 ## [0.3.0] - 2026-09-03
 

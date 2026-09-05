@@ -42,6 +42,7 @@ mod arena;
 mod checkpoint_error;
 mod map;
 mod map_sync;
+mod memory;
 mod ops;
 
 #[cfg(test)]
@@ -50,6 +51,7 @@ mod tests;
 pub use checkpoint_error::{ChampCheckpointError, CheckpointArena};
 pub use map::ChampMap;
 pub use map_sync::ChampMapSync;
+pub use memory::{ArenaCounts, MemoryReport};
 
 #[derive(Debug)]
 pub(crate) struct CheckpointEpoch;

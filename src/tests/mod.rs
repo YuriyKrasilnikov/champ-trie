@@ -7,6 +7,7 @@ mod canonical;
 mod checkpoint_errors;
 mod collision;
 mod completeness;
+mod memory_report;
 mod nfr;
 mod panic_safety;
 mod persistence;

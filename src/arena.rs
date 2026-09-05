@@ -105,6 +105,14 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         (self.nodes.len(), self.entries.len(), self.children.len())
     }
 
+    fn arena_capacity(&self) -> (usize, usize, usize) {
+        (
+            self.nodes.capacity(),
+            self.entries.capacity(),
+            self.children.capacity(),
+        )
+    }
+
     fn tracer(&self) -> &TraceCounters {
         &self.tracer
     }

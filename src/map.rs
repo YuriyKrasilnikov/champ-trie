@@ -21,6 +21,7 @@ use crate::ops::trace::TraceCounters;
 use crate::store::{ChampStore, rollback_allocations_on_unwind};
 
 mod checkpoint;
+mod memory;
 
 /// Rewindable hash map based on a CHAMP trie.
 ///
@@ -96,15 +97,6 @@ impl<K, V> ChampMap<K, V> {
     #[must_use]
     pub const fn adhash(&self) -> u64 {
         self.adhash
-    }
-
-    /// Returns the total number of allocated items in each arena:
-    /// `(nodes, entries, children)`.
-    ///
-    /// Includes dead COW copies — reflects true memory footprint.
-    #[must_use]
-    pub fn arena_len(&self) -> (usize, usize, usize) {
-        self.store.arena_len()
     }
 
     /// Returns test-only operation counters.
