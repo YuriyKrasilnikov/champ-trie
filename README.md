@@ -292,9 +292,14 @@ new arena slots when interior nodes are copied.
   further back to an earlier, outer one is supported; a checkpoint on a
   branch a rollback or whole-map rebuild discarded is rejected, even once
   later work regrows the arena to a coincidentally equal length.
-- **Arena waste**: COW path copying leaves dead slots in the arena.
-  Mitigated by checkpoint/rollback for speculative operations and by
-  explicit rebuild for long-lived maps.
+- **Arena waste**: COW path copying leaves dead slots in the arena, and a
+  loop of single inserts pays for it. One million `insert` calls with `u64`
+  keys and values leave the children arena at 95.4 million slots while the
+  live trie references 0.31 million, and the process peaks near 2 GiB
+  resident against 144 MiB for `build_from_iter` on the same entries (one
+  host, release build). Build in bulk with `build_from_iter` or
+  `batch_extend`; use checkpoint/rollback for speculative operations and
+  `extend_rebuild_whole_map` for long-lived maps.
 - **Hash collisions**: equal route hashes are handled correctly via collision
   nodes with linear search by `Eq`.
   A single 64-bit hash bucket holds up to `u32::MAX` colliding keys; every
