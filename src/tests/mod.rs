@@ -5,6 +5,7 @@ mod batch;
 mod bulk;
 mod canonical;
 mod checkpoint_errors;
+mod checkpoint_model;
 mod collision;
 mod completeness;
 mod memory_report;
