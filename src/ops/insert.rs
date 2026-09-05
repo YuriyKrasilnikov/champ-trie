@@ -7,6 +7,10 @@ use safe_bump::{Block, Idx};
 
 use crate::adhash;
 use crate::node::{self, Entry, Node};
+use crate::ops::blocks::{
+    children_inserting, children_replacing, clone_entry, entries_inserting, entries_removing,
+    entries_replacing,
+};
 use crate::store::ChampStore;
 
 /// Outcome of a recursive insert.
@@ -251,7 +255,7 @@ where
         (old.contribution, old.value.clone())
     };
     let delta = entry.contribution.wrapping_sub(old_contrib);
-    let entries = build_entries_replacing(store, parts.data, pos, entry);
+    let entries = entries_replacing(store, parts.data, pos, entry);
     let new_data = store.alloc_entries(entries);
     {
         let t = store.tracer_mut();
@@ -298,8 +302,8 @@ where
     let new_data_map = parts.data_map & !layout.bit;
     let new_node_map = node::with_disjoint_bit(parts.node_map, layout.bit);
     let child_pos = node::index(new_node_map, layout.bit);
-    let entries = build_entries_removing(store, parts.data, pos);
-    let children = build_children_inserting(store, parts.children, child_pos, subtree);
+    let entries = entries_removing(store, parts.data, pos);
+    let children = children_inserting(store, parts.children, child_pos, subtree);
     let new_data = store.alloc_entries(entries);
     let new_children = store.alloc_children(children);
     {
@@ -343,7 +347,7 @@ where
     let old_child = *store.get_child(node::block_index(parts.children, child_pos));
     store.tracer_mut().read_child();
     let outcome = insert_recursive(store, old_child, entry, node::next_shift(layout.shift));
-    let children = build_children_replacing(store, parts.children, child_pos, outcome.node);
+    let children = children_replacing(store, parts.children, child_pos, outcome.node);
     let new_children = store.alloc_children(children);
     {
         let t = store.tracer_mut();
@@ -384,7 +388,7 @@ where
     let new_data_map = node::with_disjoint_bit(parts.data_map, layout.bit);
     let insert_at = node::index(new_data_map, layout.bit);
     let new_contrib = entry.contribution;
-    let entries = build_entries_inserting(store, parts.data, insert_at, entry);
+    let entries = entries_inserting(store, parts.data, insert_at, entry);
     let new_data = store.alloc_entries(entries);
     {
         let t = store.tracer_mut();
@@ -445,7 +449,7 @@ where
                 (e.contribution, e.value.clone())
             };
             let delta = entry.contribution.wrapping_sub(old_contrib);
-            let replacement = build_entries_replacing(store, entries_block, i, entry);
+            let replacement = entries_replacing(store, entries_block, i, entry);
             let new_entries = store.alloc_entries(replacement);
             {
                 let t = store.tracer_mut();
@@ -568,116 +572,4 @@ where
         children,
         adhash: c1.wrapping_add(c2),
     })
-}
-
-// ---------------------------------------------------------------------------
-// Entry / children block builders
-// ---------------------------------------------------------------------------
-
-fn clone_entry<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
-    idx: Idx<Entry<K, V>>,
-) -> Entry<K, V> {
-    let e = store.get_entry(idx);
-    Entry {
-        route_hash: e.route_hash,
-        key: e.key.clone(),
-        value: e.value.clone(),
-        contribution: e.contribution,
-    }
-}
-
-fn build_entries_inserting<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
-    block: Block<Entry<K, V>>,
-    at: usize,
-    entry: Entry<K, V>,
-) -> Vec<Entry<K, V>> {
-    let len = block.len();
-    let mut out = Vec::with_capacity(len + 1);
-    for i in 0..at {
-        out.push(clone_entry(store, node::block_index(block, i)));
-    }
-    out.push(entry);
-    for i in at..len {
-        out.push(clone_entry(store, node::block_index(block, i)));
-    }
-    out
-}
-
-fn build_entries_replacing<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
-    block: Block<Entry<K, V>>,
-    at: usize,
-    entry: Entry<K, V>,
-) -> Vec<Entry<K, V>> {
-    let len = block.len();
-    assert!(at < len, "replacement position must be inside entry block");
-    let mut out = Vec::with_capacity(len);
-    for i in 0..at {
-        out.push(clone_entry(store, node::block_index(block, i)));
-    }
-    out.push(entry);
-    for i in (at + 1)..len {
-        out.push(clone_entry(store, node::block_index(block, i)));
-    }
-    out
-}
-
-fn build_entries_removing<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
-    block: Block<Entry<K, V>>,
-    at: usize,
-) -> Vec<Entry<K, V>> {
-    let len = block.len();
-    assert!(at < len, "removal position must be inside entry block");
-    let mut out = Vec::with_capacity(len - 1);
-    for i in 0..len {
-        if i != at {
-            out.push(clone_entry(store, node::block_index(block, i)));
-        }
-    }
-    out
-}
-
-fn build_children_inserting<K, V, S: ChampStore<K, V>>(
-    store: &S,
-    block: Block<Idx<Node<K, V>>>,
-    at: usize,
-    child: Idx<Node<K, V>>,
-) -> Vec<Idx<Node<K, V>>> {
-    let len = block.len();
-    assert!(
-        at <= len,
-        "insertion position must be inside child block boundary"
-    );
-    let mut out = Vec::with_capacity(len + 1);
-    for i in 0..at {
-        out.push(*store.get_child(node::block_index(block, i)));
-    }
-    out.push(child);
-    for i in at..len {
-        out.push(*store.get_child(node::block_index(block, i)));
-    }
-    out
-}
-
-fn build_children_replacing<K, V, S: ChampStore<K, V>>(
-    store: &S,
-    block: Block<Idx<Node<K, V>>>,
-    at: usize,
-    child: Idx<Node<K, V>>,
-) -> Vec<Idx<Node<K, V>>> {
-    let len = block.len();
-    assert!(at < len, "replacement position must be inside child block");
-    let mut out = Vec::with_capacity(len);
-    for i in 0..at {
-        out.push(*store.get_child(node::block_index(block, i)));
-    }
-    out.push(child);
-    let after = at.checked_add(1).expect("valid child position plus one");
-    for i in after..len {
-        out.push(*store.get_child(node::block_index(block, i)));
-    }
-    out
 }

@@ -1,6 +1,7 @@
 //! Trie operations.
 
 pub mod batch;
+pub mod blocks;
 pub mod bulk;
 #[cfg(test)]
 pub mod fingerprint;

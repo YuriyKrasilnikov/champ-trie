@@ -6,6 +6,7 @@ use safe_bump::{Block, Idx};
 
 use crate::adhash;
 use crate::node::{self, Entry, Node};
+use crate::ops::blocks::clone_entry;
 use crate::ops::tree_builder::{self, PreparedEntry, PreparedEntryIndex};
 use crate::store::ChampStore;
 
@@ -564,18 +565,5 @@ where
         node,
         added,
         adhash_delta,
-    }
-}
-
-fn clone_entry<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
-    idx: Idx<Entry<K, V>>,
-) -> Entry<K, V> {
-    let entry = store.get_entry(idx);
-    Entry {
-        route_hash: entry.route_hash,
-        key: entry.key.clone(),
-        value: entry.value.clone(),
-        contribution: entry.contribution,
     }
 }

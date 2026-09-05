@@ -13,6 +13,10 @@ use std::hash::Hash;
 use safe_bump::{Block, Idx};
 
 use crate::node::{self, Entry, Node};
+use crate::ops::blocks::{
+    bitmap_len, children_removing, children_replacing, clone_entry, entries_inserting,
+    entries_removing,
+};
 use crate::store::ChampStore;
 
 /// Outcome of removing a key from a subtree.
@@ -283,7 +287,7 @@ where
         );
     }
 
-    let entries = build_entries_removing(ctx.store, parts.data, pos);
+    let entries = entries_removing(ctx.store, parts.data, pos);
     let new_data = ctx.store.alloc_entries(entries);
     {
         let t = ctx.store.tracer_mut();
@@ -381,7 +385,7 @@ fn replace_child<K, V, S>(
 where
     S: ChampStore<K, V>,
 {
-    let children = build_children_replacing(ctx.store, parts.children, child_pos, new_child);
+    let children = children_replacing(ctx.store, parts.children, child_pos, new_child);
     let new_children = ctx.store.alloc_children(children);
     {
         let t = ctx.store.tracer_mut();
@@ -433,8 +437,8 @@ where
     ctx.store.tracer_mut().create_entry();
 
     let data_insert_at = node::index(new_data_map, bit);
-    let entries = build_entries_inserting(ctx.store, parts.data, data_insert_at, survivor);
-    let children = build_children_removing(ctx.store, parts.children, child_pos);
+    let entries = entries_inserting(ctx.store, parts.data, data_insert_at, survivor);
+    let children = children_removing(ctx.store, parts.children, child_pos);
 
     let new_data = ctx.store.alloc_entries(entries);
     let new_children = ctx.store.alloc_children(children);
@@ -524,7 +528,7 @@ where
             );
         }
 
-        let replacement = build_entries_removing(ctx.store, entries, i);
+        let replacement = entries_removing(ctx.store, entries, i);
         let new_entries = ctx.store.alloc_entries(replacement);
         {
             let t = ctx.store.tracer_mut();
@@ -569,99 +573,4 @@ fn replaced_outcome<K, V>(node: Idx<Node<K, V>>, removal: Removal<V>) -> RemoveO
         adhash_delta: removal.adhash_delta,
         removed_value: removal.value,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers (shared with insert.rs via copy — small, private)
-// ---------------------------------------------------------------------------
-
-fn bitmap_len(bitmap: u32) -> usize {
-    usize::try_from(bitmap.count_ones()).expect("popcount of u32 fits usize")
-}
-
-fn clone_entry<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
-    idx: Idx<Entry<K, V>>,
-) -> Entry<K, V> {
-    let e = store.get_entry(idx);
-    Entry {
-        route_hash: e.route_hash,
-        key: e.key.clone(),
-        value: e.value.clone(),
-        contribution: e.contribution,
-    }
-}
-
-fn build_entries_inserting<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
-    block: Block<Entry<K, V>>,
-    at: usize,
-    entry: Entry<K, V>,
-) -> Vec<Entry<K, V>> {
-    let len = block.len();
-    assert!(
-        at <= len,
-        "insertion position must be inside entry block boundary"
-    );
-    let mut out = Vec::with_capacity(len + 1);
-    for i in 0..at {
-        out.push(clone_entry(store, node::block_index(block, i)));
-    }
-    out.push(entry);
-    for i in at..len {
-        out.push(clone_entry(store, node::block_index(block, i)));
-    }
-    out
-}
-
-fn build_entries_removing<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
-    block: Block<Entry<K, V>>,
-    at: usize,
-) -> Vec<Entry<K, V>> {
-    let len = block.len();
-    assert!(at < len, "removal position must be inside entry block");
-    let mut out = Vec::with_capacity(len - 1);
-    for i in 0..len {
-        if i != at {
-            out.push(clone_entry(store, node::block_index(block, i)));
-        }
-    }
-    out
-}
-
-fn build_children_replacing<K, V, S: ChampStore<K, V>>(
-    store: &S,
-    block: Block<Idx<Node<K, V>>>,
-    at: usize,
-    child: Idx<Node<K, V>>,
-) -> Vec<Idx<Node<K, V>>> {
-    let len = block.len();
-    assert!(at < len, "replacement position must be inside child block");
-    let mut out = Vec::with_capacity(len);
-    for i in 0..at {
-        out.push(*store.get_child(node::block_index(block, i)));
-    }
-    out.push(child);
-    let after = at.checked_add(1).expect("valid child position plus one");
-    for i in after..len {
-        out.push(*store.get_child(node::block_index(block, i)));
-    }
-    out
-}
-
-fn build_children_removing<K, V, S: ChampStore<K, V>>(
-    store: &S,
-    block: Block<Idx<Node<K, V>>>,
-    at: usize,
-) -> Vec<Idx<Node<K, V>>> {
-    let len = block.len();
-    assert!(at < len, "removal position must be inside child block");
-    let mut out = Vec::with_capacity(len - 1);
-    for i in 0..len {
-        if i != at {
-            out.push(*store.get_child(node::block_index(block, i)));
-        }
-    }
-    out
 }
