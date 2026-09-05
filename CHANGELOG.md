@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `ChampMap::validate_checkpoint` reports whether a checkpoint would be
+  accepted by a rollback, without changing the map.
+- `ChampMap::try_rollback` restores a checkpoint and returns
+  `ChampCheckpointError` instead of panicking when the checkpoint is
+  foreign, already discarded, or discarded and replaced; the error names the
+  arena that rejected it (`CheckpointArena`) and the saved and current
+  lengths. `rollback` keeps its panicking contract on top of it. Both are
+  available on `ChampMapSync` through its dereference.
+
 ## [0.3.0] - 2026-09-03
 
 This release adds three things 0.2.0 did not have: a checkpoint that can be

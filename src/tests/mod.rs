@@ -4,6 +4,7 @@ mod basic;
 mod batch;
 mod bulk;
 mod canonical;
+mod checkpoint_errors;
 mod collision;
 mod completeness;
 mod nfr;

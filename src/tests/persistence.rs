@@ -1,11 +1,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use safe_bump::CheckpointError;
-
 use crate::arena::ChampArena;
 use crate::node::{Entry, Node};
-use crate::store::{ChampStore, StoreCheckpoint, StoreCheckpointError};
-use crate::{ChampMap, ChampMapSync};
+use crate::store::{ChampStore, StoreCheckpoint};
+use crate::{ChampCheckpointError, ChampMap, ChampMapSync, CheckpointArena};
 
 #[test]
 fn checkpoint_tokens_track_exact_epoch_liveness() {
@@ -417,9 +415,9 @@ fn store_checkpoint_validation_rejects_one_bad_arena_without_touching_the_others
 
     assert_eq!(
         store.validate_checkpoint(mixed),
-        Err(StoreCheckpointError::Children(
-            CheckpointError::ForeignArena
-        )),
+        Err(ChampCheckpointError::ForeignMap {
+            arena: CheckpointArena::Children
+        }),
         "the foreign children checkpoint must be reported, independent of the \
          genuinely valid nodes/entries prefix"
     );

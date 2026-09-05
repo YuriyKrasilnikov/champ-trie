@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::ChampCheckpoint;
 use crate::store::ChampStore;
+use crate::{ChampCheckpoint, ChampCheckpointError};
 
 use super::ChampMap;
 
@@ -164,6 +164,35 @@ impl<K, V> ChampMap<K, V> {
     /// after the panic is caught; storage may retain an unreachable suffix
     /// that cleanup did not finish dropping.
     pub fn rollback(&mut self, cp: ChampCheckpoint<K, V>) {
+        if let Err(error) = self.try_rollback(cp) {
+            panic!("foreign or stale checkpoint: {error}");
+        }
+    }
+
+    /// Restores the map to a previously saved checkpoint, reporting a
+    /// rejected checkpoint instead of panicking.
+    ///
+    /// Every arena is validated before anything changes, so a rejected
+    /// checkpoint leaves the map exactly as it was. The handle is consumed
+    /// either way: a rejected checkpoint names a prefix that has been
+    /// discarded and cannot come back, and once consumed it stops counting
+    /// toward [`has_live_checkpoints`](Self::has_live_checkpoints). What a
+    /// successful rollback restores, and what it cannot rewind, is described
+    /// under [`rollback`](Self::rollback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChampCheckpointError`] naming the first arena, in nodes,
+    /// entries, children order, whose saved prefix belongs to another map or
+    /// to storage a rebuild replaced, has already been discarded by an
+    /// earlier rollback, or was discarded and replaced by unrelated work.
+    ///
+    /// # Panics
+    ///
+    /// Only a destructor of a discarded key or value can panic, after
+    /// validation succeeded and the checkpoint state was published; see
+    /// [`rollback`](Self::rollback).
+    pub fn try_rollback(&mut self, cp: ChampCheckpoint<K, V>) -> Result<(), ChampCheckpointError> {
         let ChampCheckpoint {
             store,
             root,
@@ -171,13 +200,11 @@ impl<K, V> ChampMap<K, V> {
             adhash,
             epoch,
         } = cp;
-        if let Err(error) = self.store.validate_checkpoint(store) {
-            panic!("foreign or stale checkpoint: {error}");
-        }
-        // `rollback` takes `cp` by value so that applying it also consumes
-        // this handle: `epoch` is not read for validation anymore, but
-        // dropping it here still stops it from counting toward
-        // `has_live_checkpoints`.
+        self.store.validate_checkpoint(store)?;
+        // The handle is taken by value so that applying it also consumes
+        // it: `epoch` is not read for validation, but dropping it here stops
+        // it from counting toward `has_live_checkpoints`. On the error path
+        // above it is dropped with the rest of `cp` for the same reason.
         drop(epoch);
 
         // Publish a complete logical state before running user destructors
@@ -191,5 +218,27 @@ impl<K, V> ChampMap<K, V> {
         self.adhash = adhash;
         self.store.tracer_mut().rollback_arena();
         self.store.rollback(store);
+        Ok(())
+    }
+
+    /// Checks whether `cp` would be accepted by a rollback right now, without
+    /// changing the map.
+    ///
+    /// `Ok(())` means all three arenas still hold the prefix the checkpoint
+    /// saved, so [`try_rollback`](Self::try_rollback) with this checkpoint
+    /// cannot fail validation. It does not promise that rollback returns
+    /// normally: a destructor of a discarded key or value may still panic
+    /// (see [`rollback`](Self::rollback)).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChampCheckpointError`] naming the first arena, in nodes,
+    /// entries, children order, whose saved prefix is foreign, already
+    /// discarded, or discarded and replaced.
+    pub fn validate_checkpoint(
+        &self,
+        cp: &ChampCheckpoint<K, V>,
+    ) -> Result<(), ChampCheckpointError> {
+        self.store.validate_checkpoint(cp.store)
     }
 }

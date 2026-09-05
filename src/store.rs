@@ -1,9 +1,9 @@
 //! Storage abstraction for CHAMP trie operations.
 
-use safe_bump::{Block, Checkpoint, CheckpointError, Idx};
-use std::fmt;
+use safe_bump::{Block, Checkpoint, Idx};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+use crate::ChampCheckpointError;
 use crate::node::{Entry, Node};
 use crate::ops::trace::TraceCounters;
 
@@ -26,37 +26,6 @@ impl<K, V> Clone for StoreCheckpoint<K, V> {
 }
 
 impl<K, V> Copy for StoreCheckpoint<K, V> {}
-
-/// Reason a [`StoreCheckpoint`] does not validate against the current state
-/// of the arena it names.
-///
-/// Names which of the three arenas rejected the checkpoint first (checked in
-/// nodes, entries, children order) together with the underlying `safe-bump`
-/// [`CheckpointError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreCheckpointError {
-    /// The nodes arena checkpoint is foreign, beyond the current length, or
-    /// names a discarded and replaced prefix.
-    Nodes(CheckpointError),
-    /// The entries arena checkpoint is foreign, beyond the current length, or
-    /// names a discarded and replaced prefix.
-    Entries(CheckpointError),
-    /// The children arena checkpoint is foreign, beyond the current length,
-    /// or names a discarded and replaced prefix.
-    Children(CheckpointError),
-}
-
-impl fmt::Display for StoreCheckpointError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Nodes(error) => write!(f, "nodes arena: {error}"),
-            Self::Entries(error) => write!(f, "entries arena: {error}"),
-            Self::Children(error) => write!(f, "children arena: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StoreCheckpointError {}
 
 /// Storage backend for CHAMP operations.
 ///
@@ -103,10 +72,10 @@ pub trait ChampStore<K, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreCheckpointError`] naming the first arena (nodes,
+    /// Returns [`ChampCheckpointError`] naming the first arena (nodes,
     /// entries, then children) whose saved prefix is foreign, beyond the
     /// current length, or was discarded and replaced.
-    fn validate_checkpoint(&self, cp: StoreCheckpoint<K, V>) -> Result<(), StoreCheckpointError>;
+    fn validate_checkpoint(&self, cp: StoreCheckpoint<K, V>) -> Result<(), ChampCheckpointError>;
 
     /// Rolls back all three arenas to a previous checkpoint.
     fn rollback(&mut self, cp: StoreCheckpoint<K, V>);

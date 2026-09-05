@@ -51,9 +51,11 @@ stays valid for as long as its saved arena prefix is untouched, so rolling
 back to an inner checkpoint and later rolling back further to an earlier,
 outer one is supported; a checkpoint on a branch a rollback or whole-map
 rebuild discarded is rejected, even once unrelated later work has regrown the
-arena to a coincidentally equal length. There is no cheap `Clone` and no API
-for two coexisting versions; if you need multi-version persistence today, use
-`rpds` or `imbl`.
+arena to a coincidentally equal length. `validate_checkpoint` answers whether
+a checkpoint would be accepted without changing the map, and `try_rollback`
+reports a rejected checkpoint as a `ChampCheckpointError` instead of
+panicking. There is no cheap `Clone` and no API for two coexisting versions;
+if you need multi-version persistence today, use `rpds` or `imbl`.
 
 ## Arena ownership — why not `Rc`/`Arc`?
 
@@ -261,6 +263,8 @@ their structural canonicality is modulo collision-entry permutation.
 | `adhash` | O(1) | incrementally maintained |
 | `checkpoint` | O(1) | saves three arena cursors and fixed map metadata |
 | `rollback` | O(k) | k = items allocated since checkpoint |
+| `validate_checkpoint` | O(1) | checks the three saved arena cursors, mutates nothing |
+| `try_rollback` | O(k) | validated rollback; a rejected checkpoint is returned as an error |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
 
