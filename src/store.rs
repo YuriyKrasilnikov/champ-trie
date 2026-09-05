@@ -3,9 +3,9 @@
 use safe_bump::{Block, Checkpoint, Idx};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use crate::ChampCheckpointError;
 use crate::node::{Entry, Node};
 use crate::ops::trace::TraceCounters;
+use crate::{ArenaCounts, ChampCheckpointError};
 
 /// Saved state of the three storage arenas.
 pub struct StoreCheckpoint<K, V> {
@@ -26,6 +26,17 @@ impl<K, V> Clone for StoreCheckpoint<K, V> {
 }
 
 impl<K, V> Copy for StoreCheckpoint<K, V> {}
+
+impl<K, V> StoreCheckpoint<K, V> {
+    /// Length of the prefix saved in each arena.
+    pub const fn lengths(self) -> ArenaCounts {
+        ArenaCounts {
+            nodes: self.nodes.len(),
+            entries: self.entries.len(),
+            children: self.children.len(),
+        }
+    }
+}
 
 /// Storage backend for CHAMP operations.
 ///

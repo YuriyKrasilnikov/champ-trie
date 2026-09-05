@@ -44,6 +44,7 @@ mod map;
 mod map_sync;
 mod memory;
 mod ops;
+mod registry;
 
 #[cfg(test)]
 mod tests;
@@ -53,36 +54,43 @@ pub use map::ChampMap;
 pub use map_sync::ChampMapSync;
 pub use memory::{ArenaCounts, MemoryReport};
 
-#[derive(Debug)]
-pub(crate) struct CheckpointEpoch;
-
-pub(crate) fn new_checkpoint_epoch() -> Arc<CheckpointEpoch> {
-    Arc::new(CheckpointEpoch)
-}
-
 /// Saved map state for rollback.
 ///
 /// Created by [`ChampMap::checkpoint`]. The operation is also available on
 /// [`ChampMapSync`] through its
 /// transparent compatibility dereference. Restoring via `rollback` discards
 /// all changes made after the checkpoint.
+///
+/// A checkpoint holds no key or value: it names a prefix of the map's
+/// storage and the root, length and fingerprint at that moment. Clones share
+/// one registration in the map; the map counts the checkpoint as live until
+/// the last clone is applied or dropped.
 pub struct ChampCheckpoint<K, V> {
     store: store::StoreCheckpoint<K, V>,
     root: Option<Idx<node::Node<K, V>>>,
     size: usize,
     adhash: u64,
-    epoch: Arc<CheckpointEpoch>,
+    registry: Arc<registry::Registry>,
+    ticket: registry::Ticket,
 }
 
 impl<K, V> Clone for ChampCheckpoint<K, V> {
     fn clone(&self) -> Self {
+        self.registry.retain(self.ticket);
         Self {
             store: self.store,
             root: self.root,
             size: self.size,
             adhash: self.adhash,
-            epoch: Arc::clone(&self.epoch),
+            registry: Arc::clone(&self.registry),
+            ticket: self.ticket,
         }
+    }
+}
+
+impl<K, V> Drop for ChampCheckpoint<K, V> {
+    fn drop(&mut self) {
+        self.registry.release(self.ticket);
     }
 }
 

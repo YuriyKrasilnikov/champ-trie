@@ -1,0 +1,303 @@
+//! The checkpoint registry: front, discarding, handle counting, record
+//! reuse, concurrency and auto-traits.
+
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+use crate::{ArenaCounts, ChampCheckpoint, ChampMap};
+
+fn allocated(map: &ChampMap<u64, u64>) -> ArenaCounts {
+    map.memory_report().allocated
+}
+
+const NONE: ArenaCounts = ArenaCounts {
+    nodes: 0,
+    entries: 0,
+    children: 0,
+};
+
+#[test]
+fn the_front_follows_the_longest_live_checkpoint() {
+    let mut map = ChampMap::new();
+    assert_eq!(map.checkpoint_front(), NONE);
+    map.insert(1_u64, 10_u64);
+    assert_eq!(
+        map.checkpoint_front(),
+        NONE,
+        "allocation alone never moves the front"
+    );
+
+    let a = map.checkpoint();
+    let at_a = allocated(&map);
+    assert_eq!(map.checkpoint_front(), at_a);
+    map.insert(2, 20);
+    assert_eq!(map.checkpoint_front(), at_a);
+
+    let b = map.checkpoint();
+    let at_b = allocated(&map);
+    assert!(at_b.nodes > at_a.nodes || at_b.entries > at_a.entries);
+    assert_eq!(map.checkpoint_front(), at_b);
+
+    drop(b);
+    assert_eq!(
+        map.checkpoint_front(),
+        at_a,
+        "the front falls back to the longest remaining handle"
+    );
+    drop(a);
+    assert_eq!(map.checkpoint_front(), NONE);
+    assert!(!map.has_live_checkpoints());
+}
+
+#[test]
+fn a_rollback_discards_longer_checkpoints_and_lowers_the_front() {
+    let mut map = ChampMap::new();
+    map.insert(1_u64, 10_u64);
+    let a = map.checkpoint();
+    let at_a = allocated(&map);
+    map.insert(2, 20);
+    let b = map.checkpoint();
+    map.insert(3, 30);
+    let c = map.checkpoint();
+
+    map.rollback(a.clone());
+
+    assert!(map.registry_holds(&a));
+    assert!(!map.registry_holds(&b));
+    assert!(!map.registry_holds(&c));
+    assert!(map.validate_checkpoint(&b).is_err());
+    assert!(map.validate_checkpoint(&c).is_err());
+    assert_eq!(map.checkpoint_front(), at_a);
+    assert!(map.has_live_checkpoints());
+
+    drop(b);
+    assert_eq!(
+        map.checkpoint_front(),
+        at_a,
+        "dropping a discarded handle leaves the front alone"
+    );
+    drop(c);
+    assert!(map.has_live_checkpoints(), "`a` is still held");
+
+    // A checkpoint taken at the same lengths names the same prefix: rolling
+    // back to the older handle leaves it valid, and the front where it was.
+    let a_again = map.checkpoint();
+    assert_eq!(allocated(&map), at_a);
+    map.rollback(a);
+    assert!(map.registry_holds(&a_again));
+    assert_eq!(map.validate_checkpoint(&a_again), Ok(()));
+    assert_eq!(map.checkpoint_front(), at_a);
+    drop(a_again);
+    assert_eq!(map.checkpoint_front(), NONE);
+}
+
+#[test]
+fn a_whole_map_rebuild_starts_a_new_registry() {
+    let mut map = ChampMap::new();
+    map.insert(1_u64, 10_u64);
+    let before = map.checkpoint();
+    map.extend_rebuild_whole_map(std::iter::once((2, 20)));
+
+    assert!(!map.registry_holds(&before));
+    assert!(map.validate_checkpoint(&before).is_err());
+    assert!(
+        !map.has_live_checkpoints(),
+        "handles of the replaced storage do not count"
+    );
+    assert_eq!(map.checkpoint_front(), NONE);
+
+    let after = map.checkpoint();
+    assert_eq!(map.registry_slots(), 1, "the new registry starts empty");
+    assert!(map.registry_holds(&after));
+    drop(before);
+    assert!(map.has_live_checkpoints());
+}
+
+#[test]
+fn clones_share_one_record_until_the_last_one_is_gone() {
+    let mut map = ChampMap::new();
+    map.insert(1_u64, 10_u64);
+    let a = map.checkpoint();
+    let clones: Vec<ChampCheckpoint<u64, u64>> = (0..3).map(|_| a.clone()).collect();
+    assert_eq!(map.registry_slots(), 1);
+    assert!(clones.iter().all(|c| c.ticket == a.ticket));
+
+    map.insert(2, 20);
+    map.rollback(a);
+    assert!(map.has_live_checkpoints(), "clones keep the record held");
+    for clone in clones {
+        assert_eq!(map.validate_checkpoint(&clone), Ok(()));
+        drop(clone);
+    }
+    assert!(!map.has_live_checkpoints());
+    assert_eq!(map.checkpoint_front(), NONE);
+}
+
+#[test]
+fn records_are_reused_once_every_handle_of_a_checkpoint_is_gone() {
+    let mut map = ChampMap::new();
+    map.insert(1_u64, 10_u64);
+    for _ in 0..1000 {
+        let cp = map.checkpoint();
+        map.insert(2, 20);
+        map.rollback(cp);
+    }
+    assert_eq!(
+        map.registry_slots(),
+        1,
+        "an apply-and-drop loop needs one record"
+    );
+
+    let a = map.checkpoint();
+    let b = map.checkpoint();
+    assert_eq!(map.registry_slots(), 2);
+    let a_clone = a.clone();
+    drop(a);
+    let c = map.checkpoint();
+    assert_eq!(
+        map.registry_slots(),
+        3,
+        "a record with a live clone is not free"
+    );
+    drop(a_clone);
+    let d = map.checkpoint();
+    assert_eq!(map.registry_slots(), 3, "the freed record is reused");
+    for handle in [&b, &c, &d] {
+        assert!(map.registry_holds(handle));
+        assert_eq!(map.validate_checkpoint(handle), Ok(()));
+    }
+    assert_ne!(
+        c.ticket, d.ticket,
+        "a reused slot carries a new sequence number"
+    );
+}
+
+#[test]
+fn checkpoints_registered_concurrently_are_distinct_and_all_valid() {
+    let mut map = ChampMap::new();
+    for i in 0..64_u64 {
+        map.insert(i, i);
+    }
+    let handles: Vec<ChampCheckpoint<u64, u64>> = thread::scope(|scope| {
+        let map = &map;
+        // Spawn every worker before joining any, so the registrations race.
+        let workers: Vec<_> = (0..8)
+            .map(|_| scope.spawn(move || (0..100).map(|_| map.checkpoint()).collect::<Vec<_>>()))
+            .collect();
+        let mut handles = Vec::new();
+        for worker in workers {
+            handles.extend(worker.join().expect("registration does not panic"));
+        }
+        handles
+    });
+    assert_eq!(handles.len(), 800);
+    let tickets: HashSet<_> = handles.iter().map(|h| h.ticket).collect();
+    assert_eq!(tickets.len(), 800, "every registration gets its own ticket");
+    assert_eq!(map.registry_slots(), 800);
+    assert_eq!(map.checkpoint_front(), allocated(&map));
+    for handle in &handles {
+        assert_eq!(map.validate_checkpoint(handle), Ok(()));
+    }
+    drop(handles);
+    assert!(!map.has_live_checkpoints());
+    let _again = map.checkpoint();
+    assert_eq!(
+        map.registry_slots(),
+        800,
+        "freed records are reused before new ones are added"
+    );
+}
+
+#[test]
+fn a_handle_dropped_on_another_thread_lowers_the_front() {
+    let mut map = ChampMap::new();
+    map.insert(1_u64, 10_u64);
+    let cp = map.checkpoint();
+    let at_cp = allocated(&map);
+    map.insert(2, 20);
+    assert_eq!(map.checkpoint_front(), at_cp);
+
+    thread::spawn(move || drop(cp))
+        .join()
+        .expect("dropping a checkpoint does not panic");
+    assert_eq!(map.checkpoint_front(), NONE);
+    assert!(!map.has_live_checkpoints());
+}
+
+#[test]
+fn checkpoints_and_maps_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ChampCheckpoint<String, i32>>();
+    assert_send_sync::<ChampMap<String, i32>>();
+    // A checkpoint carries no key or value, so it crosses threads even when
+    // the map's keys and values could not.
+    assert_send_sync::<ChampCheckpoint<std::rc::Rc<()>, std::cell::Cell<u8>>>();
+}
+
+/// A value whose destructor panics while `armed` is set.
+#[derive(Clone)]
+struct Bomb {
+    armed: Arc<AtomicBool>,
+}
+
+impl Hash for Bomb {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        assert!(
+            !self.armed.load(Ordering::SeqCst),
+            "injected destructor panic"
+        );
+    }
+}
+
+#[test]
+fn a_destructor_panic_during_rollback_leaves_registry_and_arenas_agreeing() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let bomb = || Bomb {
+        armed: Arc::clone(&armed),
+    };
+    let mut map: ChampMap<u64, Bomb> = ChampMap::new();
+    map.insert(1, bomb());
+    let target = map.checkpoint();
+    let at_target = map.memory_report().allocated;
+    map.insert(2, bomb());
+    let later = map.checkpoint();
+    map.insert(3, bomb());
+
+    armed.store(true, Ordering::SeqCst);
+    let interrupted = catch_unwind(AssertUnwindSafe(|| map.rollback(target.clone())));
+    armed.store(false, Ordering::SeqCst);
+    assert!(
+        interrupted.is_err(),
+        "the rollback must surface the destructor panic"
+    );
+
+    // The registry discarded `later` before the truncation started, and the
+    // arenas, truncated nodes and children first, reject it as well.
+    assert!(!map.registry_holds(&later));
+    assert!(map.validate_checkpoint(&later).is_err());
+    assert!(map.registry_holds(&target));
+    assert_eq!(map.validate_checkpoint(&target), Ok(()));
+    assert_eq!(map.checkpoint_front(), at_target);
+    assert!(map.has_live_checkpoints());
+    assert_eq!(
+        map.len(),
+        1,
+        "the target state was published before the truncation"
+    );
+
+    // A retry finishes what the interrupted truncation left behind.
+    map.rollback(target);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.memory_report().allocated, at_target);
+    drop(later);
+    assert!(!map.has_live_checkpoints());
+    assert_eq!(map.checkpoint_front(), NONE);
+}

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::registry::Registry;
 use crate::store::ChampStore;
 use crate::{ChampCheckpoint, ChampCheckpointError};
 
@@ -23,15 +24,15 @@ impl<K, V> ChampMap<K, V> {
     }
 
     fn checkpoint_raw(&self) -> ChampCheckpoint<K, V> {
-        let epoch = self
-            .checkpoint_epoch
-            .get_or_init(crate::new_checkpoint_epoch);
+        let registry = self.registry.get_or_init(|| Arc::new(Registry::new()));
+        let store = self.store.checkpoint();
         ChampCheckpoint {
-            store: self.store.checkpoint(),
+            store,
             root: self.root,
             size: self.size,
             adhash: self.adhash,
-            epoch: Arc::clone(epoch),
+            registry: Arc::clone(registry),
+            ticket: registry.register(store.lengths()),
         }
     }
 
@@ -46,9 +47,36 @@ impl<K, V> ChampMap<K, V> {
     /// successfully.
     #[must_use]
     pub fn has_live_checkpoints(&self) -> bool {
-        self.checkpoint_epoch
+        self.registry
             .get()
-            .is_some_and(|epoch| Arc::strong_count(epoch) > 1)
+            .is_some_and(|registry| registry.has_live())
+    }
+
+    /// Per-arena length below which some live checkpoint still names the
+    /// storage; zero in every arena when none does.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_front(&self) -> crate::ArenaCounts {
+        self.registry
+            .get()
+            .map_or_else(crate::ArenaCounts::default, |registry| registry.front())
+    }
+
+    /// Whether the checkpoint registry of this map still holds `cp`, judged
+    /// by the registry alone, without consulting the arenas.
+    #[cfg(test)]
+    pub(crate) fn registry_holds(&self, cp: &ChampCheckpoint<K, V>) -> bool {
+        self.registry.get().is_some_and(|registry| {
+            Arc::ptr_eq(registry, &cp.registry) && registry.holds(cp.ticket)
+        })
+    }
+
+    /// Number of checkpoint records this map's registry has ever needed at
+    /// once; zero before the first checkpoint.
+    #[cfg(test)]
+    pub(crate) fn registry_slots(&self) -> usize {
+        self.registry
+            .get()
+            .map_or(0, |registry| registry.slot_count())
     }
 
     /// Restores the map to a previously saved checkpoint.
@@ -193,19 +221,16 @@ impl<K, V> ChampMap<K, V> {
     /// validation succeeded and the checkpoint state was published; see
     /// [`rollback`](Self::rollback).
     pub fn try_rollback(&mut self, cp: ChampCheckpoint<K, V>) -> Result<(), ChampCheckpointError> {
-        let ChampCheckpoint {
-            store,
-            root,
-            size,
-            adhash,
-            epoch,
-        } = cp;
-        self.store.validate_checkpoint(store)?;
-        // The handle is taken by value so that applying it also consumes
-        // it: `epoch` is not read for validation, but dropping it here stops
-        // it from counting toward `has_live_checkpoints`. On the error path
-        // above it is dropped with the rest of `cp` for the same reason.
-        drop(epoch);
+        // On the error path `cp` is dropped here, which releases its
+        // registration: a rejected handle stops counting as live.
+        self.admit(&cp)?;
+
+        // Discard the checkpoints the truncation below will cut and lower
+        // the front before any arena changes: from here on nothing names
+        // the storage beyond the target, whatever the truncation gets to.
+        cp.registry.prune(cp.ticket);
+        let (store, root, size, adhash) = (cp.store, cp.root, cp.size, cp.adhash);
+        drop(cp);
 
         // Publish a complete logical state before running user destructors
         // in arena rollback. Validation above guarantees no arena can reject
@@ -218,6 +243,24 @@ impl<K, V> ChampMap<K, V> {
         self.adhash = adhash;
         self.store.tracer_mut().rollback_arena();
         self.store.rollback(store);
+        Ok(())
+    }
+
+    /// Every check that can reject `cp`; none of them changes the map.
+    ///
+    /// The arenas judge the saved prefixes and name the arena and reason
+    /// when they reject. The registry then has to agree: a checkpoint whose
+    /// three prefixes are intact is one no rollback has discarded, because a
+    /// rollback discards exactly the checkpoints that saved a longer prefix
+    /// in some arena, and truncates that arena in the same step. A
+    /// disagreement is a broken invariant of the map, not a state a caller
+    /// can bring about.
+    fn admit(&self, cp: &ChampCheckpoint<K, V>) -> Result<(), ChampCheckpointError> {
+        self.store.validate_checkpoint(cp.store)?;
+        let held = self.registry.get().is_some_and(|registry| {
+            Arc::ptr_eq(registry, &cp.registry) && registry.holds(cp.ticket)
+        });
+        assert!(held, "checkpoint registry disagrees with arena validation");
         Ok(())
     }
 
@@ -239,6 +282,6 @@ impl<K, V> ChampMap<K, V> {
         &self,
         cp: &ChampCheckpoint<K, V>,
     ) -> Result<(), ChampCheckpointError> {
-        self.store.validate_checkpoint(cp.store)
+        self.admit(cp)
     }
 }

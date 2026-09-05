@@ -8,6 +8,11 @@
 //! rebuild invalidates every checkpoint. The map must agree with the model on
 //! every held handle after every step, and a valid handle must restore
 //! exactly the recorded contents.
+//!
+//! Two judges are checked against the model separately: arena validation,
+//! which inspects the saved prefixes, and the checkpoint registry, which
+//! only records lengths and rollbacks. The registry's front must equal the
+//! per-arena maximum of the lengths saved by the held, valid handles.
 
 use std::collections::BTreeMap;
 
@@ -32,6 +37,8 @@ impl Rng {
 struct Held {
     handle: ChampCheckpoint<u64, u64>,
     created: u64,
+    /// Number of whole-map rebuilds before the handle was taken.
+    epoch: u64,
     lens: (usize, usize, usize),
     contents: BTreeMap<u64, u64>,
     valid: bool,
@@ -45,18 +52,48 @@ fn contents(map: &ChampMap<u64, u64>) -> BTreeMap<u64, u64> {
     map.iter().map(|(k, v)| (*k, *v)).collect()
 }
 
-fn check_agreement(map: &ChampMap<u64, u64>, model: &BTreeMap<u64, u64>, held: &[Held]) {
+fn check_agreement(
+    map: &ChampMap<u64, u64>,
+    model: &BTreeMap<u64, u64>,
+    held: &[Held],
+    epoch: u64,
+) {
     assert_eq!(contents(map), *model, "map contents must match the model");
     assert_eq!(map.len(), model.len());
+    let mut front = (0, 0, 0);
     for h in held {
+        let verdict = if h.valid { "valid" } else { "rejected" };
         assert_eq!(
             map.validate_checkpoint(&h.handle).is_ok(),
             h.valid,
-            "handle created at step {} must be {}",
+            "arenas: handle created at step {} must be {verdict}",
             h.created,
-            if h.valid { "valid" } else { "rejected" }
         );
+        assert_eq!(
+            map.registry_holds(&h.handle),
+            h.valid,
+            "registry: handle created at step {} must be {verdict}",
+            h.created,
+        );
+        if h.valid {
+            front = (
+                front.0.max(h.lens.0),
+                front.1.max(h.lens.1),
+                front.2.max(h.lens.2),
+            );
+        }
     }
+    let actual = map.checkpoint_front();
+    assert_eq!(
+        (actual.nodes, actual.entries, actual.children),
+        front,
+        "the front must be the per-arena maximum over the held, valid handles"
+    );
+    assert_eq!(
+        map.has_live_checkpoints(),
+        held.iter().any(|h| h.epoch == epoch),
+        "only handles of the current storage count as live"
+    );
     let report = map.memory_report();
     assert_eq!(report.live.entries, map.len());
 }
@@ -68,6 +105,7 @@ fn run(seed: u64, steps: u64) {
     let mut held: Vec<Held> = Vec::new();
     let mut rollbacks = 0;
     let mut rejected = 0;
+    let mut epoch = 0;
 
     for step in 0..steps {
         match rng.below(100) {
@@ -84,6 +122,7 @@ fn run(seed: u64, steps: u64) {
                 held.push(Held {
                     handle: map.checkpoint(),
                     created: step,
+                    epoch,
                     lens: map.arena_len(),
                     contents: model.clone(),
                     valid: true,
@@ -115,6 +154,7 @@ fn run(seed: u64, steps: u64) {
                     held.push(Held {
                         handle: clone,
                         created: target.created,
+                        epoch,
                         lens: target.lens,
                         contents: target.contents,
                         valid: true,
@@ -138,13 +178,14 @@ fn run(seed: u64, steps: u64) {
             }
             96 => {
                 map.extend_rebuild_whole_map(std::iter::empty());
+                epoch += 1;
                 for h in &mut held {
                     h.valid = false;
                 }
             }
             _ => {}
         }
-        check_agreement(&map, &model, &held);
+        check_agreement(&map, &model, &held, epoch);
     }
     assert!(
         rollbacks > 0 && rejected > 0,

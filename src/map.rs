@@ -18,6 +18,7 @@ use crate::ops::rebuild;
 use crate::ops::remove::{RemoveOutcome, promote_root, remove_recursive};
 #[cfg(test)]
 use crate::ops::trace::TraceCounters;
+use crate::registry::Registry;
 use crate::store::{ChampStore, rollback_allocations_on_unwind};
 
 mod checkpoint;
@@ -48,12 +49,13 @@ pub struct ChampMap<K, V> {
     size: usize,
     adhash: u64,
     // Lazily materialized: a map that never calls `checkpoint` never pays
-    // for the epoch token's heap allocation. `OnceLock` keeps the shared,
+    // for the registry's heap allocation. `OnceLock` keeps the shared,
     // `&self`-taking `checkpoint` safe under concurrent callers (see
     // `sync_checkpoint_coexists_with_shared_readers`): the first caller
     // performs the one allocation and every racing caller observes the same
-    // `Arc`.
-    checkpoint_epoch: OnceLock<Arc<crate::CheckpointEpoch>>,
+    // `Arc`. A whole-map rebuild starts a new registry, so every checkpoint
+    // of the replaced storage names a registry the map no longer holds.
+    registry: OnceLock<Arc<Registry>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -69,7 +71,7 @@ impl<K, V> ChampMap<K, V> {
             root: None,
             size: 0,
             adhash: 0,
-            checkpoint_epoch: OnceLock::new(),
+            registry: OnceLock::new(),
         }
     }
 
@@ -263,7 +265,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         self.root = outcome.root;
         self.size = outcome.size;
         self.adhash = outcome.adhash;
-        self.checkpoint_epoch = OnceLock::new();
+        self.registry = OnceLock::new();
         drop(retired);
     }
 

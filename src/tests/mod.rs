@@ -13,6 +13,7 @@ mod nfr;
 mod panic_safety;
 mod persistence;
 mod rebuild;
+mod registry;
 mod remove_promotion;
 mod stress;
 mod sync;
