@@ -292,8 +292,13 @@ fn aba_at_equal_arena_length_is_rejected_and_map_is_unchanged() {
     let discarded = map.checkpoint();
     let discarded_arena_len = map.arena_len();
 
+    // A clone of `retained` stays alive, so the replacement branch copies
+    // exactly what the discarded branch copied and regrows every arena to
+    // the same length.
+    let held = retained.clone();
     map.rollback(retained);
     map.insert(3, 30);
+    drop(held);
     assert_eq!(
         map.arena_len(),
         discarded_arena_len,
@@ -334,8 +339,13 @@ fn aba_at_equal_arena_length_is_rejected_and_map_is_unchanged_sync() {
     let discarded = map.checkpoint();
     let discarded_arena_len = map.arena_len();
 
+    // A clone of `retained` stays alive, so the replacement branch copies
+    // exactly what the discarded branch copied and regrows every arena to
+    // the same length.
+    let held = retained.clone();
     map.rollback(retained);
     map.insert(3, 30);
+    drop(held);
     assert_eq!(
         map.arena_len(),
         discarded_arena_len,

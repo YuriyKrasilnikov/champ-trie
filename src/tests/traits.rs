@@ -58,7 +58,7 @@ fn extend_one_item_uses_direct_insert() {
 }
 
 #[test]
-fn single_item_insert_and_batch_allocate_identically() {
+fn single_item_insert_allocates_no_more_than_batch() {
     fn total((nodes, entries, collisions): (usize, usize, usize)) -> usize {
         nodes + entries + collisions
     }
@@ -76,9 +76,10 @@ fn single_item_insert_and_batch_allocate_identically() {
         batched.batch_extend([(base_len, base_len)]);
         let batched_delta = total(batched.arena_len()) - batched_before;
 
-        assert_eq!(
-            inserted_delta, batched_delta,
-            "base {base_len}: one item must allocate the same slots through either path"
+        assert!(
+            inserted_delta <= batched_delta,
+            "base {base_len}: the direct insert of one item must not allocate more \
+             than the batch path ({inserted_delta} > {batched_delta})"
         );
     }
 }

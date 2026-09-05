@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `insert` and `remove` rewrite the nodes on their route in
+  place when no live checkpoint covers the nodes' arena slots, and copy them
+  only below a live checkpoint. The old value an overwrite returns is still a
+  clone, but the displaced key and value are now dropped at the end of the
+  same `insert` call when they were rewritten in place; previously every
+  displaced entry stayed in the arena until a rollback, a rebuild or the
+  map's drop. Below a live checkpoint nothing changes. One million single
+  inserts of `u64` pairs now peak near 335 MiB resident instead of about
+  2 GiB, and overwriting existing keys allocates nothing.
+- A mutation prepares all of its user-facing work — hashing, comparing,
+  cloning, allocating — before it writes anything, so a panic in user code
+  still leaves the map exactly as it was. An internal panic while the
+  prepared writes are applied leaves the storage unusable, and every later
+  mutation of that map panics instead of touching it.
+- `checkpoint` registers its handle with the map and is O(1) amortized: the
+  registry keeps, for each live checkpoint, how far into each arena it
+  reaches, and mutations write in place only beyond the farthest live one.
+- A rollback truncates the nodes arena, then the children arena, then the
+  entries arena, so a panicking destructor of a discarded value finds the
+  other two arenas already truncated.
+
 ### Added
 
 - `ChampMap::validate_checkpoint` reports whether a checkpoint would be

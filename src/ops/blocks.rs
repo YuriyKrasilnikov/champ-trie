@@ -3,7 +3,8 @@
 //! Each builder reads one block through the store and returns the items of
 //! its replacement in bitmap order: the same items with one inserted,
 //! replaced or removed. Entries are cloned, so `K::clone` and `V::clone` run
-//! here; child pointers are copied.
+//! here; child pointers are copied. The two same-length rewrites at the end
+//! first ask the store to patch the block in place and fall back to a copy.
 
 use safe_bump::{Block, Idx};
 
@@ -150,4 +151,44 @@ pub fn children_removing<K, V, S: ChampStore<K, V>>(
         }
     }
     out
+}
+
+/// Places `entry` at offset `at` of `block`: in the block itself when the
+/// store allows it, otherwise in a fresh copy. Returns the block that holds
+/// the entry after commit.
+pub fn replace_entry<K: Clone, V: Clone, S: ChampStore<K, V>>(
+    store: &mut S,
+    block: Block<Entry<K, V>>,
+    at: usize,
+    entry: Entry<K, V>,
+) -> Block<Entry<K, V>> {
+    match store.patch_entry(node::block_index(block, at), entry) {
+        Ok(()) => block,
+        Err(entry) => {
+            let entries = entries_replacing(store, block, at, entry);
+            let copy = store.alloc_entries(entries);
+            store.tracer_mut().copy_entry_block();
+            copy
+        }
+    }
+}
+
+/// Places `child` at offset `at` of `block`: in the block itself when the
+/// store allows it, otherwise in a fresh copy. Returns the block that holds
+/// the pointer after commit.
+pub fn replace_child<K, V, S: ChampStore<K, V>>(
+    store: &mut S,
+    block: Block<Idx<Node<K, V>>>,
+    at: usize,
+    child: Idx<Node<K, V>>,
+) -> Block<Idx<Node<K, V>>> {
+    match store.patch_child(node::block_index(block, at), child) {
+        Ok(()) => block,
+        Err(child) => {
+            let children = children_replacing(store, block, at, child);
+            let copy = store.alloc_children(children);
+            store.tracer_mut().copy_child_block();
+            copy
+        }
+    }
 }

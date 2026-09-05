@@ -65,6 +65,36 @@ pub trait ChampStore<K, V> {
     /// Returns a reference to the child index at `idx`.
     fn get_child(&self, idx: Idx<Idx<Node<K, V>>>) -> &Idx<Node<K, V>>;
 
+    /// Plans to hold `node` where `idx` points: in the same slot when no
+    /// live checkpoint names it, otherwise in a fresh slot. Returns the slot
+    /// that holds `node` once the plan is committed.
+    fn patch_node(&mut self, idx: Idx<Node<K, V>>, node: Node<K, V>) -> Idx<Node<K, V>>;
+
+    /// Plans to overwrite the child pointer at `idx` with `child`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `child` when the slot belongs to a live checkpoint, so the
+    /// caller has to place it in a copy of the block instead.
+    fn patch_child(
+        &mut self,
+        idx: Idx<Idx<Node<K, V>>>,
+        child: Idx<Node<K, V>>,
+    ) -> Result<(), Idx<Node<K, V>>>;
+
+    /// Plans to replace the entry at `idx` with `entry`; the displaced entry
+    /// is dropped after the operation publishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `entry` when the slot belongs to a live checkpoint, so the
+    /// caller has to place it in a copy of the block instead.
+    fn patch_entry(&mut self, idx: Idx<Entry<K, V>>, entry: Entry<K, V>)
+    -> Result<(), Entry<K, V>>;
+
+    /// Drops every planned write of an operation that will not commit.
+    fn discard_plan(&mut self);
+
     /// Saves the current state of all three arenas.
     fn checkpoint(&self) -> StoreCheckpoint<K, V>;
 
@@ -116,9 +146,11 @@ pub trait ChampStore<K, V> {
     fn tracer_mut(&mut self) -> &mut TraceCounters;
 }
 
-/// Runs one unpublished COW mutation and rewinds every arena allocation if
-/// user code or an internal invariant panics before the caller publishes the
-/// returned root.
+/// Runs the preparation of one mutation — every read, allocation and planned
+/// write, and all the user code the operation involves — and, if it panics,
+/// discards the plan and rewinds every arena allocation before the panic
+/// continues. Nothing the preparation did is visible afterwards: planned
+/// writes were never applied, and fresh allocations are truncated away.
 ///
 /// Trace counters intentionally remain an audit of attempted work. If a user
 /// destructor itself panics during rollback, the logical map still points
@@ -136,6 +168,7 @@ where
     match catch_unwind(AssertUnwindSafe(|| operation(store))) {
         Ok(result) => result,
         Err(payload) => {
+            store.discard_plan();
             store.rollback(checkpoint);
             resume_unwind(payload);
         }

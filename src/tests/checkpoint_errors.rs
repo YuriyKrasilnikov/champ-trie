@@ -76,8 +76,13 @@ fn an_equal_length_replacement_branch_is_reported_as_a_diverged_prefix() {
     let discarded = map.checkpoint();
     let discarded_len = map.arena_len();
 
+    // A clone of `retained` stays alive, so the replacement branch copies
+    // exactly what the discarded branch copied and regrows every arena to
+    // the same length.
+    let held = retained.clone();
     map.rollback(retained);
     map.insert(3, 30);
+    drop(held);
     assert_eq!(
         map.arena_len(),
         discarded_len,

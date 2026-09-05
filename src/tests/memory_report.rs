@@ -105,7 +105,10 @@ fn a_whole_map_rebuild_reclaims_dead_slots() {
     for k in 0..500u64 {
         map.insert(k, k);
     }
-    assert!(map.memory_report().dead().nodes > 0);
+    assert!(
+        map.memory_report().dead().entries > 0,
+        "every insert into a node leaves its previous entry block behind"
+    );
     map.extend_rebuild_whole_map(std::iter::empty());
     let report = map.memory_report();
     assert_consistent(&map, report);

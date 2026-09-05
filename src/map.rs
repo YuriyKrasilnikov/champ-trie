@@ -1,10 +1,5 @@
 //! Primary CHAMP map implementation.
 
-use std::fmt;
-use std::hash::Hash;
-use std::ops;
-use std::sync::{Arc, OnceLock};
-
 use crate::adhash;
 use crate::arena::ChampArena;
 use crate::iter::Iter;
@@ -18,17 +13,20 @@ use crate::ops::rebuild;
 use crate::ops::remove::{RemoveOutcome, promote_root, remove_recursive};
 #[cfg(test)]
 use crate::ops::trace::TraceCounters;
-use crate::registry::Registry;
 use crate::store::{ChampStore, rollback_allocations_on_unwind};
+use std::fmt;
+use std::hash::Hash;
+use std::ops;
 
 mod checkpoint;
 mod memory;
 
 /// Rewindable hash map based on a CHAMP trie.
 ///
-/// "Rewindable" — one live version with checkpoint/rollback; interior
-/// mutation uses COW path-copy into the arena. Not multi-version
-/// persistence: there is no cheap `Clone` of a map snapshot.
+/// "Rewindable" — one live version with checkpoint/rollback. A mutation
+/// rewrites the nodes on its route in place when no live checkpoint covers
+/// their arena slots, and copies them into fresh slots when one does. Not
+/// multi-version persistence: there is no cheap `Clone` of a map snapshot.
 ///
 /// Same set of key-value pairs produces the same CHAMP shape modulo
 /// full-hash collision-entry order, enabling O(1) content fingerprinting via
@@ -36,26 +34,26 @@ mod memory;
 ///
 /// # Panic safety
 ///
-/// Every unpublished COW mutation checkpoints the three arenas. If user
-/// `Hash`/`Eq`/`Clone` code or an internal invariant unwinds, allocations from
-/// that operation are rolled back before the panic is resumed; the published
-/// root, length, fingerprint and arena lengths remain unchanged. A user `Drop`
-/// implementation that itself panics during cleanup is the unavoidable weaker
-/// boundary documented by [`rollback`](Self::rollback): logical state remains
-/// valid, but an unreachable arena suffix may remain retained.
+/// A mutation first prepares everything it needs — hashing, comparing and
+/// cloning user values, allocating fresh nodes and blocks, and planning its
+/// in-place writes — and only then applies the plan and publishes the new
+/// root. If user `Hash`/`Eq`/`Clone` code or an internal invariant unwinds
+/// during preparation, the plan is discarded and the allocations are rolled
+/// back before the panic is resumed; the published root, length, fingerprint
+/// and arena lengths remain unchanged. Applying the plan runs no user code;
+/// an internal panic there leaves the storage half written, and every later
+/// mutation of the map panics instead of touching it. A key or value that an
+/// in-place overwrite displaced is dropped after the new state is published,
+/// at the end of the same call; a `Drop` implementation that panics there
+/// leaves the map in its new state. A user `Drop` implementation that panics
+/// during a rollback is the boundary documented by
+/// [`rollback`](Self::rollback): logical state remains valid, but an
+/// unreachable arena suffix may remain retained.
 pub struct ChampMap<K, V> {
     store: ChampArena<K, V>,
     root: Option<safe_bump::Idx<crate::node::Node<K, V>>>,
     size: usize,
     adhash: u64,
-    // Lazily materialized: a map that never calls `checkpoint` never pays
-    // for the registry's heap allocation. `OnceLock` keeps the shared,
-    // `&self`-taking `checkpoint` safe under concurrent callers (see
-    // `sync_checkpoint_coexists_with_shared_readers`): the first caller
-    // performs the one allocation and every racing caller observes the same
-    // `Arc`. A whole-map rebuild starts a new registry, so every checkpoint
-    // of the replaced storage names a registry the map no longer holds.
-    registry: OnceLock<Arc<Registry>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -71,7 +69,6 @@ impl<K, V> ChampMap<K, V> {
             root: None,
             size: 0,
             adhash: 0,
-            registry: OnceLock::new(),
         }
     }
 
@@ -177,7 +174,8 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         map
     }
 
-    /// Extends the map with a batch-aware COW merge.
+    /// Extends the map with a batch-aware merge that copies each touched
+    /// node once.
     ///
     /// Duplicate keys in the batch keep their first structural position and
     /// the last key-value representation wins.
@@ -195,9 +193,11 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             if prepared.entries.is_empty() {
                 return;
             }
+            self.store.begin_operation();
             let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
                 bulk::build_prepared_root(store, prepared)
             });
+            self.store.commit();
             let Some(new_root) = outcome.root else {
                 return;
             };
@@ -207,6 +207,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             let t = self.store.tracer_mut();
             t.update_root();
             t.update_adhash();
+            self.store.drop_displaced();
             return;
         };
 
@@ -214,9 +215,11 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         if entries.is_empty() {
             return;
         }
+        self.store.begin_operation();
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
             batch::merge_node(store, old_root, entries, 0)
         });
+        self.store.commit();
 
         self.root = Some(outcome.node);
         self.size += outcome.added;
@@ -226,12 +229,13 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             t.update_root();
             t.update_adhash();
         }
+        self.store.drop_displaced();
     }
 
     /// Extends the map by rebuilding all live entries into compact storage.
     ///
-    /// This is an explicit whole-map rebuild for reclaiming storage retained by
-    /// earlier COW updates. It is not the default `Extend` behavior and
+    /// This is an explicit whole-map rebuild for reclaiming storage that
+    /// earlier updates left behind. It is not the default `Extend` behavior and
     /// invalidates checkpoints taken before a rebuild that actually runs.
     ///
     /// # Panics
@@ -265,7 +269,6 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         self.root = outcome.root;
         self.size = outcome.size;
         self.adhash = outcome.adhash;
-        self.registry = OnceLock::new();
         drop(retired);
     }
 
@@ -280,9 +283,11 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         // user `Hash` here has nothing to roll back; only grafting the
         // entry into the tree below can leave orphaned allocations behind.
         let entry = prepare_entry(&mut self.store, key, value);
+        self.store.begin_operation();
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
             insert_root(store, root, entry)
         });
+        self.store.commit();
         self.root = Some(outcome.node);
         self.adhash = self.adhash.wrapping_add(outcome.adhash_delta);
         {
@@ -293,6 +298,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         if outcome.old_value.is_none() {
             self.size += 1;
         }
+        self.store.drop_displaced();
         outcome.old_value
     }
 
@@ -302,6 +308,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         let root = self.root?;
         let route_hash = adhash::route_hash(key);
         self.store.tracer_mut().hash_key();
+        self.store.begin_operation();
         let removed = rollback_allocations_on_unwind(&mut self.store, |store| {
             match remove_recursive(store, root, route_hash, key, 0) {
                 RemoveOutcome::NotFound => None,
@@ -328,6 +335,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
                 } => Some((Some(node), adhash_delta, removed_value)),
             }
         });
+        self.store.commit();
         let (new_root, adhash_delta, removed_value) = removed?;
         self.root = new_root;
         self.size -= 1;
@@ -337,6 +345,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             t.update_root();
             t.update_adhash();
         }
+        self.store.drop_displaced();
         Some(removed_value)
     }
 }

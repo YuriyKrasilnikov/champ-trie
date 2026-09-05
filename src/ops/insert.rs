@@ -1,6 +1,13 @@
-//! Insertion operation — COW path-copy insert with `AdHash` maintenance.
+//! Insertion with `AdHash` maintenance.
+//!
+//! Every node on the route to the key is rewritten with its new contents:
+//! in place when no live checkpoint names its slot, as a fresh copy
+//! otherwise. The store makes that choice for each node record, child
+//! pointer and entry through its patch methods, so the insert only describes
+//! the new contents and continues with whatever index the store hands back.
+//! An entry block whose length changes is always allocated anew; a block
+//! that keeps its length is patched where the store allows it.
 
-use std::cmp::Ordering;
 use std::hash::Hash;
 
 use safe_bump::{Block, Idx};
@@ -8,14 +15,22 @@ use safe_bump::{Block, Idx};
 use crate::adhash;
 use crate::node::{self, Entry, Node};
 use crate::ops::blocks::{
-    children_inserting, children_replacing, clone_entry, entries_inserting, entries_removing,
-    entries_replacing,
+    children_inserting, clone_entry, entries_inserting, entries_removing, replace_child,
+    replace_entry,
 };
 use crate::store::ChampStore;
 
-/// Outcome of a recursive insert.
+mod collision;
+mod subtree;
+
+use collision::insert_into_collision;
+use subtree::create_subtree;
+
+/// Outcome of an insert into a subtree.
 pub struct InsertOutcome<K, V> {
-    /// Index of the new (COW-copied) root of the modified subtree.
+    /// Index that holds the root of the modified subtree once the operation
+    /// commits: the visited node when it was patched in place, a fresh node
+    /// otherwise.
     pub node: Idx<Node<K, V>>,
     /// Wrapping `AdHash` delta to add to the parent's adhash.
     pub adhash_delta: u64,
@@ -23,17 +38,7 @@ pub struct InsertOutcome<K, V> {
     pub old_value: Option<V>,
 }
 
-/// Outcome of a root-level insert.
-pub struct RootInsertOutcome<K, V> {
-    /// New root node; freshly created when the map was empty.
-    pub node: Idx<Node<K, V>>,
-    /// Wrapping `AdHash` delta to add to the map's adhash.
-    pub adhash_delta: u64,
-    /// Previous value if the key already existed (`Some(old)`), or `None` if newly inserted.
-    pub old_value: Option<V>,
-}
-
-/// Field copy of an inner node taken before COW rebuilding.
+/// Field copy of an inner node taken before rewriting it.
 struct InnerParts<K, V> {
     data_map: u32,
     node_map: u32,
@@ -55,6 +60,7 @@ impl<K, V> Copy for InnerParts<K, V> {}
 
 /// Routing coordinates shared by the four inner-node insertion transitions.
 struct InnerInsertLayout<K, V> {
+    idx: Idx<Node<K, V>>,
     parts: InnerParts<K, V>,
     bit: u32,
     shift: u32,
@@ -102,12 +108,11 @@ where
 /// absent.
 ///
 /// This is the single root-level insert used by the map implementation.
-///
 pub fn insert_root<K, V, S>(
     store: &mut S,
     root: Option<Idx<Node<K, V>>>,
     entry: Entry<K, V>,
-) -> RootInsertOutcome<K, V>
+) -> InsertOutcome<K, V>
 where
     K: Hash + Eq + Clone,
     V: Hash + Clone,
@@ -117,12 +122,7 @@ where
     let contribution = entry.contribution;
 
     if let Some(root) = root {
-        let outcome = insert_recursive(store, root, entry, 0);
-        RootInsertOutcome {
-            node: outcome.node,
-            adhash_delta: outcome.adhash_delta,
-            old_value: outcome.old_value,
-        }
+        insert_recursive(store, root, entry, 0)
     } else {
         let bit = node::mask(node::fragment(route_hash, 0));
         let data = store.alloc_entries(std::iter::once(entry));
@@ -135,7 +135,7 @@ where
             children,
             adhash: contribution,
         });
-        RootInsertOutcome {
+        InsertOutcome {
             node,
             adhash_delta: contribution,
             old_value: None,
@@ -143,7 +143,7 @@ where
     }
 }
 
-/// Inserts `entry` into the subtree rooted at `node_idx` via COW path-copy.
+/// Inserts `entry` into the subtree rooted at `node_idx`.
 pub fn insert_recursive<K, V, S>(
     store: &mut S,
     node_idx: Idx<Node<K, V>>,
@@ -166,6 +166,7 @@ where
             adhash,
         } => insert_into_inner(
             store,
+            node_idx,
             InnerParts {
                 data_map,
                 node_map,
@@ -180,7 +181,7 @@ where
             route_hash: node_hash,
             entries,
             adhash,
-        } => insert_into_collision(store, node_hash, entries, adhash, entry),
+        } => insert_into_collision(store, node_idx, node_hash, entries, adhash, entry),
     }
 }
 
@@ -190,6 +191,7 @@ where
 
 fn insert_into_inner<K, V, S>(
     store: &mut S,
+    idx: Idx<Node<K, V>>,
     parts: InnerParts<K, V>,
     entry: Entry<K, V>,
     shift: u32,
@@ -211,7 +213,12 @@ where
         children_len,
         "node bitmap/block mismatch"
     );
-    let layout = InnerInsertLayout { parts, bit, shift };
+    let layout = InnerInsertLayout {
+        idx,
+        parts,
+        bit,
+        shift,
+    };
 
     if parts.data_map & bit != 0 {
         let pos = node::index(parts.data_map, bit);
@@ -255,27 +262,23 @@ where
         (old.contribution, old.value.clone())
     };
     let delta = entry.contribution.wrapping_sub(old_contrib);
-    let entries = entries_replacing(store, parts.data, pos, entry);
-    let new_data = store.alloc_entries(entries);
-    {
-        let t = store.tracer_mut();
-        t.copy_entry_block();
-        t.copy_node();
-        t.create_inner_node();
-    }
+    let data = replace_entry(store, parts.data, pos, entry);
     debug_assert!(
         parts.data_map & parts.node_map == 0,
         "inner node bitmaps must be disjoint (data_map & node_map == 0)"
     );
-    let new_node = store.alloc_node(Node::Inner {
-        data_map: parts.data_map,
-        node_map: parts.node_map,
-        data: new_data,
-        children: parts.children,
-        adhash: parts.adhash.wrapping_add(delta),
-    });
+    let node = store.patch_node(
+        layout.idx,
+        Node::Inner {
+            data_map: parts.data_map,
+            node_map: parts.node_map,
+            data,
+            children: parts.children,
+            adhash: parts.adhash.wrapping_add(delta),
+        },
+    );
     InsertOutcome {
-        node: new_node,
+        node,
         adhash_delta: delta,
         old_value: Some(old_value),
     }
@@ -310,28 +313,30 @@ where
         let t = store.tracer_mut();
         t.copy_entry_block();
         t.copy_child_block();
-        t.copy_node();
-        t.create_inner_node();
     }
     debug_assert!(
         new_data_map & new_node_map == 0,
         "inner node bitmaps must be disjoint (data_map & node_map == 0)"
     );
-    let new_node = store.alloc_node(Node::Inner {
-        data_map: new_data_map,
-        node_map: new_node_map,
-        data: new_data,
-        children: new_children,
-        adhash: parts.adhash.wrapping_add(new_contrib),
-    });
+    let node = store.patch_node(
+        layout.idx,
+        Node::Inner {
+            data_map: new_data_map,
+            node_map: new_node_map,
+            data: new_data,
+            children: new_children,
+            adhash: parts.adhash.wrapping_add(new_contrib),
+        },
+    );
     InsertOutcome {
-        node: new_node,
+        node,
         adhash_delta: new_contrib,
         old_value: None,
     }
 }
 
-/// Recurses into an existing child and COW-replaces exactly its pointer.
+/// Recurses into an existing child and re-points exactly its pointer when
+/// the child moved.
 fn insert_into_child<K, V, S>(
     store: &mut S,
     layout: InnerInsertLayout<K, V>,
@@ -347,27 +352,27 @@ where
     let old_child = *store.get_child(node::block_index(parts.children, child_pos));
     store.tracer_mut().read_child();
     let outcome = insert_recursive(store, old_child, entry, node::next_shift(layout.shift));
-    let children = children_replacing(store, parts.children, child_pos, outcome.node);
-    let new_children = store.alloc_children(children);
-    {
-        let t = store.tracer_mut();
-        t.copy_child_block();
-        t.copy_node();
-        t.create_inner_node();
-    }
+    let children = if outcome.node == old_child {
+        parts.children
+    } else {
+        replace_child(store, parts.children, child_pos, outcome.node)
+    };
     debug_assert!(
         parts.data_map & parts.node_map == 0,
         "inner node bitmaps must be disjoint (data_map & node_map == 0)"
     );
-    let new_node = store.alloc_node(Node::Inner {
-        data_map: parts.data_map,
-        node_map: parts.node_map,
-        data: parts.data,
-        children: new_children,
-        adhash: parts.adhash.wrapping_add(outcome.adhash_delta),
-    });
+    let node = store.patch_node(
+        layout.idx,
+        Node::Inner {
+            data_map: parts.data_map,
+            node_map: parts.node_map,
+            data: parts.data,
+            children,
+            adhash: parts.adhash.wrapping_add(outcome.adhash_delta),
+        },
+    );
     InsertOutcome {
-        node: new_node,
+        node,
         adhash_delta: outcome.adhash_delta,
         old_value: outcome.old_value,
     }
@@ -390,186 +395,24 @@ where
     let new_contrib = entry.contribution;
     let entries = entries_inserting(store, parts.data, insert_at, entry);
     let new_data = store.alloc_entries(entries);
-    {
-        let t = store.tracer_mut();
-        t.copy_entry_block();
-        t.copy_node();
-        t.create_inner_node();
-    }
+    store.tracer_mut().copy_entry_block();
     debug_assert!(
         new_data_map & parts.node_map == 0,
         "inner node bitmaps must be disjoint (data_map & node_map == 0)"
     );
-    let new_node = store.alloc_node(Node::Inner {
-        data_map: new_data_map,
-        node_map: parts.node_map,
-        data: new_data,
-        children: parts.children,
-        adhash: parts.adhash.wrapping_add(new_contrib),
-    });
+    let node = store.patch_node(
+        layout.idx,
+        Node::Inner {
+            data_map: new_data_map,
+            node_map: parts.node_map,
+            data: new_data,
+            children: parts.children,
+            adhash: parts.adhash.wrapping_add(new_contrib),
+        },
+    );
     InsertOutcome {
-        node: new_node,
+        node,
         adhash_delta: new_contrib,
         old_value: None,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Collision node insert
-// ---------------------------------------------------------------------------
-
-fn insert_into_collision<K, V, S>(
-    store: &mut S,
-    node_hash: u64,
-    entries_block: Block<Entry<K, V>>,
-    adhash: u64,
-    entry: Entry<K, V>,
-) -> InsertOutcome<K, V>
-where
-    K: Hash + Eq + Clone,
-    V: Hash + Clone,
-    S: ChampStore<K, V>,
-{
-    let len = entries_block.len();
-
-    // Search for existing key.
-    for i in 0..len {
-        let key_eq = {
-            let e = store.get_entry(node::block_index(entries_block, i));
-            e.key == entry.key
-        };
-        {
-            let t = store.tracer_mut();
-            t.read_entry();
-            t.compare_key();
-        }
-        if key_eq {
-            let (old_contrib, old_val) = {
-                let e = store.get_entry(node::block_index(entries_block, i));
-                (e.contribution, e.value.clone())
-            };
-            let delta = entry.contribution.wrapping_sub(old_contrib);
-            let replacement = entries_replacing(store, entries_block, i, entry);
-            let new_entries = store.alloc_entries(replacement);
-            {
-                let t = store.tracer_mut();
-                t.copy_entry_block();
-                t.copy_node();
-                t.create_collision_node();
-            }
-            let new_node = store.alloc_node(Node::Collision {
-                route_hash: node_hash,
-                entries: new_entries,
-                adhash: adhash.wrapping_add(delta),
-            });
-            return InsertOutcome {
-                node: new_node,
-                adhash_delta: delta,
-                old_value: Some(old_val),
-            };
-        }
-    }
-
-    // Key not found → append.
-    let new_contrib = entry.contribution;
-    let _new_len = len
-        .checked_add(1)
-        .and_then(|value| u32::try_from(value).ok())
-        .expect("collision node length exceeds u32 capacity");
-    let mut entries = Vec::with_capacity(len + 1);
-    for i in 0..len {
-        entries.push(clone_entry(store, node::block_index(entries_block, i)));
-        store.tracer_mut().create_entry();
-    }
-    entries.push(entry);
-    let new_entries = store.alloc_entries(entries);
-    {
-        let t = store.tracer_mut();
-        t.copy_entry_block();
-        t.copy_node();
-        t.create_collision_node();
-    }
-    let new_node = store.alloc_node(Node::Collision {
-        route_hash: node_hash,
-        entries: new_entries,
-        adhash: adhash.wrapping_add(new_contrib),
-    });
-    InsertOutcome {
-        node: new_node,
-        adhash_delta: new_contrib,
-        old_value: None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Batch subtree creation
-// ---------------------------------------------------------------------------
-
-/// Creates a subtree from two entries that collide at the current depth.
-///
-/// Recursively descends until hash fragments differ, or creates a collision
-/// node at `MAX_SHIFT`.
-fn create_subtree<K, V, S>(
-    store: &mut S,
-    e1: Entry<K, V>,
-    e2: Entry<K, V>,
-    shift: u32,
-) -> Idx<Node<K, V>>
-where
-    K: Hash + Clone,
-    V: Hash + Clone,
-    S: ChampStore<K, V>,
-{
-    store.tracer_mut().visit_node();
-    if shift > node::MAX_SHIFT {
-        assert_eq!(
-            e1.route_hash, e2.route_hash,
-            "terminal collision nodes require one shared full hash"
-        );
-        let route_hash = e1.route_hash;
-        let c1 = e1.contribution;
-        let c2 = e2.contribution;
-        let entries = store.alloc_entries([e1, e2]);
-        store.tracer_mut().create_collision_node();
-        return store.alloc_node(Node::Collision {
-            route_hash,
-            entries,
-            adhash: c1.wrapping_add(c2),
-        });
-    }
-
-    let f1 = node::fragment(e1.route_hash, shift);
-    let f2 = node::fragment(e2.route_hash, shift);
-
-    let c1 = e1.contribution;
-    let c2 = e2.contribution;
-    let entries = match f1.cmp(&f2) {
-        Ordering::Equal => {
-            let child = create_subtree(store, e1, e2, node::next_shift(shift));
-            let child_adhash = store.get_node(child).adhash();
-            store.tracer_mut().read_entry();
-            let data = store.alloc_entries([]);
-            let children = store.alloc_children([child]);
-            store.tracer_mut().create_inner_node();
-            return store.alloc_node(Node::Inner {
-                data_map: 0,
-                node_map: node::mask(f1),
-                data,
-                children,
-                adhash: child_adhash,
-            });
-        }
-        Ordering::Less => [e1, e2],
-        Ordering::Greater => [e2, e1],
-    };
-    let data = store.alloc_entries(entries);
-    let children = store.alloc_children([]);
-    store.tracer_mut().create_inner_node();
-    store.alloc_node(Node::Inner {
-        data_map: node::with_disjoint_bit(node::mask(f1), node::mask(f2)),
-        node_map: 0,
-        data,
-        children,
-        adhash: c1.wrapping_add(c2),
-    })
 }

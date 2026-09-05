@@ -494,7 +494,7 @@ mod with_test_counters {
     }
 
     #[test]
-    fn shared_prefix_batch_copies_less_than_insert_loop() {
+    fn shared_prefix_batch_visits_less_than_insert_loop() {
         let keys = keys_for_root_fragment(6);
         let base = vec![(keys[0].clone(), 1_u32), (keys[1].clone(), 2)];
         let batch = vec![
@@ -515,7 +515,11 @@ mod with_test_counters {
         }
         let insert_delta = insert_loop.tracer().subtract(&insert_before);
 
-        assert!(batched_delta.copy_node < insert_delta.copy_node);
+        assert!(
+            batched_delta.visit_node < insert_delta.visit_node,
+            "one batch pass visits the shared prefix once, the insert loop once per key"
+        );
+        assert!(batched_delta.alloc_entry_block < insert_delta.alloc_entry_block);
     }
 
     #[test]

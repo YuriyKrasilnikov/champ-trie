@@ -1,11 +1,21 @@
 //! Contiguous arena-backed storage.
+//!
+//! The adapter owns the three arenas, the registry of checkpoints issued on
+//! them, and the state of one mutating operation: the front snapshot the
+//! operation plans against, the in-place writes it has planned, and the
+//! entries those writes displaced, which are dropped only after the
+//! operation has published.
+
+use std::mem;
+use std::sync::{Arc, OnceLock};
 
 use safe_bump::{Arena, Block, Idx};
 
 use crate::node::{Entry, Node};
 use crate::ops::trace::TraceCounters;
+use crate::registry::Registry;
 use crate::store::{ChampStore, StoreCheckpoint};
-use crate::{ChampCheckpointError, CheckpointArena};
+use crate::{ArenaCounts, ChampCheckpointError, CheckpointArena};
 
 /// Storage backend using three [`Arena`]s.
 pub struct ChampArena<K, V> {
@@ -13,7 +23,46 @@ pub struct ChampArena<K, V> {
     entries: Arena<Entry<K, V>>,
     children: Arena<Idx<Node<K, V>>>,
     tracer: TraceCounters,
+    // Lazily materialized: a map that never calls `checkpoint` never pays
+    // for the registry's heap allocation. `OnceLock` keeps the shared,
+    // `&self`-taking `checkpoint` safe under concurrent callers: the first
+    // caller performs the one allocation and every racing caller observes
+    // the same `Arc`.
+    registry: OnceLock<Arc<Registry>>,
+    /// Front the running operation plans against: slots at or beyond it in
+    /// each arena belong to no live checkpoint and may be written in place.
+    front: ArenaCounts,
+    /// In-place writes planned by the running operation, applied by
+    /// [`commit`](Self::commit).
+    plan: Vec<Patch<K, V>>,
+    /// Entries replaced in place, awaiting their drop after publication.
+    displaced: Vec<Entry<K, V>>,
+    /// Set while a commit is writing; a commit that does not finish leaves
+    /// the storage half written, and every later operation is refused.
+    mid_write: bool,
 }
+
+/// One in-place write of the plan.
+enum Patch<K, V> {
+    Node {
+        idx: Idx<Node<K, V>>,
+        node: Node<K, V>,
+    },
+    Child {
+        idx: Idx<Idx<Node<K, V>>>,
+        child: Idx<Node<K, V>>,
+    },
+    Entry {
+        idx: Idx<Entry<K, V>>,
+        entry: Entry<K, V>,
+    },
+}
+
+const NO_FRONT: ArenaCounts = ArenaCounts {
+    nodes: 0,
+    entries: 0,
+    children: 0,
+};
 
 impl<K, V> ChampArena<K, V> {
     /// Creates an empty store.
@@ -23,7 +72,94 @@ impl<K, V> ChampArena<K, V> {
             entries: Arena::new(),
             children: Arena::new(),
             tracer: TraceCounters::new(),
+            registry: OnceLock::new(),
+            front: NO_FRONT,
+            plan: Vec::new(),
+            displaced: Vec::new(),
+            mid_write: false,
         }
+    }
+
+    /// Registry of the checkpoints issued on this storage, created on first
+    /// use.
+    pub fn registry(&self) -> &Arc<Registry> {
+        self.registry.get_or_init(|| Arc::new(Registry::new()))
+    }
+
+    /// The registry, if a checkpoint has ever been issued on this storage.
+    pub fn live_registry(&self) -> Option<&Arc<Registry>> {
+        self.registry.get()
+    }
+
+    /// Starts a mutating operation: takes the front snapshot the operation
+    /// plans against. The front can only fall while the operation runs, and
+    /// a fallen front only permits more in-place writes than the snapshot
+    /// plans, so the snapshot is safe.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier commit of this storage did not finish.
+    pub fn begin_operation(&mut self) {
+        assert!(
+            !self.mid_write,
+            "a write of this map was interrupted and its storage is unusable"
+        );
+        assert!(
+            self.plan.is_empty(),
+            "an operation left planned writes behind"
+        );
+        self.front = self
+            .registry
+            .get()
+            .map_or(NO_FRONT, |registry| registry.front());
+    }
+
+    /// Applies every planned write. Runs no user code: the only values it
+    /// moves are the ones the plan already owns.
+    pub fn commit(&mut self) {
+        self.mid_write = true;
+        for patch in self.plan.drain(..) {
+            match patch {
+                Patch::Node { idx, node } => {
+                    assert!(
+                        node.layout_is_valid(),
+                        "CHAMP node bitmaps and allocation blocks disagree"
+                    );
+                    self.tracer.write_node();
+                    *self.nodes.get_mut(idx) = node;
+                }
+                Patch::Child { idx, child } => {
+                    self.tracer.write_child();
+                    *self.children.get_mut(idx) = child;
+                }
+                Patch::Entry { idx, entry } => {
+                    self.tracer.write_entry();
+                    let displaced = mem::replace(self.entries.get_mut(idx), entry);
+                    self.displaced.push(displaced);
+                }
+            }
+        }
+        self.mid_write = false;
+    }
+
+    /// Drops the entries displaced by committed writes, one at a time. A
+    /// destructor that panics leaves the rest in place for the next call.
+    pub fn drop_displaced(&mut self) {
+        while let Some(entry) = self.displaced.pop() {
+            drop(entry);
+        }
+    }
+
+    /// Number of displaced entries not yet dropped.
+    #[cfg(test)]
+    pub const fn displaced_len(&self) -> usize {
+        self.displaced.len()
+    }
+
+    /// Front snapshot of the running or last operation.
+    #[cfg(test)]
+    pub const fn front(&self) -> ArenaCounts {
+        self.front
     }
 }
 
@@ -72,6 +208,46 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
 
     fn get_child(&self, idx: Idx<Idx<Node<K, V>>>) -> &Idx<Node<K, V>> {
         self.children.get(idx)
+    }
+
+    fn patch_node(&mut self, idx: Idx<Node<K, V>>, node: Node<K, V>) -> Idx<Node<K, V>> {
+        if idx.slot() >= self.front.nodes {
+            self.plan.push(Patch::Node { idx, node });
+            idx
+        } else {
+            self.tracer.copy_node();
+            self.alloc_node(node)
+        }
+    }
+
+    fn patch_child(
+        &mut self,
+        idx: Idx<Idx<Node<K, V>>>,
+        child: Idx<Node<K, V>>,
+    ) -> Result<(), Idx<Node<K, V>>> {
+        if idx.slot() >= self.front.children {
+            self.plan.push(Patch::Child { idx, child });
+            Ok(())
+        } else {
+            Err(child)
+        }
+    }
+
+    fn patch_entry(
+        &mut self,
+        idx: Idx<Entry<K, V>>,
+        entry: Entry<K, V>,
+    ) -> Result<(), Entry<K, V>> {
+        if idx.slot() >= self.front.entries {
+            self.plan.push(Patch::Entry { idx, entry });
+            Ok(())
+        } else {
+            Err(entry)
+        }
+    }
+
+    fn discard_plan(&mut self) {
+        self.plan.clear();
     }
 
     fn checkpoint(&self) -> StoreCheckpoint<K, V> {

@@ -204,8 +204,8 @@ fn promotion_inlines_survivor_in_deep_parent() {
     let (nodes_after, _, _) = map.arena_len();
     assert_eq!(
         nodes_after - nodes_before,
-        2,
-        "one inline copy at depth 1 plus one root COW copy"
+        0,
+        "without a live checkpoint the depth-1 node and the root are rewritten in place"
     );
     assert_eq!(map.len(), 2);
     assert_eq!(
@@ -343,17 +343,25 @@ fn batch_extension_uses_one_batch_pass() {
     assert_eq!(batched.structural_bytes(), inserted.structural_bytes());
     assert_eq!(batched_delta.batch_dedup, 1);
     assert_eq!(inserted_delta.batch_dedup, 0);
-    assert!(batched_delta.copy_node < inserted_delta.copy_node);
+    assert!(
+        batched_delta.visit_node < inserted_delta.visit_node,
+        "one batch pass visits each node once, the insert loop once per key"
+    );
+    assert!(batched_delta.alloc_entry_block < inserted_delta.alloc_entry_block);
 }
 
 #[test]
 fn rebuild_whole_map_extend_actually_rebuilds() {
     let base: Vec<(u64, u64)> = (0_u64..128).map(|i| (i, i)).collect();
     let mut map = ChampMap::build_from_iter(base.iter().copied());
+    // A live checkpoint keeps every overwrite on the copy-on-write path, so
+    // each one retains garbage the rebuild can reclaim.
+    let held = map.checkpoint();
     for i in 0_u64..128 {
-        map.insert(i, i.wrapping_add(1_000)); // retained COW garbage
+        map.insert(i, i.wrapping_add(1_000));
     }
     let polluted = arena_total(map.arena_len());
+    drop(held);
 
     map.extend_rebuild_whole_map([(9_999_u64, 1_u64)]);
 

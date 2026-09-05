@@ -172,7 +172,6 @@ impl Registry {
     /// lock: a release on another thread may lower one between two reads,
     /// and a mix of older and newer components then only overstates the
     /// front, never understates it.
-    #[cfg(test)]
     pub fn front(&self) -> ArenaCounts {
         self.front.load()
     }

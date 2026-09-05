@@ -1,23 +1,31 @@
-//! Removal operation — COW path-copy delete with canonical inlining.
+//! Removal with canonical inlining.
 //!
 //! A successful removal follows a trichotomy: the subtree becomes empty
 //! (`Removed`), collapses to a single surviving entry that the caller inlines
-//! directly (`Promoted`), or is replaced by a COW-copied node (`Replaced`).
+//! directly (`Promoted`), or keeps a node with the key gone (`Replaced`).
 //! Promotion never allocates a single-entry node: canonical CHAMP keeps a
 //! singleton bucket inline in its parent, so the survivor travels up the call
 //! stack as an arena index until a parent with other content absorbs it — or
 //! until the map root, which has no parent, materializes it.
+//!
+//! A node that keeps existing is rewritten with its new contents: in place
+//! when no live checkpoint names its slot, as a fresh copy otherwise. The
+//! store makes that choice through its patch methods; the removal only
+//! describes the new contents and continues with the index it gets back.
 
 use std::hash::Hash;
 
 use safe_bump::{Block, Idx};
 
 use crate::node::{self, Entry, Node};
-use crate::ops::blocks::{
-    bitmap_len, children_removing, children_replacing, clone_entry, entries_inserting,
-    entries_removing,
-};
+use crate::ops::blocks::{bitmap_len, clone_entry, entries_removing};
 use crate::store::ChampStore;
+
+mod child;
+mod collision;
+
+use child::remove_from_child;
+use collision::remove_from_collision;
 
 /// Outcome of removing a key from a subtree.
 pub enum RemoveOutcome<K, V> {
@@ -45,9 +53,11 @@ pub enum RemoveOutcome<K, V> {
         /// The value that was removed.
         removed_value: V,
     },
-    /// Key was removed and the subtree was replaced by a COW-copied node.
+    /// Key was removed and the subtree keeps a node.
     Replaced {
-        /// New root of the modified subtree.
+        /// Index that holds the root of the modified subtree once the
+        /// operation commits: the visited node when it was patched in
+        /// place, a fresh node otherwise.
         node: Idx<Node<K, V>>,
         /// Wrapping `AdHash` delta to subtract from the parent's adhash.
         adhash_delta: u64,
@@ -64,7 +74,7 @@ struct RemoveCtx<'op, K, S> {
     key: &'op K,
 }
 
-/// Field copy of an inner node taken before COW rebuilding.
+/// Field copy of an inner node taken before rewriting it.
 struct InnerParts<K, V> {
     data_map: u32,
     node_map: u32,
@@ -108,7 +118,7 @@ impl<K, V> Clone for Promotion<K, V> {
 
 impl<K, V> Copy for Promotion<K, V> {}
 
-/// Removes `key` from the subtree rooted at `node_idx` via COW path-copy.
+/// Removes `key` from the subtree rooted at `node_idx`.
 pub fn remove_recursive<K, V, S>(
     store: &mut S,
     node_idx: Idx<Node<K, V>>,
@@ -179,6 +189,7 @@ where
             adhash,
         } => remove_from_inner(
             ctx,
+            node_idx,
             InnerParts {
                 data_map,
                 node_map,
@@ -192,7 +203,7 @@ where
             route_hash: node_hash,
             entries,
             adhash,
-        } => remove_from_collision(ctx, node_hash, entries, adhash, shift),
+        } => remove_from_collision(ctx, node_idx, node_hash, entries, adhash, shift),
     }
 }
 
@@ -202,6 +213,7 @@ where
 
 fn remove_from_inner<K, V, S>(
     ctx: &mut RemoveCtx<'_, K, S>,
+    idx: Idx<Node<K, V>>,
     parts: InnerParts<K, V>,
     shift: u32,
 ) -> RemoveOutcome<K, V>
@@ -224,9 +236,9 @@ where
     let bit = node::mask(frag);
 
     if parts.data_map & bit != 0 {
-        remove_own_entry(ctx, parts, bit)
+        remove_own_entry(ctx, idx, parts, bit)
     } else if parts.node_map & bit != 0 {
-        remove_from_child(ctx, parts, shift, bit)
+        remove_from_child(ctx, idx, parts, shift, bit)
     } else {
         RemoveOutcome::NotFound
     }
@@ -235,6 +247,7 @@ where
 /// Removes an inline entry of the node itself.
 fn remove_own_entry<K, V, S>(
     ctx: &mut RemoveCtx<'_, K, S>,
+    idx: Idx<Node<K, V>>,
     parts: InnerParts<K, V>,
     bit: u32,
 ) -> RemoveOutcome<K, V>
@@ -289,262 +302,22 @@ where
 
     let entries = entries_removing(ctx.store, parts.data, pos);
     let new_data = ctx.store.alloc_entries(entries);
-    {
-        let t = ctx.store.tracer_mut();
-        t.copy_entry_block();
-        t.copy_node();
-        t.create_inner_node();
-    }
+    ctx.store.tracer_mut().copy_entry_block();
     debug_assert!(
         new_data_map & parts.node_map == 0,
         "inner node bitmaps must be disjoint (data_map & node_map == 0)"
     );
-    let new_node = ctx.store.alloc_node(Node::Inner {
-        data_map: new_data_map,
-        node_map: parts.node_map,
-        data: new_data,
-        children: parts.children,
-        adhash: parts.adhash.wrapping_sub(removed_contrib),
-    });
-    replaced_outcome(new_node, removal)
-}
-
-/// Recurses into the child at `bit` and folds its outcome into this node.
-fn remove_from_child<K, V, S>(
-    ctx: &mut RemoveCtx<'_, K, S>,
-    parts: InnerParts<K, V>,
-    shift: u32,
-    bit: u32,
-) -> RemoveOutcome<K, V>
-where
-    K: Hash + Eq + Clone,
-    V: Hash + Clone,
-    S: ChampStore<K, V>,
-{
-    let child_pos = node::index(parts.node_map, bit);
-    let old_child = *ctx
-        .store
-        .get_child(node::block_index(parts.children, child_pos));
-    ctx.store.tracer_mut().read_child();
-
-    match remove_node(ctx, old_child, node::next_shift(shift)) {
-        RemoveOutcome::NotFound => RemoveOutcome::NotFound,
-        // Canonical CHAMP never stores a one-entry subtree behind a child
-        // pointer: singleton buckets are inline in their parent.  Therefore
-        // removing one entry from a child can promote a survivor or replace
-        // the child, but cannot empty it.  Treat a violation as corrupted
-        // internal shape instead of carrying an unreachable repair path in
-        // the normal state machine.
-        RemoveOutcome::Removed { .. } => {
-            unreachable!("canonical CHAMP child cannot become empty")
-        }
-        RemoveOutcome::Promoted {
-            entry_idx,
-            contribution,
-            adhash_delta,
-            removed_value,
-        } => inline_promoted(
-            ctx,
-            parts,
-            bit,
-            child_pos,
-            Promotion {
-                entry_idx,
-                contribution,
-            },
-            Removal {
-                adhash_delta,
-                value: removed_value,
-            },
-        ),
-        RemoveOutcome::Replaced {
-            node: new_child,
-            adhash_delta,
-            removed_value,
-        } => replace_child(
-            ctx,
-            parts,
-            child_pos,
-            new_child,
-            Removal {
-                adhash_delta,
-                value: removed_value,
-            },
-        ),
-    }
-}
-
-/// Swaps the pointer of a child that was COW-replaced.
-fn replace_child<K, V, S>(
-    ctx: &mut RemoveCtx<'_, K, S>,
-    parts: InnerParts<K, V>,
-    child_pos: usize,
-    new_child: Idx<Node<K, V>>,
-    removal: Removal<V>,
-) -> RemoveOutcome<K, V>
-where
-    S: ChampStore<K, V>,
-{
-    let children = children_replacing(ctx.store, parts.children, child_pos, new_child);
-    let new_children = ctx.store.alloc_children(children);
-    {
-        let t = ctx.store.tracer_mut();
-        t.copy_child_block();
-        t.copy_node();
-        t.create_inner_node();
-    }
-    debug_assert!(
-        parts.data_map & parts.node_map == 0,
-        "inner node bitmaps must be disjoint (data_map & node_map == 0)"
+    let node = ctx.store.patch_node(
+        idx,
+        Node::Inner {
+            data_map: new_data_map,
+            node_map: parts.node_map,
+            data: new_data,
+            children: parts.children,
+            adhash: parts.adhash.wrapping_sub(removed_contrib),
+        },
     );
-    let new_node = ctx.store.alloc_node(Node::Inner {
-        data_map: parts.data_map,
-        node_map: parts.node_map,
-        data: parts.data,
-        children: new_children,
-        adhash: parts.adhash.wrapping_sub(removal.adhash_delta),
-    });
-    replaced_outcome(new_node, removal)
-}
-
-/// Absorbs a survivor promoted by the child at `bit`.
-///
-/// The survivor's routing fragment equals the removed key's fragment at this
-/// depth — both lived in the same child — so it lands exactly on `bit`.
-fn inline_promoted<K, V, S>(
-    ctx: &mut RemoveCtx<'_, K, S>,
-    parts: InnerParts<K, V>,
-    bit: u32,
-    child_pos: usize,
-    promotion: Promotion<K, V>,
-    removal: Removal<V>,
-) -> RemoveOutcome<K, V>
-where
-    K: Clone,
-    V: Clone,
-    S: ChampStore<K, V>,
-{
-    let new_data_map = node::with_disjoint_bit(parts.data_map, bit);
-    let new_node_map = parts.node_map & !bit;
-
-    // The survivor is this node's only remaining content: keep promoting
-    // instead of materializing a chain of singleton nodes.
-    if new_node_map == 0 && new_data_map.is_power_of_two() {
-        return promoted_outcome(promotion, removal);
-    }
-
-    let survivor = clone_entry(ctx.store, promotion.entry_idx);
-    ctx.store.tracer_mut().create_entry();
-
-    let data_insert_at = node::index(new_data_map, bit);
-    let entries = entries_inserting(ctx.store, parts.data, data_insert_at, survivor);
-    let children = children_removing(ctx.store, parts.children, child_pos);
-
-    let new_data = ctx.store.alloc_entries(entries);
-    let new_children = ctx.store.alloc_children(children);
-    {
-        let t = ctx.store.tracer_mut();
-        t.copy_entry_block();
-        t.copy_child_block();
-        t.copy_node();
-        t.create_inner_node();
-    }
-    debug_assert!(
-        new_data_map & new_node_map == 0,
-        "inner node bitmaps must be disjoint (data_map & node_map == 0)"
-    );
-    let new_node = ctx.store.alloc_node(Node::Inner {
-        data_map: new_data_map,
-        node_map: new_node_map,
-        data: new_data,
-        children: new_children,
-        adhash: parts.adhash.wrapping_sub(removal.adhash_delta),
-    });
-    replaced_outcome(new_node, removal)
-}
-
-// ---------------------------------------------------------------------------
-// Collision node remove
-// ---------------------------------------------------------------------------
-
-fn remove_from_collision<K, V, S>(
-    ctx: &mut RemoveCtx<'_, K, S>,
-    node_hash: u64,
-    entries: Block<Entry<K, V>>,
-    adhash: u64,
-    shift: u32,
-) -> RemoveOutcome<K, V>
-where
-    K: Eq + Clone,
-    V: Hash + Clone,
-    S: ChampStore<K, V>,
-{
-    // Collision nodes hang strictly below the deepest fragment level; a
-    // shallower visit means the trie shape is corrupt.
-    debug_assert!(
-        shift > node::MAX_SHIFT,
-        "collision node visited at shift {shift} (expected > MAX_SHIFT)"
-    );
-    if ctx.route_hash != node_hash {
-        return RemoveOutcome::NotFound;
-    }
-
-    let len = entries.len();
-    for i in 0..len {
-        let found = {
-            let e = ctx.store.get_entry(node::block_index(entries, i));
-            e.key == *ctx.key
-        };
-        {
-            let t = ctx.store.tracer_mut();
-            t.read_entry();
-            t.compare_key();
-        }
-
-        if !found {
-            continue;
-        }
-
-        let (removed_contrib, removed_val) = {
-            let e = ctx.store.get_entry(node::block_index(entries, i));
-            (e.contribution, e.value.clone())
-        };
-        let removal = Removal {
-            adhash_delta: removed_contrib,
-            value: removed_val,
-        };
-
-        if len == 2 {
-            // Two colliding entries collapse to one: hand the survivor
-            // upward for inlining. The node held exactly two contributions,
-            // so the survivor's one is recovered by subtraction.
-            let other = 1 - i;
-            return promoted_outcome(
-                Promotion {
-                    entry_idx: node::block_index(entries, other),
-                    contribution: adhash.wrapping_sub(removed_contrib),
-                },
-                removal,
-            );
-        }
-
-        let replacement = entries_removing(ctx.store, entries, i);
-        let new_entries = ctx.store.alloc_entries(replacement);
-        {
-            let t = ctx.store.tracer_mut();
-            t.copy_entry_block();
-            t.copy_node();
-            t.create_collision_node();
-        }
-        let new_node = ctx.store.alloc_node(Node::Collision {
-            route_hash: node_hash,
-            entries: new_entries,
-            adhash: adhash.wrapping_sub(removed_contrib),
-        });
-        return replaced_outcome(new_node, removal);
-    }
-
-    RemoveOutcome::NotFound
+    replaced_outcome(node, removal)
 }
 
 // ---------------------------------------------------------------------------

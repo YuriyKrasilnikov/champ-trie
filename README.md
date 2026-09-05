@@ -3,8 +3,8 @@
 Rewindable hash map for Rust based on CHAMP (Compressed Hash-Array Mapped
 Prefix-tree).
 
-**Canonical CHAMP shape. O(1) content fingerprint. Arena-backed COW with
-checkpoint/rollback.**
+**Canonical CHAMP shape. O(1) content fingerprint. Arena-backed in-place
+mutation with checkpoint/rollback.**
 
 [![Benchmarks](https://github.com/YuriyKrasilnikov/champ-trie/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/YuriyKrasilnikov/champ-trie/actions/workflows/benchmarks.yml)
 
@@ -44,9 +44,13 @@ provides properties HAMT lacks:
 
 ## What "rewindable" means (and what it does not)
 
-`champ-trie` holds **one live version** of the map. Interior mutation uses
-COW path-copy into an arena, and the arena cursor gives O(1) `checkpoint`
-plus O(k) `rollback` — speculative mutations that can be undone. A checkpoint
+`champ-trie` holds **one live version** of the map. Nodes live in arenas,
+and every `checkpoint` records how far into each arena the map reached. A
+mutation rewrites the nodes on its route in place when no live checkpoint
+covers their slots, and copies them when one does; the copies land above
+every checkpoint, so a checkpoint costs at most one copy per node touched
+afterwards. `checkpoint` is O(1), `rollback` truncates the arenas back in
+O(k) — speculative mutations that can be undone. A checkpoint
 stays valid for as long as its saved arena prefix is untouched, so rolling
 back to an inner checkpoint and later rolling back further to an earlier,
 outer one is supported; a checkpoint on a branch a rollback or whole-map
@@ -69,9 +73,11 @@ The arena is owned by the map — no manual arena management:
 - **Batch deallocation**: drop the map to free everything at once. No
   cascading `Arc::drop` traversals.
 
-The tradeoff: dead slots from COW operations remain in the arena until the
-map is dropped or explicitly compacted with `extend_rebuild_whole_map` (or
-when the application creates a fresh map from the live entries).
+The tradeoff: a node's entry block is reallocated whenever its length
+changes, and the block it replaces stays in the arena until a rollback
+discards it, the map is dropped, or the map is compacted with
+`extend_rebuild_whole_map` (or the application creates a fresh map from the
+live entries). Overwriting an existing key allocates nothing.
 
 ## Usage
 
@@ -258,10 +264,10 @@ their structural canonicality is modulo collision-entry permutation.
 | Operation | Time | Notes |
 |-----------|------|-------|
 | `get` | O(d + c) | `d ≤ 13` routed inner levels; `c` entries inspected in a selected full-hash collision bucket |
-| `insert` | O(d + c) | COW route copy plus collision-bucket scan/copy |
-| `remove` | O(d + c) | COW route copy + inlining plus collision-bucket scan/copy |
+| `insert` | O(d + c) | route rewritten in place above the checkpoint front, copied below it; collision-bucket scan |
+| `remove` | O(d + c) | route rewritten in place above the checkpoint front, copied below it; inlining; collision-bucket scan |
 | `adhash` | O(1) | incrementally maintained |
-| `checkpoint` | O(1) | saves three arena cursors and fixed map metadata |
+| `checkpoint` | O(1) amortized | saves three arena cursors and fixed map metadata, registers the handle |
 | `rollback` | O(k) | k = items allocated since checkpoint |
 | `validate_checkpoint` | O(1) | checks the three saved arena cursors, mutates nothing |
 | `try_rollback` | O(k) | validated rollback; a rejected checkpoint is returned as an error |
@@ -278,8 +284,9 @@ within that bucket are linear in its size.
 - Read operations: `K: Hash + Eq`
 - Write operations: `K: Hash + Eq + Clone, V: Hash + Clone`
 
-`Clone` is required for COW path-copy — entries must be cloned into
-new arena slots when interior nodes are copied.
+`Clone` is required because an entry block is rebuilt when its length
+changes or when a live checkpoint covers it: the entries that stay are
+cloned into the new block, and an overwritten value is returned as a clone.
 `V: Hash` is required for `AdHash` (O(1) content fingerprinting).
 
 ### Standard traits
@@ -297,15 +304,23 @@ new arena slots when interior nodes are copied.
   further back to an earlier, outer one is supported; a checkpoint on a
   branch a rollback or whole-map rebuild discarded is rejected, even once
   later work regrows the arena to a coincidentally equal length.
-- **Arena waste**: COW path copying leaves dead slots in the arena, and a
-  loop of single inserts pays for it. One million `insert` calls with `u64`
-  keys and values leave the children arena at 95.4 million slots while the
-  live trie references 0.31 million, and the process peaks near 2 GiB
-  resident against 144 MiB for `build_from_iter` on the same entries (one
-  host, release build). Build in bulk with `build_from_iter` or
-  `batch_extend`; use checkpoint/rollback for speculative operations and
-  `extend_rebuild_whole_map` for long-lived maps; `memory_report` shows the
-  allocated, live and dead slots of each arena at any moment.
+- **Arena waste**: an insert that grows a node reallocates the node's entry
+  block and leaves the old one behind. One million `insert` calls with `u64`
+  keys and values leave the entries arena at 9.0 million slots while the
+  live trie references 1.0 million; nodes and child pointers are allocated
+  only once. The process peaks near 335 MiB resident against 132 MiB for
+  `build_from_iter` on the same entries (one host, release build). A live
+  checkpoint every 1000 inserts raises the peak to about 770 MiB, because
+  each checkpoint forces one copy of every node touched after it. Build in
+  bulk with `build_from_iter` or `batch_extend`; use checkpoint/rollback for
+  speculative operations and `extend_rebuild_whole_map` for long-lived maps;
+  `memory_report` shows the allocated, live and dead slots of each arena at
+  any moment.
+- **Displaced values**: overwriting a key whose slot no live checkpoint
+  covers drops the previous key and value at the end of that `insert` call
+  (the caller receives a clone of the old value). Below a live checkpoint
+  the previous entry stays in the saved prefix until a rollback discards it,
+  a rebuild replaces it, or the map is dropped.
 - **Hash collisions**: equal route hashes are handled correctly via collision
   nodes with linear search by `Eq`.
   A single 64-bit hash bucket holds up to `u32::MAX` colliding keys; every

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::registry::Registry;
 use crate::store::ChampStore;
 use crate::{ChampCheckpoint, ChampCheckpointError};
 
@@ -24,7 +23,7 @@ impl<K, V> ChampMap<K, V> {
     }
 
     fn checkpoint_raw(&self) -> ChampCheckpoint<K, V> {
-        let registry = self.registry.get_or_init(|| Arc::new(Registry::new()));
+        let registry = self.store.registry();
         let store = self.store.checkpoint();
         ChampCheckpoint {
             store,
@@ -47,8 +46,8 @@ impl<K, V> ChampMap<K, V> {
     /// successfully.
     #[must_use]
     pub fn has_live_checkpoints(&self) -> bool {
-        self.registry
-            .get()
+        self.store
+            .live_registry()
             .is_some_and(|registry| registry.has_live())
     }
 
@@ -56,8 +55,8 @@ impl<K, V> ChampMap<K, V> {
     /// storage; zero in every arena when none does.
     #[cfg(test)]
     pub(crate) fn checkpoint_front(&self) -> crate::ArenaCounts {
-        self.registry
-            .get()
+        self.store
+            .live_registry()
             .map_or_else(crate::ArenaCounts::default, |registry| registry.front())
     }
 
@@ -65,7 +64,7 @@ impl<K, V> ChampMap<K, V> {
     /// by the registry alone, without consulting the arenas.
     #[cfg(test)]
     pub(crate) fn registry_holds(&self, cp: &ChampCheckpoint<K, V>) -> bool {
-        self.registry.get().is_some_and(|registry| {
+        self.store.live_registry().is_some_and(|registry| {
             Arc::ptr_eq(registry, &cp.registry) && registry.holds(cp.ticket)
         })
     }
@@ -74,8 +73,8 @@ impl<K, V> ChampMap<K, V> {
     /// once; zero before the first checkpoint.
     #[cfg(test)]
     pub(crate) fn registry_slots(&self) -> usize {
-        self.registry
-            .get()
+        self.store
+            .live_registry()
             .map_or(0, |registry| registry.slot_count())
     }
 
@@ -257,7 +256,7 @@ impl<K, V> ChampMap<K, V> {
     /// can bring about.
     fn admit(&self, cp: &ChampCheckpoint<K, V>) -> Result<(), ChampCheckpointError> {
         self.store.validate_checkpoint(cp.store)?;
-        let held = self.registry.get().is_some_and(|registry| {
+        let held = self.store.live_registry().is_some_and(|registry| {
             Arc::ptr_eq(registry, &cp.registry) && registry.holds(cp.ticket)
         });
         assert!(held, "checkpoint registry disagrees with arena validation");
