@@ -45,7 +45,10 @@ mod memory;
 /// mutation of the map panics instead of touching it. A key or value that an
 /// in-place overwrite displaced is dropped after the new state is published,
 /// at the end of the same call; a `Drop` implementation that panics there
-/// leaves the map in its new state. A user `Drop` implementation that panics
+/// leaves the map in its new state, and the clone of the old value prepared
+/// for the caller is dropped while that panic unwinds — a destructor that
+/// panics there as well aborts the process, as any panic during unwinding
+/// does. A user `Drop` implementation that panics
 /// during a rollback is the boundary documented by
 /// [`rollback`](Self::rollback): logical state remains valid, but an
 /// unreachable arena suffix may remain retained.
