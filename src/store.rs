@@ -77,7 +77,15 @@ pub trait ChampStore<K, V> {
     /// current length, or was discarded and replaced.
     fn validate_checkpoint(&self, cp: StoreCheckpoint<K, V>) -> Result<(), ChampCheckpointError>;
 
-    /// Rolls back all three arenas to a previous checkpoint.
+    /// Rolls back all three arenas to a previous checkpoint, truncating
+    /// nodes, then children, then entries.
+    ///
+    /// Only entries hold keys and values, so only their truncation can run a
+    /// destructor that panics. Truncating them last means such a panic finds
+    /// nodes and children already at the checkpoint's lengths: every
+    /// checkpoint that saved a longer prefix in any arena is then rejected
+    /// by that arena, and none is left validating against a prefix the
+    /// interrupted rollback was about to discard.
     fn rollback(&mut self, cp: StoreCheckpoint<K, V>);
 
     /// Returns the total number of allocated items in each arena:

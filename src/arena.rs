@@ -97,8 +97,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
 
     fn rollback(&mut self, cp: StoreCheckpoint<K, V>) {
         self.nodes.rollback(cp.nodes);
-        self.entries.rollback(cp.entries);
         self.children.rollback(cp.children);
+        self.entries.rollback(cp.entries);
     }
 
     fn arena_len(&self) -> (usize, usize, usize) {
