@@ -267,10 +267,10 @@ their structural canonicality is modulo collision-entry permutation.
 | `insert` | O(d + c) | route rewritten in place above the checkpoint front, copied below it; collision-bucket scan |
 | `remove` | O(d + c) | route rewritten in place above the checkpoint front, copied below it; inlining; collision-bucket scan |
 | `adhash` | O(1) | incrementally maintained |
-| `checkpoint` | O(1) amortized | saves three arena cursors and fixed map metadata, registers the handle |
-| `rollback` | O(k) | k = items allocated since checkpoint |
-| `validate_checkpoint` | O(1) | checks the three saved arena cursors, mutates nothing |
-| `try_rollback` | O(k) | validated rollback; a rejected checkpoint is returned as an error |
+| `checkpoint` | O(1) amortized | saves three arena cursors and fixed map metadata, appends one registry record |
+| `rollback` | O(q + k) | q = checkpoints the rollback discards, k = items truncated; validation and registry work do not depend on how many checkpoints were ever taken |
+| `validate_checkpoint` | O(1) | checks the three saved arena cursors and the registry record, mutates nothing |
+| `try_rollback` | O(q + k) | validated rollback; a rejected checkpoint is returned as an error |
 | `memory_report` | O(n) | walks the live trie; allocated and capacity counts are O(1) |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
@@ -305,20 +305,28 @@ cloned into the new block, and an overwritten value is returned as a clone.
   branch a rollback or whole-map rebuild discarded is rejected, even once
   later work regrows the arena to a coincidentally equal length.
 - **Arena waste**: an insert that grows a node reallocates the node's entry
-  block and leaves the old one behind. One million `insert` calls with `u64`
-  keys and values leave the entries arena at 9.0 million slots while the
-  live trie references 1.0 million; nodes and child pointers are allocated
-  only once. The process peaks near 335 MiB resident against 132 MiB for
-  `build_from_iter` on the same entries (one host, release build). A live
-  checkpoint every 1000 inserts raises the peak to about 770 MiB, because
-  each checkpoint forces one copy of every node touched after it. Build in
-  bulk with `build_from_iter` or `batch_extend`; use checkpoint/rollback for
-  speculative operations and `extend_rebuild_whole_map` for long-lived maps;
-  `memory_report` shows the allocated, live and dead slots of each arena at
-  any moment.
+  block, and a split that adds a child reallocates its child block; the old
+  blocks stay behind. One million `insert` calls with `u64` keys and values
+  leave the entries arena at 9.0 million slots and the children arena at
+  1.8 million while the live trie references 1.0 million and 0.3 million;
+  nodes are allocated once. Measured on one host with
+  `examples/memprobe.rs` (release build; `VmHWM` from `/proc`, where kB
+  means 1024 bytes): the process peaks at 327 MiB resident, against
+  2031 MiB for the same inserts on 0.3.0 and 129 MiB for `build_from_iter`
+  on the same entries. Overwriting every key afterwards allocates nothing;
+  on 0.3.0 the same pass grows the arenas again. A live checkpoint every
+  1000 inserts raises the peak to 751 MiB, because each checkpoint forces
+  one copy of every node touched after it. The arenas' reserved capacity is
+  larger than their resident pages: the allocator holds 580 MiB for the
+  million-insert map, of which 324 MiB are allocated slots. Build in bulk
+  with `build_from_iter` or `batch_extend`; use checkpoint/rollback for
+  speculative operations and `extend_rebuild_whole_map` for long-lived
+  maps; `memory_report` shows the allocated, live and dead slots of each
+  arena and the checkpoint records at any moment.
 - **Displaced values**: overwriting a key whose slot no live checkpoint
   covers drops the previous key and value at the end of that `insert` call
-  (the caller receives a clone of the old value). Below a live checkpoint
+  (the caller receives a clone of the old value), so an overwrite pays for
+  that destructor. Below a live checkpoint
   the previous entry stays in the saved prefix until a rollback discards it,
   a rebuild replaces it, or the map is dropped.
 - **Hash collisions**: equal route hashes are handled correctly via collision

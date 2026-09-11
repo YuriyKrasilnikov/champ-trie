@@ -16,16 +16,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same `insert` call when they were rewritten in place; previously every
   displaced entry stayed in the arena until a rollback, a rebuild or the
   map's drop. Below a live checkpoint nothing changes. One million single
-  inserts of `u64` pairs now peak near 335 MiB resident instead of about
-  2 GiB, and overwriting existing keys allocates nothing.
+  inserts of `u64` pairs peak at 327 MiB resident against 2031 MiB on
+  0.3.0, measured on one host with `examples/memprobe.rs`, and overwriting
+  existing keys afterwards allocates nothing.
 - A mutation prepares all of its user-facing work — hashing, comparing,
   cloning, allocating — before it writes anything, so a panic in user code
-  still leaves the map exactly as it was. An internal panic while the
-  prepared writes are applied leaves the storage unusable, and every later
-  mutation of that map panics instead of touching it.
+  still leaves the map exactly as it was. An internal panic between the
+  first structural write and the publication of the new root, length and
+  fingerprint leaves the storage unusable, and every later operation that
+  reads or changes it — lookups, iteration, the memory report,
+  checkpoints, rollbacks, rebuilds and mutations — panics instead of
+  touching it. The same holds for a rollback interrupted before the
+  entries arena is truncated.
 - `checkpoint` registers its handle with the map and is O(1) amortized: the
-  registry keeps, for each live checkpoint, how far into each arena it
-  reaches, and mutations write in place only beyond the farthest live one.
+  registry keeps one record per checkpoint in creation order; the newest
+  held, undiscarded one bounds the slots mutations may write in place, a
+  rollback discards only the records beyond its target, and releasing a
+  handle touches one record. `rollback` is O(q + k) for q discarded
+  checkpoints and k truncated items. The registry gives its storage back
+  once the last handle is gone. A checkpoint still holds no key or value
+  and may outlive borrowed keys or values of its map, as in 0.3.0.
 - A rollback truncates the nodes arena, then the children arena, then the
   entries arena, so a panicking destructor of a discarded value finds the
   other two arenas already truncated.
@@ -43,7 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ChampMap::memory_report` returns a `MemoryReport`: allocated, live and
   reserved slots of the three arenas (`ArenaCounts`) with the byte size of
   one slot in each, so the storage a rebuild would reclaim can be read
-  before deciding to rebuild.
+  before deciding to rebuild, and the checkpoint records the map keeps
+  (`CheckpointCounts`).
+- `examples/memprobe.rs` measures a map's footprint by allocator windows
+  and prints one JSON line per workload.
 
 ## [0.3.0] - 2026-09-03
 
