@@ -11,8 +11,9 @@
 //! - **O(1) content fingerprint**: via incrementally maintained `AdHash`
 //!   (non-adversarial setting; see `adhash` module docs for the boundary)
 //! - **Rewindable arena storage**: nodes are rewritten in place above the
-//!   checkpoint front and copied below it, with O(1) checkpoint / O(k)
-//!   rollback. This is not multi-version persistence: the map holds a
+//!   checkpoint front and copied below it, with O(1) checkpoint and a
+//!   rollback linear in the checkpoints it discards and the items it
+//!   truncates. This is not multi-version persistence: the map holds a
 //!   single live version and no cheap `Clone` (yet)
 //! - **Zero `unsafe`**: enforced by `#![forbid(unsafe_code)]`
 //!

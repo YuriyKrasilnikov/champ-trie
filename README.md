@@ -50,7 +50,8 @@ mutation rewrites the nodes on its route in place when no live checkpoint
 covers their slots, and copies them when one does; the copies land above
 every checkpoint, so a checkpoint costs at most one copy per node touched
 afterwards. `checkpoint` is O(1), `rollback` truncates the arenas back in
-O(k) — speculative mutations that can be undone. A checkpoint
+time linear in the checkpoints it discards and the items it truncates —
+speculative mutations that can be undone. A checkpoint
 stays valid for as long as its saved arena prefix is untouched, so rolling
 back to an inner checkpoint and later rolling back further to an earlier,
 outer one is supported; a checkpoint on a branch a rollback or whole-map
