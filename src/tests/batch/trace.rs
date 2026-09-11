@@ -40,7 +40,10 @@ fn non_empty_batch_trace_has_cow_bounds() {
 
     assert_eq!(delta.batch_dedup, 1);
     assert!(delta.group_by_path > 0);
-    assert!(delta.copy_node <= delta.visit_node);
+    assert_eq!(
+        delta.copy_node, 0,
+        "without a live checkpoint no node is copied"
+    );
     assert_eq!(delta.update_root, 1);
     assert_eq!(delta.update_adhash, 1);
     assert_eq!(delta.retain_dead_node, 0);
