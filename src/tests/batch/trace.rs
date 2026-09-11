@@ -1,0 +1,88 @@
+//! Trace-counter witnesses of the batch merge: what it copies, reuses and
+//! visits compared with an insert loop.
+
+use super::*;
+
+#[test]
+fn empty_batch_is_an_exact_trace_noop_on_both_backends() {
+    let mut map = ChampMap::build_from_iter([(1_u32, 10_u32), (2, 20)]);
+    let before = *map.tracer();
+    map.batch_extend([]);
+    assert_eq!(*map.tracer(), before);
+
+    let mut sync = ChampMapSync::build_from_iter([(1_u32, 10_u32), (2, 20)]);
+    let before = *sync.tracer();
+    sync.batch_extend([]);
+    assert_eq!(*sync.tracer(), before);
+}
+
+#[test]
+fn empty_root_batch_uses_bulk_trace_shape() {
+    let mut map = ChampMap::new();
+    map.batch_extend([(1_u32, 10_u32), (2, 20), (1, 11)]);
+    let trace = map.tracer();
+    assert_eq!(trace.batch_dedup, 1);
+    assert_eq!(trace.copy_node, 0);
+    assert_eq!(trace.copy_entry_block, 0);
+    assert_eq!(trace.copy_child_block, 0);
+    assert_eq!(trace.update_root, 1);
+    assert_eq!(trace.update_adhash, 1);
+}
+
+#[test]
+fn non_empty_batch_trace_has_cow_bounds() {
+    let base = [(1_u32, 10_u32), (2, 20), (3, 30)];
+    let batch = [(2_u32, 21_u32), (4, 40), (5, 50)];
+    let mut map = naive_map(&base);
+    let before = *map.tracer();
+    map.batch_extend(batch);
+    let delta = map.tracer().subtract(&before);
+
+    assert_eq!(delta.batch_dedup, 1);
+    assert!(delta.group_by_path > 0);
+    assert!(delta.copy_node <= delta.visit_node);
+    assert_eq!(delta.update_root, 1);
+    assert_eq!(delta.update_adhash, 1);
+    assert_eq!(delta.retain_dead_node, 0);
+    assert_eq!(delta.retain_dead_entry, 0);
+    assert_eq!(delta.retain_dead_child, 0);
+}
+
+#[test]
+fn shared_prefix_batch_visits_less_than_insert_loop() {
+    let keys = keys_for_root_fragment(6);
+    let base = vec![(keys[0].clone(), 1_u32), (keys[1].clone(), 2)];
+    let batch = vec![
+        (keys[2].clone(), 3_u32),
+        (keys[3].clone(), 4),
+        (keys[4].clone(), 5),
+    ];
+
+    let mut batched = naive_map(&base);
+    let batched_before = *batched.tracer();
+    batched.batch_extend(batch.clone());
+    let batched_delta = batched.tracer().subtract(&batched_before);
+
+    let mut insert_loop = naive_map(&base);
+    let insert_before = *insert_loop.tracer();
+    for (key, value) in batch {
+        insert_loop.insert(key, value);
+    }
+    let insert_delta = insert_loop.tracer().subtract(&insert_before);
+
+    assert!(
+        batched_delta.visit_node < insert_delta.visit_node,
+        "one batch pass visits the shared prefix once, the insert loop once per key"
+    );
+    assert!(batched_delta.alloc_entry_block < insert_delta.alloc_entry_block);
+}
+
+#[test]
+fn untouched_child_sibling_records_reuse() {
+    let (base, batch) = two_child_groups();
+    let mut map = naive_map(&base);
+    let before = *map.tracer();
+    map.batch_extend(batch);
+    let delta = map.tracer().subtract(&before);
+    assert!(delta.reuse_unaffected_child > 0);
+}
