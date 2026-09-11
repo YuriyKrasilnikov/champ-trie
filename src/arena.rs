@@ -3,8 +3,14 @@
 //! The adapter owns the three arenas, the registry of checkpoints issued on
 //! them, and the state of one mutating operation: the front snapshot the
 //! operation plans against, the writes it has planned, the entries those
-//! writes will place, and the entries they displaced, which are dropped only
-//! after the operation has published.
+//! writes will place, the entries they displaced, which are dropped only
+//! after the operation has published, and the write window.
+//!
+//! The write window is open from the first structural write of an operation
+//! until the map has published its new root, length and fingerprint. No user
+//! code runs inside it. A panic inside it is an internal failure that leaves
+//! the storage half written, so the window stays open and every later
+//! operation on this storage is refused.
 
 use std::collections::VecDeque;
 use std::mem;
@@ -41,9 +47,8 @@ pub struct ChampArena<K, V> {
     prepared: VecDeque<Entry<K, V>>,
     /// Entries replaced in place, awaiting their drop after publication.
     displaced: Vec<Entry<K, V>>,
-    /// Set while a commit is writing; a commit that does not finish leaves
-    /// the storage half written, and every later operation is refused.
-    mid_write: bool,
+    /// Whether the write window is open.
+    window: WriteWindow,
 }
 
 /// One planned write. Carries indices and at most one node record, so it is
@@ -69,6 +74,16 @@ impl<K, V> Clone for Command<K, V> {
 
 impl<K, V> Copy for Command<K, V> {}
 
+/// State of the write window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WriteWindow {
+    /// No write is in progress; the storage is consistent.
+    Closed,
+    /// A write started and has not published; found at the start of an
+    /// operation, it means an earlier write was interrupted.
+    Open,
+}
+
 const NO_FRONT: ArenaCounts = ArenaCounts {
     nodes: 0,
     entries: 0,
@@ -88,7 +103,7 @@ impl<K, V> ChampArena<K, V> {
             plan: Vec::new(),
             prepared: VecDeque::new(),
             displaced: Vec::new(),
-            mid_write: false,
+            window: WriteWindow::Closed,
         }
     }
 
@@ -103,6 +118,20 @@ impl<K, V> ChampArena<K, V> {
         self.registry.get()
     }
 
+    /// Refuses to go on when an earlier write of this storage never
+    /// published: the storage is half written and nothing may read or
+    /// change it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the write window is open.
+    pub fn assert_usable(&self) {
+        assert!(
+            self.window == WriteWindow::Closed,
+            "a write of this map was interrupted and its storage is unusable"
+        );
+    }
+
     /// Starts a mutating operation: takes the front snapshot the operation
     /// plans against. The front can only fall while the operation runs, and
     /// a fallen front only permits more in-place writes than the snapshot
@@ -110,12 +139,9 @@ impl<K, V> ChampArena<K, V> {
     ///
     /// # Panics
     ///
-    /// Panics if an earlier commit of this storage did not finish.
+    /// Panics if an earlier write of this storage did not publish.
     pub fn begin_operation(&mut self) {
-        assert!(
-            !self.mid_write,
-            "a write of this map was interrupted and its storage is unusable"
-        );
+        self.assert_usable();
         assert!(
             self.plan.is_empty() && self.prepared.is_empty(),
             "an operation left planned writes behind"
@@ -126,13 +152,24 @@ impl<K, V> ChampArena<K, V> {
             .map_or(NO_FRONT, |registry| registry.front());
     }
 
-    /// Applies every planned write. Runs no user code: the only values it
-    /// moves are the ones the plan already owns. Room for the entries the
-    /// plan displaces is reserved before the first write, so no allocation
-    /// happens between the writes.
-    pub fn commit(&mut self) {
+    /// Opens the write window. Room for the entries the plan will displace
+    /// is reserved here, before the first write, so that no allocation
+    /// happens inside the window.
+    pub fn begin_write(&mut self) {
+        self.assert_usable();
         self.displaced.reserve(self.prepared.len());
-        self.mid_write = true;
+        self.window = WriteWindow::Open;
+    }
+
+    /// Closes the write window once the map has published.
+    pub const fn end_write(&mut self) {
+        self.window = WriteWindow::Closed;
+    }
+
+    /// Opens the write window and applies every planned write. Runs no user
+    /// code: the only values it moves are the ones the plan already owns.
+    pub fn commit(&mut self) {
+        self.begin_write();
         let plan = mem::take(&mut self.plan);
         for command in &plan {
             match *command {
@@ -162,7 +199,19 @@ impl<K, V> ChampArena<K, V> {
         // The plan keeps its capacity for the next operation.
         self.plan = plan;
         self.plan.clear();
-        self.mid_write = false;
+    }
+
+    /// Truncates the nodes and children arenas to `cp`. Neither holds a key
+    /// or value, so no user code runs.
+    pub fn rollback_structure(&mut self, cp: StoreCheckpoint<K, V>) {
+        self.nodes.rollback(cp.nodes);
+        self.children.rollback(cp.children);
+    }
+
+    /// Truncates the entries arena to `cp`, running the destructors of the
+    /// discarded keys and values.
+    pub fn rollback_entries(&mut self, cp: StoreCheckpoint<K, V>) {
+        self.entries.rollback(cp.entries);
     }
 
     /// Drops the entries displaced by committed writes, one at a time. A
@@ -297,9 +346,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn rollback(&mut self, cp: StoreCheckpoint<K, V>) {
-        self.nodes.rollback(cp.nodes);
-        self.children.rollback(cp.children);
-        self.entries.rollback(cp.entries);
+        self.rollback_structure(cp);
+        self.rollback_entries(cp);
     }
 
     fn arena_len(&self) -> (usize, usize, usize) {

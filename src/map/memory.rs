@@ -33,6 +33,7 @@ impl<K, V> ChampMap<K, V> {
     /// without heap memory the keys and values own themselves.
     #[must_use]
     pub fn memory_report(&self) -> MemoryReport {
+        self.store.assert_usable();
         let (nodes, entries, children) = self.store.arena_len();
         let (nodes_cap, entries_cap, children_cap) = self.store.arena_capacity();
         MemoryReport {

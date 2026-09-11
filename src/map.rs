@@ -40,9 +40,13 @@ mod memory;
 /// root. If user `Hash`/`Eq`/`Clone` code or an internal invariant unwinds
 /// during preparation, the plan is discarded and the allocations are rolled
 /// back before the panic is resumed; the published root, length, fingerprint
-/// and arena lengths remain unchanged. Applying the plan runs no user code;
-/// an internal panic there leaves the storage half written, and every later
-/// mutation of the map panics instead of touching it. A key or value that an
+/// and arena lengths remain unchanged. Applying the plan and publishing the
+/// new root, length and fingerprint run no user code; an internal panic in
+/// there leaves the storage half written, and every later operation that
+/// reads or changes the storage panics instead of touching it — lookups,
+/// iteration, the memory report, checkpoints, rollbacks, rebuilds and
+/// mutations alike. The same holds for a rollback interrupted before the
+/// entries arena is truncated. A key or value that an
 /// in-place overwrite displaced is dropped after the new state is published,
 /// at the end of the same call; a `Drop` implementation that panics there
 /// leaves the map in its new state, and the clone of the old value prepared
@@ -123,6 +127,7 @@ impl<K: Hash + Eq, V> ChampMap<K, V> {
     /// Returns a reference to the value associated with `key`.
     #[must_use]
     pub fn get(&self, key: &K) -> Option<&V> {
+        self.store.assert_usable();
         let root = self.root?;
         get_recursive(&self.store, root, adhash::route_hash(key), key, 0)
     }
@@ -140,6 +145,7 @@ impl<K: Hash + Eq, V> ChampMap<K, V> {
     /// Returns `true` if the map contains the given key.
     #[must_use]
     pub fn contains_key(&self, key: &K) -> bool {
+        self.store.assert_usable();
         self.get(key).is_some()
     }
 
@@ -191,6 +197,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         // `Vec`/`HashMap` scratch space, never the arena, so a panic there
         // has nothing to unwind. Only the construction/merge step that
         // follows allocates and needs `rollback_allocations_on_unwind`.
+        self.store.assert_usable();
         let Some(old_root) = self.root else {
             let prepared = bulk::prepare_entries(&mut self.store, iter);
             if prepared.entries.is_empty() {
@@ -201,15 +208,15 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
                 bulk::build_prepared_root(store, prepared)
             });
             self.store.commit();
-            let Some(new_root) = outcome.root else {
-                return;
-            };
-            self.root = Some(new_root);
-            self.size += outcome.size;
-            self.adhash = self.adhash.wrapping_add(outcome.adhash);
-            let t = self.store.tracer_mut();
-            t.update_root();
-            t.update_adhash();
+            if let Some(new_root) = outcome.root {
+                self.root = Some(new_root);
+                self.size += outcome.size;
+                self.adhash = self.adhash.wrapping_add(outcome.adhash);
+                let t = self.store.tracer_mut();
+                t.update_root();
+                t.update_adhash();
+            }
+            self.store.end_write();
             self.store.drop_displaced();
             return;
         };
@@ -232,6 +239,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             t.update_root();
             t.update_adhash();
         }
+        self.store.end_write();
         self.store.drop_displaced();
     }
 
@@ -249,6 +257,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     where
         I: IntoIterator<Item = (K, V)>,
     {
+        self.store.assert_usable();
         let entries: Vec<(K, V)> = iter.into_iter().collect();
         let Some(prepared) = rebuild::prepare_rebuild_input(&mut self.store, self.root, entries)
         else {
@@ -285,6 +294,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         // Hashing the key and value touches no arena state, so a panic from
         // user `Hash` here has nothing to roll back; only grafting the
         // entry into the tree below can leave orphaned allocations behind.
+        self.store.assert_usable();
         let entry = prepare_entry(&mut self.store, key, value);
         self.store.begin_operation();
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
@@ -301,6 +311,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         if outcome.old_value.is_none() {
             self.size += 1;
         }
+        self.store.end_write();
         self.store.drop_displaced();
         outcome.old_value
     }
@@ -308,6 +319,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     /// Removes a key from the map. Returns the removed value, or `None` if
     /// the key was not present.
     pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.store.assert_usable();
         let root = self.root?;
         let route_hash = adhash::route_hash(key);
         self.store.tracer_mut().hash_key();
@@ -339,17 +351,18 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             }
         });
         self.store.commit();
-        let (new_root, adhash_delta, removed_value) = removed?;
-        self.root = new_root;
-        self.size -= 1;
-        self.adhash = self.adhash.wrapping_sub(adhash_delta);
-        {
+        let removed_value = removed.map(|(new_root, adhash_delta, removed_value)| {
+            self.root = new_root;
+            self.size -= 1;
+            self.adhash = self.adhash.wrapping_sub(adhash_delta);
             let t = self.store.tracer_mut();
             t.update_root();
             t.update_adhash();
-        }
+            removed_value
+        });
+        self.store.end_write();
         self.store.drop_displaced();
-        Some(removed_value)
+        removed_value
     }
 }
 
@@ -361,6 +374,7 @@ impl<K, V> ChampMap<K, V> {
     /// Returns an iterator over `(&K, &V)` pairs.
     #[must_use]
     pub fn iter(&self) -> Iter<'_, K, V> {
+        self.store.assert_usable();
         Iter::new(&self.store, self.root)
     }
 }

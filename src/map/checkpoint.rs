@@ -10,6 +10,7 @@ impl<K, V> ChampMap<K, V> {
     /// Saves the current map state for later rollback.
     #[must_use]
     pub fn checkpoint(&self) -> ChampCheckpoint<K, V> {
+        self.store.assert_usable();
         self.checkpoint_raw()
     }
 
@@ -240,6 +241,13 @@ impl<K, V> ChampMap<K, V> {
         // registration: a rejected handle stops counting as live.
         self.admit(&cp)?;
 
+        // The write window covers the registry, the published fields and
+        // the truncation of nodes and children: an internal failure in
+        // there leaves the storage unusable. The entries arena is truncated
+        // after the window closes, because only its destructors run user
+        // code, and a panic there is the documented boundary, not a broken
+        // storage.
+        self.store.begin_write();
         // Discard the checkpoints the truncation below will cut and lower
         // the front before any arena changes: from here on nothing names
         // the storage beyond the target, whatever the truncation gets to.
@@ -257,7 +265,9 @@ impl<K, V> ChampMap<K, V> {
         self.size = size;
         self.adhash = adhash;
         self.store.tracer_mut().rollback_arena();
-        self.store.rollback(store);
+        self.store.rollback_structure(store);
+        self.store.end_write();
+        self.store.rollback_entries(store);
         Ok(())
     }
 
@@ -271,6 +281,7 @@ impl<K, V> ChampMap<K, V> {
     /// disagreement is a broken invariant of the map, not a state a caller
     /// can bring about.
     fn admit(&self, cp: &ChampCheckpoint<K, V>) -> Result<(), ChampCheckpointError> {
+        self.store.assert_usable();
         self.store.validate_checkpoint(cp.store)?;
         let held = self
             .store

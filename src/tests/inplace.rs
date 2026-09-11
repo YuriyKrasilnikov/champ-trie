@@ -365,6 +365,7 @@ fn a_front_that_falls_during_an_operation_only_saves_copies() {
             store.begin_operation();
             root = Some(insert_root(&mut store, root, entry).node);
             store.commit();
+            store.end_write();
         }
         let ticket = store.registry().register(store.checkpoint().lengths());
         let registry = Arc::clone(store.registry());
@@ -392,6 +393,7 @@ fn a_front_that_falls_during_an_operation_only_saves_copies() {
         let before = *store.tracer();
         let outcome = insert_root(&mut store, root, entry);
         store.commit();
+        store.end_write();
         assert_eq!(outcome.old_value, Some(key));
         let trace = store.tracer().subtract(&before);
         assert_eq!(

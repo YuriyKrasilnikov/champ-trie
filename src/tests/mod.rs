@@ -13,6 +13,7 @@ mod memory_report;
 mod nfr;
 mod panic_safety;
 mod persistence;
+mod poison;
 mod rebuild;
 mod registry;
 mod remove_promotion;
