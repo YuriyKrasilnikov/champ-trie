@@ -191,7 +191,15 @@ fn run(seed: u64, steps: u64) {
                     h.valid = false;
                 }
             }
-            _ => {}
+            _ => {
+                let count = usize::try_from(rng.below(7) + 2).expect("2..=8 fits usize");
+                let pairs: Vec<(u64, u64)> =
+                    (0..count).map(|_| (rng.below(256), rng.next())).collect();
+                map.batch_extend(pairs.clone());
+                for (key, value) in pairs {
+                    model.insert(key, value);
+                }
+            }
         }
         check_agreement(&map, &model, &held, epoch);
     }
