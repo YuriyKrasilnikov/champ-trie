@@ -122,6 +122,12 @@ impl<K, V> ChampMap<K, V> {
     pub(crate) fn tracer_mut(&mut self) -> &mut TraceCounters {
         self.store.tracer_mut()
     }
+
+    /// Returns the number of displaced entries not yet dropped.
+    #[cfg(test)]
+    pub(crate) const fn displaced_len(&self) -> usize {
+        self.store.displaced_len()
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -329,3 +329,116 @@ fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
     assert_batch_every_operation_is_refused(&mut map, &child_c1[0], &fresh);
     drop(held);
 }
+
+/// Value whose drop counts itself and panics on the call numbered
+/// `panic_at`, shared across every instance of one scenario.
+struct CountedDrop {
+    drops: Arc<AtomicUsize>,
+    panic_at: Arc<AtomicUsize>,
+}
+
+impl Clone for CountedDrop {
+    fn clone(&self) -> Self {
+        Self {
+            drops: Arc::clone(&self.drops),
+            panic_at: Arc::clone(&self.panic_at),
+        }
+    }
+}
+
+impl std::hash::Hash for CountedDrop {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
+impl Drop for CountedDrop {
+    fn drop(&mut self) {
+        let call = self.drops.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_ne!(
+            call,
+            self.panic_at.load(Ordering::SeqCst),
+            "injected displaced-entry drop panic"
+        );
+    }
+}
+
+/// Overwrites four keys in one batch, displacing their four old values; the
+/// second value dropped from the buffer panics.
+fn displace_four_and_panic_on_the_second_drop() -> (ChampMap<u32, CountedDrop>, Arc<AtomicUsize>) {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let panic_at = Arc::new(AtomicUsize::new(usize::MAX));
+    // Built directly rather than through sequential inserts, so the map
+    // starts with exactly four live values and no COW copies left behind by
+    // growing blocks — every later drop is accounted for.
+    let mut map = ChampMap::build_from_iter((0_u32..4).map(|id| {
+        (
+            id,
+            CountedDrop {
+                drops: Arc::clone(&drops),
+                panic_at: Arc::clone(&panic_at),
+            },
+        )
+    }));
+
+    panic_at.store(2, Ordering::SeqCst);
+    let overwrite = (0_u32..4).map(|id| {
+        (
+            id,
+            CountedDrop {
+                drops: Arc::clone(&drops),
+                panic_at: Arc::clone(&panic_at),
+            },
+        )
+    });
+    assert!(refused(|| map.batch_extend(overwrite)));
+    (map, drops)
+}
+
+#[test]
+fn a_panic_among_n_displaced_entries_leaves_the_rest_buffered() {
+    let (mut map, drops) = displace_four_and_panic_on_the_second_drop();
+
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        2,
+        "the first two displaced values were dropped before the panic"
+    );
+    assert_eq!(
+        map.displaced_len(),
+        2,
+        "the two not yet reached stay in the buffer"
+    );
+    assert_eq!(map.len(), 4, "the map already shows its new state");
+    for id in 0_u32..4 {
+        assert!(map.get(&id).is_some(), "every overwritten key is present");
+    }
+
+    // The next operation's cleanup pops the rest of the old buffer before
+    // dropping what it displaces itself.
+    map.insert(
+        4,
+        CountedDrop {
+            drops: Arc::clone(&drops),
+            panic_at: Arc::new(AtomicUsize::new(usize::MAX)),
+        },
+    );
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        4,
+        "the next publication continued the interrupted cleanup"
+    );
+    assert_eq!(map.displaced_len(), 0);
+}
+
+#[test]
+fn dropping_the_map_drops_the_rest_of_an_interrupted_cleanup() {
+    let (map, drops) = displace_four_and_panic_on_the_second_drop();
+    assert_eq!(map.displaced_len(), 2);
+
+    drop(map);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        8,
+        "dropping the map drops what an interrupted cleanup left behind, \
+         plus the four values it published"
+    );
+}
