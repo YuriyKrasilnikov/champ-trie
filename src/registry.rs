@@ -181,7 +181,7 @@ impl Registry {
                 slots.records.len() - 1
             };
             slots.held += 1;
-            debug_assert!(
+            assert!(
                 slots.tail_lens().at_most(lens),
                 "a new checkpoint saves at least the lengths of the newest held one"
             );
@@ -257,7 +257,7 @@ impl Registry {
             {
                 slots.visited += 1;
             }
-            debug_assert!(
+            assert!(
                 cursor == NONE || slots.records[cursor].lens.at_most(lens),
                 "the remaining newest record must not exceed the target"
             );
