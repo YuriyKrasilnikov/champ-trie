@@ -1,0 +1,228 @@
+//! Memory footprint of one map under a few workloads.
+//!
+//! Every workload is measured in windows: `baseline` before the map exists,
+//! `built` after the workload built it, `worked` after the workload's
+//! operations, and `torn_down` after the map was dropped. Each window reports
+//! the allocator's cumulative requests and its live bytes, counted by a
+//! wrapper around the system allocator, and the map's own `memory_report`.
+//! The process high-water mark from `/proc/self/status` is read once at the
+//! end; it is process-wide and is not a measure of what the map owns.
+//!
+//! ```text
+//! cargo run --release --example memprobe -- growth 1000000
+//! cargo run --release --example memprobe -- every1000 1000000
+//! ```
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use champ_trie::{ChampCheckpoint, ChampMap, MemoryReport};
+
+struct Counting;
+
+static REQUESTED: AtomicU64 = AtomicU64::new(0);
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static PEAK: AtomicU64 = AtomicU64::new(0);
+
+fn bytes(size: usize) -> u64 {
+    u64::try_from(size).expect("allocation size fits u64")
+}
+
+fn add_live(size: u64) {
+    let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
+    PEAK.fetch_max(live, Ordering::Relaxed);
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+// SAFETY: every method forwards to the system allocator with the caller's
+// layout and pointer unchanged; the counters are plain atomics.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded unchanged.
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            REQUESTED.fetch_add(bytes(layout.size()), Ordering::Relaxed);
+            add_live(bytes(layout.size()));
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: forwarded unchanged.
+        unsafe { System.dealloc(pointer, layout) };
+        LIVE.fetch_sub(bytes(layout.size()), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded unchanged.
+        let replacement = unsafe { System.realloc(pointer, layout, new_size) };
+        if !replacement.is_null() {
+            let old = bytes(layout.size());
+            let new = bytes(new_size);
+            REQUESTED.fetch_add(new, Ordering::Relaxed);
+            if new >= old {
+                add_live(new - old);
+            } else {
+                LIVE.fetch_sub(old - new, Ordering::Relaxed);
+            }
+        }
+        replacement
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    requested: u64,
+    live: u64,
+    peak_live: u64,
+    report: Option<MemoryReport>,
+}
+
+fn window(report: Option<MemoryReport>) -> Window {
+    Window {
+        requested: REQUESTED.load(Ordering::Relaxed),
+        live: LIVE.load(Ordering::Relaxed),
+        peak_live: PEAK.load(Ordering::Relaxed),
+        report,
+    }
+}
+
+fn report_json(r: MemoryReport) -> String {
+    format!(
+        "{{\"allocated\":[{},{},{}],\"live\":[{},{},{}],\"capacity\":[{},{},{}],\
+         \"slot_bytes\":[{},{},{}],\"allocated_bytes\":{},\"live_bytes\":{},\
+         \"checkpoints_held\":{},\"checkpoint_records\":{},\"checkpoint_record_bytes\":{}}}",
+        r.allocated.nodes,
+        r.allocated.entries,
+        r.allocated.children,
+        r.live.nodes,
+        r.live.entries,
+        r.live.children,
+        r.capacity.nodes,
+        r.capacity.entries,
+        r.capacity.children,
+        r.slot_bytes.nodes,
+        r.slot_bytes.entries,
+        r.slot_bytes.children,
+        r.allocated_bytes(),
+        r.live_bytes(),
+        r.checkpoints.held,
+        r.checkpoints.records,
+        r.checkpoints.record_bytes,
+    )
+}
+
+fn window_json(name: &str, w: Window) -> String {
+    let report = w.report.map_or_else(|| "null".to_string(), report_json);
+    format!(
+        "\"{name}\":{{\"requested_bytes\":{},\"live_bytes\":{},\"peak_live_bytes\":{},\"map\":{report}}}",
+        w.requested, w.live, w.peak_live
+    )
+}
+
+fn vm_hwm_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn keys(count: u64) -> impl Iterator<Item = u64> {
+    0..count
+}
+
+/// Builds by single inserts, then overwrites every key.
+fn growth(count: u64) -> [Window; 3] {
+    let mut map: ChampMap<u64, u64> = ChampMap::new();
+    for key in keys(count) {
+        map.insert(key, key);
+    }
+    let built = window(Some(map.memory_report()));
+    for key in keys(count) {
+        map.insert(key, key + 1);
+    }
+    let worked = window(Some(map.memory_report()));
+    drop(map);
+    [built, worked, window(None)]
+}
+
+/// Builds in bulk.
+fn bulk(count: u64) -> [Window; 3] {
+    let map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(count).map(|k| (k, k)));
+    let built = window(Some(map.memory_report()));
+    drop(map);
+    [built, built, window(None)]
+}
+
+/// Builds by single inserts with a checkpoint every 1000 inserts; `held`
+/// keeps every checkpoint alive, otherwise only the latest one.
+fn every_1000(count: u64, held: bool) -> [Window; 3] {
+    let mut map: ChampMap<u64, u64> = ChampMap::new();
+    let mut checkpoints: Vec<ChampCheckpoint<u64, u64>> = Vec::new();
+    for key in keys(count) {
+        if key % 1000 == 0 {
+            if !held {
+                checkpoints.clear();
+            }
+            checkpoints.push(map.checkpoint());
+        }
+        map.insert(key, key);
+    }
+    let built = window(Some(map.memory_report()));
+    drop(checkpoints);
+    let worked = window(Some(map.memory_report()));
+    drop(map);
+    [built, worked, window(None)]
+}
+
+/// Holds `count` checkpoints of a million-entry map, then `count` clones of
+/// one checkpoint.
+fn checkpoints(count: u64) -> [Window; 3] {
+    let map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(1_000_000).map(|k| (k, k)));
+    let handles: Vec<ChampCheckpoint<u64, u64>> = keys(count).map(|_| map.checkpoint()).collect();
+    let held = window(Some(map.memory_report()));
+    drop(handles);
+    let one = map.checkpoint();
+    let clones: Vec<ChampCheckpoint<u64, u64>> = keys(count).map(|_| one.clone()).collect();
+    let with_clones = window(Some(map.memory_report()));
+    drop(clones);
+    drop(one);
+    drop(map);
+    [held, with_clones, window(None)]
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().unwrap_or_else(|| "growth".to_string());
+    let count: u64 = args
+        .next()
+        .map_or(1_000_000, |value| value.parse().expect("count is a number"));
+    let baseline = window(None);
+    let [built, worked, torn_down] = match mode.as_str() {
+        "growth" => growth(count),
+        "bulk" => bulk(count),
+        "every1000" => every_1000(count, false),
+        "every1000_held" => every_1000(count, true),
+        "checkpoints" => checkpoints(count),
+        other => {
+            panic!("unknown mode {other}: growth, bulk, every1000, every1000_held, checkpoints")
+        }
+    };
+    println!(
+        "{{\"format\":1,\"mode\":\"{mode}\",\"count\":{count},\"units\":\"bytes; slots\",{},{},{},{},\"vm_hwm_kib\":{}}}",
+        window_json("baseline", baseline),
+        window_json("built", built),
+        window_json("worked", worked),
+        window_json("torn_down", torn_down),
+        vm_hwm_kib()
+    );
+}
