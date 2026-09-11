@@ -161,7 +161,7 @@ macro_rules! trace_events {
 }
 
 trace_events!(
-    user: [hash_key, hash_value, create_entry, compare_key],
+    user: [hash_key, hash_value, create_entry, compare_key, clone_value],
     structural: [
     visit_node,
     read_entry,

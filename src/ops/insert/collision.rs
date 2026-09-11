@@ -41,6 +41,7 @@ where
                 let e = store.get_entry(node::block_index(entries_block, i));
                 (e.contribution, e.value.clone())
             };
+            store.tracer_mut().clone_value();
             let delta = entry.contribution.wrapping_sub(old_contrib);
             let entries = replace_entry(store, entries_block, i, entry);
             let node = store.patch_node(
@@ -68,7 +69,6 @@ where
     let mut entries = Vec::with_capacity(len + 1);
     for i in 0..len {
         entries.push(clone_entry(store, node::block_index(entries_block, i)));
-        store.tracer_mut().create_entry();
     }
     entries.push(entry);
     let new_entries = store.alloc_entries(entries);

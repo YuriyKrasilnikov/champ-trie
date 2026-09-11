@@ -154,7 +154,6 @@ where
     S: ChampStore<K, V>,
 {
     let entry = clone_entry(store, entry_idx);
-    store.tracer_mut().create_entry();
     let bit = node::mask(node::fragment(entry.route_hash, 0));
     let data = store.alloc_entries([entry]);
     let children = store.alloc_children([]);
@@ -275,6 +274,7 @@ where
         let e = ctx.store.get_entry(node::block_index(parts.data, pos));
         (e.contribution, e.value.clone())
     };
+    ctx.store.tracer_mut().clone_value();
     let removal = Removal {
         adhash_delta: removed_contrib,
         value: removed_val,

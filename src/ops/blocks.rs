@@ -3,7 +3,8 @@
 //! Each builder reads one block through the store and returns the items of
 //! its replacement in bitmap order: the same items with one inserted,
 //! replaced or removed. Entries are cloned, so `K::clone` and `V::clone` run
-//! here; child pointers are copied. The two same-length rewrites at the end
+//! here and every clone is recorded as a user event; child pointers are
+//! copied. The two same-length rewrites at the end
 //! first ask the store to patch the block in place and fall back to a copy.
 
 use safe_bump::{Block, Idx};
@@ -18,11 +19,12 @@ pub fn bitmap_len(bitmap: u32) -> usize {
         .expect("a u32 population count is at most 32 and fits usize")
 }
 
-/// Clones the entry at `idx`.
+/// Clones the entry at `idx`, recording the clone as a user event.
 pub fn clone_entry<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
+    store: &mut S,
     idx: Idx<Entry<K, V>>,
 ) -> Entry<K, V> {
+    store.tracer_mut().create_entry();
     let e = store.get_entry(idx);
     Entry {
         route_hash: e.route_hash,
@@ -34,7 +36,7 @@ pub fn clone_entry<K: Clone, V: Clone, S: ChampStore<K, V>>(
 
 /// The entries of `block` with `entry` inserted before offset `at`.
 pub fn entries_inserting<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
+    store: &mut S,
     block: Block<Entry<K, V>>,
     at: usize,
     entry: Entry<K, V>,
@@ -57,7 +59,7 @@ pub fn entries_inserting<K: Clone, V: Clone, S: ChampStore<K, V>>(
 
 /// The entries of `block` with the one at offset `at` replaced by `entry`.
 pub fn entries_replacing<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
+    store: &mut S,
     block: Block<Entry<K, V>>,
     at: usize,
     entry: Entry<K, V>,
@@ -77,7 +79,7 @@ pub fn entries_replacing<K: Clone, V: Clone, S: ChampStore<K, V>>(
 
 /// The entries of `block` without the one at offset `at`.
 pub fn entries_removing<K: Clone, V: Clone, S: ChampStore<K, V>>(
-    store: &S,
+    store: &mut S,
     block: Block<Entry<K, V>>,
     at: usize,
 ) -> Vec<Entry<K, V>> {

@@ -261,6 +261,7 @@ where
         let old = store.get_entry(node::block_index(parts.data, pos));
         (old.contribution, old.value.clone())
     };
+    store.tracer_mut().clone_value();
     let delta = entry.contribution.wrapping_sub(old_contrib);
     let data = replace_entry(store, parts.data, pos, entry);
     debug_assert!(
@@ -298,7 +299,6 @@ where
 {
     let parts = layout.parts;
     let existing = clone_entry(store, node::block_index(parts.data, pos));
-    store.tracer_mut().create_entry();
     let new_contrib = entry.contribution;
     let subtree = create_subtree(store, existing, entry, node::next_shift(layout.shift));
 

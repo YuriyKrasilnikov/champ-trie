@@ -146,7 +146,6 @@ where
     }
 
     let survivor = clone_entry(ctx.store, promotion.entry_idx);
-    ctx.store.tracer_mut().create_entry();
 
     let data_insert_at = node::index(new_data_map, bit);
     let entries = entries_inserting(ctx.store, parts.data, data_insert_at, survivor);
