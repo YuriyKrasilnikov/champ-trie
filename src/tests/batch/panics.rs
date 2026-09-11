@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::ArenaCounts;
 use crate::adhash;
 
 fn refused<T>(operation: impl FnOnce() -> T) -> bool {
@@ -15,12 +16,23 @@ fn refused<T>(operation: impl FnOnce() -> T) -> bool {
 }
 
 /// Everything that must stay exactly as it was after a preparation failure.
-fn snapshot(map: &ChampMap<u64, u32>) -> (usize, u64, Vec<u8>, (usize, usize, usize)) {
+type Snapshot = (
+    usize,
+    u64,
+    Vec<u8>,
+    (usize, usize, usize),
+    ArenaCounts,
+    usize,
+);
+
+fn snapshot<K: std::hash::Hash, V: std::hash::Hash>(map: &ChampMap<K, V>) -> Snapshot {
     (
         map.len(),
         map.adhash(),
         map.structural_bytes(),
         map.arena_len(),
+        map.checkpoint_front(),
+        map.displaced_len(),
     )
 }
 
@@ -94,7 +106,7 @@ fn panic_in_batch_duplicate_drop_leaves_the_map_untouched() {
             panic_on_drop: false,
         },
     )]);
-    let before = (map.len(), map.adhash(), map.arena_len());
+    let before = snapshot(&map);
 
     let armed = DropBomb {
         id: 10,
@@ -108,7 +120,7 @@ fn panic_in_batch_duplicate_drop_leaves_the_map_untouched() {
         || map.batch_extend([(2_u64, armed), (2, replacement)])
     ));
 
-    assert_eq!((map.len(), map.adhash(), map.arena_len()), before);
+    assert_eq!(snapshot(&map), before);
     assert_eq!(map.get(&1).map(|v| v.id), Some(1));
     map.insert(
         3,
@@ -143,7 +155,7 @@ fn panic_in_clone_during_batch_merge_rolls_back_the_map() {
         (child_a, CloneProbeValue::disarmed(20)),
         (child_b, CloneProbeValue::disarmed(30)),
     ]);
-    let before = (map.len(), map.adhash(), map.arena_len());
+    let before = snapshot(&map);
 
     map.get(&parent_inline)
         .expect("protected entry exists")
@@ -152,7 +164,7 @@ fn panic_in_clone_during_batch_merge_rolls_back_the_map() {
         || map.batch_extend([(fresh, CloneProbeValue::disarmed(40))])
     ));
 
-    assert_eq!((map.len(), map.adhash(), map.arena_len()), before);
+    assert_eq!(snapshot(&map), before);
     assert!(!map.has_live_checkpoints());
     assert_eq!(map.get(&parent_inline).map(|v| v.id), Some(10));
 }
