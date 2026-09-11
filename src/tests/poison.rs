@@ -7,41 +7,8 @@
 //! counter set to `u64::MAX` panics on its next event, and each event sits at
 //! a known point of the protocol.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use crate::ChampMap;
-
-fn refused<T>(operation: impl FnOnce() -> T) -> bool {
-    catch_unwind(AssertUnwindSafe(operation)).is_err()
-}
-
-fn assert_every_operation_is_refused(map: &mut ChampMap<u64, u64>) {
-    assert!(refused(|| map.len()), "len must be refused");
-    assert!(refused(|| map.is_empty()), "is_empty must be refused");
-    assert!(refused(|| map.adhash()), "adhash must be refused");
-    assert!(refused(|| format!("{map:?}")), "Debug must be refused");
-    assert!(refused(|| map.get(&1)), "get must be refused");
-    assert!(
-        refused(|| map.contains_key(&1)),
-        "contains_key must be refused"
-    );
-    assert!(refused(|| map.iter().count()), "iter must be refused");
-    assert!(
-        refused(|| map.memory_report()),
-        "memory_report must be refused"
-    );
-    assert!(refused(|| map.checkpoint()), "checkpoint must be refused");
-    assert!(refused(|| map.insert(9, 9)), "insert must be refused");
-    assert!(refused(|| map.remove(&1)), "remove must be refused");
-    assert!(
-        refused(|| map.batch_extend([(9, 9)])),
-        "batch_extend must be refused"
-    );
-    assert!(
-        refused(|| map.extend_rebuild_whole_map([(9, 9)])),
-        "rebuild must be refused"
-    );
-}
+use crate::tests::refusal::{assert_every_operation_is_refused, refused};
 
 #[test]
 fn a_panic_between_two_planned_writes_leaves_the_storage_unusable() {
@@ -56,15 +23,7 @@ fn a_panic_between_two_planned_writes_leaves_the_storage_unusable() {
     assert!(refused(|| map.insert(1, 20)));
     map.tracer_mut().write_node = 0;
 
-    assert_every_operation_is_refused(&mut map);
-    assert!(
-        refused(|| map.rollback(empty.clone())),
-        "rollback must be refused"
-    );
-    assert!(
-        refused(|| map.validate_checkpoint(&empty)),
-        "validation must be refused"
-    );
+    assert_every_operation_is_refused(&mut map, &1, &9, || 9, Some(empty));
     assert_eq!(
         map.arena_len(),
         lens,
@@ -87,12 +46,11 @@ fn an_internal_failure_before_the_truncation_leaves_the_rollback_unusable() {
     assert!(refused(|| map.rollback(target.clone())));
     map.tracer_mut().rollback_arena = 0;
 
-    assert_every_operation_is_refused(&mut map);
+    assert_every_operation_is_refused(&mut map, &1, &9, || 9, Some(target));
     assert!(
         refused(|| map.validate_checkpoint(&later)),
         "a pruned checkpoint over intact arenas is never judged: the map refuses first"
     );
-    assert!(refused(|| map.try_rollback(target)));
 }
 
 #[test]
@@ -106,7 +64,7 @@ fn a_panic_after_the_commit_and_before_the_publication_leaves_the_storage_unusab
     assert!(refused(|| map.insert(2, 20)));
     map.tracer_mut().update_root = 0;
 
-    assert_every_operation_is_refused(&mut map);
+    assert_every_operation_is_refused(&mut map, &1, &9, || 9, None);
 }
 
 #[test]

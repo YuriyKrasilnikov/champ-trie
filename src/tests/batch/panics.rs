@@ -3,17 +3,13 @@
 //! write window leaves the map refusing every further operation without
 //! running a single user destructor.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::ArenaCounts;
 use crate::adhash;
-
-fn refused<T>(operation: impl FnOnce() -> T) -> bool {
-    catch_unwind(AssertUnwindSafe(operation)).is_err()
-}
+use crate::tests::refusal::{assert_every_operation_is_refused, refused};
 
 /// Everything that must stay exactly as it was after a preparation failure.
 type Snapshot = (
@@ -221,29 +217,10 @@ impl Drop for Spy {
     }
 }
 
-/// Every read and write the map exposes must refuse once a write window was
-/// left open by an internal failure. `probe` and `fresh` are two keys never
-/// used for anything but naming an argument to a refused call.
-fn assert_batch_every_operation_is_refused<K>(map: &mut ChampMap<K, Spy>, probe: &K, fresh: &K)
-where
-    K: std::hash::Hash + Eq + Clone,
-{
-    assert!(refused(|| map.len()), "len must be refused");
-    assert!(refused(|| map.is_empty()), "is_empty must be refused");
-    assert!(refused(|| map.adhash()), "adhash must be refused");
-    assert!(refused(|| format!("{map:?}")), "Debug must be refused");
-    assert!(refused(|| map.get(probe)), "get must be refused");
-    assert!(refused(|| map.iter().count()), "iter must be refused");
-    assert!(refused(|| map.checkpoint()), "checkpoint must be refused");
-    assert!(
-        refused(|| map.insert(fresh.clone(), Spy(Arc::new(AtomicUsize::new(0))))),
-        "insert must be refused"
-    );
-    assert!(refused(|| map.remove(probe)), "remove must be refused");
-    assert!(
-        refused(|| map.batch_extend([(fresh.clone(), Spy(Arc::new(AtomicUsize::new(0))))])),
-        "batch_extend must be refused"
-    );
+/// A spy whose atomic is unrelated to any drop count already being tracked,
+/// for calls this suite expects never to run to completion.
+fn disposable_spy() -> Spy {
+    Spy(Arc::new(AtomicUsize::new(0)))
 }
 
 #[test]
@@ -268,7 +245,7 @@ fn panic_in_commit_entry_write_refuses_the_map_at_the_first_command() {
         0,
         "no user destructor ran while the write window was open"
     );
-    assert_batch_every_operation_is_refused(&mut map, &1, &9);
+    assert_every_operation_is_refused(&mut map, &1, &9, disposable_spy, None);
 }
 
 #[test]
@@ -292,7 +269,7 @@ fn panic_in_commit_node_write_refuses_the_map_at_the_last_command() {
         0,
         "no user destructor ran while the write window was open"
     );
-    assert_batch_every_operation_is_refused(&mut map, &1, &9);
+    assert_every_operation_is_refused(&mut map, &1, &9, disposable_spy, None);
 }
 
 #[test]
@@ -338,8 +315,7 @@ fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
         "no user destructor ran while the write window was open"
     );
     let fresh = key_for_root_fragment(f2, 1_100_000..1_200_000);
-    assert_batch_every_operation_is_refused(&mut map, &child_c1[0], &fresh);
-    drop(held);
+    assert_every_operation_is_refused(&mut map, &child_c1[0], &fresh, disposable_spy, Some(held));
 }
 
 /// Value whose drop counts itself and panics on the call numbered

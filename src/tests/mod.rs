@@ -15,6 +15,7 @@ mod panic_safety;
 mod persistence;
 mod poison;
 mod rebuild;
+mod refusal;
 mod registry;
 mod registry_schedule;
 mod remove_promotion;
