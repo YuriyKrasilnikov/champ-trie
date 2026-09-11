@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::ArenaCounts;
 use crate::arena::ChampArena;
+use crate::node::{self, Entry, Node};
 use crate::ops::insert::{insert_root, prepare_entry};
 use crate::ops::trace::TraceCounters;
 use crate::store::ChampStore;
@@ -169,5 +170,79 @@ fn a_planned_write_that_repeats_an_arena_slot_is_rejected() {
     let node = *store.get_node(idx);
     let _ = store.patch_node(idx, node);
     let _ = store.patch_node(idx, node);
+    store.commit();
+}
+
+#[test]
+#[should_panic(expected = "distinct")]
+fn a_planned_write_that_repeats_a_child_slot_is_rejected() {
+    let mut store: ChampArena<u64, u64> = ChampArena::new();
+    let mut root = None;
+    for key in keys(64) {
+        let entry = prepare_entry(&mut store, key, key);
+        store.begin_operation();
+        root = Some(insert_root(&mut store, root, entry).node);
+        store.commit();
+        store.end_write();
+    }
+    let root = root.expect("64 keys build a root");
+    let child_idx = match *store.get_node(root) {
+        Node::Inner {
+            node_map, children, ..
+        } => {
+            assert_ne!(node_map, 0, "64 inserts spread across at least one child");
+            node::block_index(children, 0)
+        }
+        Node::Collision { .. } => panic!("root unexpectedly a collision node"),
+    };
+    let child = *store.get_child(child_idx);
+
+    store.begin_operation();
+    let _ = store.patch_child(child_idx, child);
+    let _ = store.patch_child(child_idx, child);
+    store.commit();
+}
+
+#[test]
+#[should_panic(expected = "distinct")]
+fn a_planned_write_that_repeats_an_entry_slot_is_rejected() {
+    let mut store: ChampArena<u64, u64> = ChampArena::new();
+    let entry = prepare_entry(&mut store, 1_u64, 1_u64);
+    store.begin_operation();
+    let outcome = insert_root(&mut store, None, entry);
+    store.commit();
+    store.end_write();
+
+    let entry_idx = match *store.get_node(outcome.node) {
+        Node::Inner { data, .. } => node::block_index(data, 0),
+        Node::Collision { .. } => panic!("root unexpectedly a collision node"),
+    };
+    let stored = store.get_entry(entry_idx);
+    let (route_hash, key, value, contribution) = (
+        stored.route_hash,
+        stored.key,
+        stored.value,
+        stored.contribution,
+    );
+
+    store.begin_operation();
+    let _ = store.patch_entry(
+        entry_idx,
+        Entry {
+            route_hash,
+            key,
+            value,
+            contribution,
+        },
+    );
+    let _ = store.patch_entry(
+        entry_idx,
+        Entry {
+            route_hash,
+            key,
+            value,
+            contribution,
+        },
+    );
     store.commit();
 }
