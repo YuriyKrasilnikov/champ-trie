@@ -16,6 +16,7 @@ mod persistence;
 mod poison;
 mod rebuild;
 mod registry;
+mod registry_schedule;
 mod remove_promotion;
 mod stress;
 mod sync;

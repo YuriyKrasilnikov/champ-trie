@@ -6,10 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::arena::ChampArena;
-use crate::ops::insert::{insert_root, prepare_entry};
 use crate::ops::trace::TraceCounters;
-use crate::store::ChampStore;
 use crate::{ArenaCounts, ChampMap};
 
 fn keys(n: u64) -> impl Iterator<Item = u64> {
@@ -356,71 +353,6 @@ fn a_clone_panic_during_preparation_leaves_the_map_untouched_in_both_regimes() {
 }
 
 #[test]
-fn a_front_that_falls_during_an_operation_only_saves_copies() {
-    fn run(release_before_begin: bool) -> TraceCounters {
-        let mut store: ChampArena<u64, u64> = ChampArena::new();
-        let mut root = None;
-        for key in keys(64) {
-            let entry = prepare_entry(&mut store, key, key);
-            store.begin_operation();
-            root = Some(insert_root(&mut store, root, entry).node);
-            store.commit();
-            store.end_write();
-        }
-        let ticket = store.registry().register(store.checkpoint().lengths());
-        let registry = Arc::clone(store.registry());
-        let key = keys(64).nth(10).expect("key exists");
-        let entry = prepare_entry(&mut store, key, 1);
-
-        let saved = store.checkpoint().lengths();
-        if release_before_begin {
-            registry.release(ticket);
-        }
-        store.begin_operation();
-        let expected_front = if release_before_begin {
-            ArenaCounts::default()
-        } else {
-            saved
-        };
-        assert_eq!(
-            store.front(),
-            expected_front,
-            "the snapshot is taken at begin"
-        );
-        if !release_before_begin {
-            registry.release(ticket);
-        }
-        let before = *store.tracer();
-        let outcome = insert_root(&mut store, root, entry);
-        store.commit();
-        store.end_write();
-        assert_eq!(outcome.old_value, Some(key));
-        let trace = store.tracer().subtract(&before);
-        assert_eq!(
-            store.displaced_len(),
-            usize::try_from(trace.write_entry).expect("count fits usize"),
-            "an entry rewritten in place waits in the buffer until the facade drops it"
-        );
-        store.drop_displaced();
-        assert_eq!(store.displaced_len(), 0);
-        trace
-    }
-
-    let early = run(true);
-    let late = run(false);
-    assert_eq!(
-        early.copy_node, 0,
-        "a front released before the snapshot permits in-place writes"
-    );
-    assert!(
-        late.copy_node > 0,
-        "a front released after the snapshot is honoured: the route is copied"
-    );
-    assert_eq!(early.write_entry + early.copy_entry_block, 1);
-    assert_eq!(late.write_entry + late.copy_entry_block, 1);
-}
-
-#[test]
 fn no_user_callback_runs_inside_a_write_window() {
     let mut map = grown(2_000);
     let held = map.checkpoint();
@@ -448,3 +380,5 @@ fn no_user_callback_runs_inside_a_write_window() {
     tracer.compare_key();
     assert_eq!(map.tracer().user_code_in_write, 1);
 }
+
+mod front;
