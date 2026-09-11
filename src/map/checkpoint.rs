@@ -66,6 +66,16 @@ impl<K, V> ChampMap<K, V> {
             .is_some_and(|registry| cp.registration.is_held_by(registry))
     }
 
+    /// Whether the three arenas alone still hold the prefixes `cp` saved,
+    /// without consulting the registry.
+    #[cfg(test)]
+    pub(crate) fn arena_validates(
+        &self,
+        cp: &ChampCheckpoint<K, V>,
+    ) -> Result<(), ChampCheckpointError> {
+        self.store.validate_checkpoint(cp.store)
+    }
+
     /// Number of checkpoint records this map's registry has ever needed at
     /// once; zero before the first checkpoint.
     #[cfg(test)]

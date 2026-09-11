@@ -3,16 +3,19 @@
 //! The model keeps every checkpoint's arena lengths and the contents at its
 //! creation. A rollback to a checkpoint invalidates every checkpoint whose
 //! saved prefix is longer in any arena, and nothing whose prefix is not
-//! longer: a later checkpoint taken at the same lengths saw no allocation in
-//! between, so it names the same prefix and the same contents. A whole-map
-//! rebuild invalidates every checkpoint. The map must agree with the model on
-//! every held handle after every step, and a valid handle must restore
-//! exactly the recorded contents.
+//! longer. Equal lengths do not mean equal contents: a removal that empties
+//! the map allocates nothing and changes only the root, so two checkpoints at
+//! the same lengths can hold different states, and each restores its own. A
+//! whole-map rebuild invalidates every checkpoint. The map must agree with
+//! the model on every held handle after every step, and a valid handle must
+//! restore exactly the contents recorded for it.
 //!
-//! Two judges are checked against the model separately: arena validation,
-//! which inspects the saved prefixes, and the checkpoint registry, which
-//! only records lengths and rollbacks. The registry's front must equal the
-//! per-arena maximum of the lengths saved by the held, valid handles.
+//! Two judges are checked against the model separately: the three arenas
+//! alone, which inspect the saved prefixes, and the checkpoint registry,
+//! which only records lengths and rollbacks. The public validation, which
+//! requires both to agree, is checked as well. The registry's front must
+//! equal the per-arena maximum of the lengths saved by the held, valid
+//! handles.
 
 use std::collections::BTreeMap;
 
@@ -64,9 +67,15 @@ fn check_agreement(
     for h in held {
         let verdict = if h.valid { "valid" } else { "rejected" };
         assert_eq!(
-            map.validate_checkpoint(&h.handle).is_ok(),
+            map.arena_validates(&h.handle).is_ok(),
             h.valid,
             "arenas: handle created at step {} must be {verdict}",
+            h.created,
+        );
+        assert_eq!(
+            map.validate_checkpoint(&h.handle).is_ok(),
+            h.valid,
+            "public validation: handle created at step {} must be {verdict}",
             h.created,
         );
         assert_eq!(
@@ -140,12 +149,6 @@ fn run(seed: u64, steps: u64) {
                     for h in &mut held {
                         if longer_in_some_arena(h.lens, target.lens) {
                             h.valid = false;
-                        } else if h.valid && h.lens == target.lens {
-                            assert_eq!(
-                                h.contents, target.contents,
-                                "a checkpoint at the target's exact lengths saw no allocation \
-                                 since it and must hold the same contents"
-                            );
                         }
                     }
                     // A clone of the applied checkpoint names the current
@@ -199,4 +202,33 @@ fn checkpoint_validity_agrees_with_the_history_model() {
     for seed in 1..=12u64 {
         run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 400);
     }
+}
+
+/// Removing the last key allocates nothing: the checkpoint taken after it
+/// has the same arena lengths as the one taken before, and a different root.
+/// A rollback to either leaves the other valid, in both orders, repeatedly.
+#[test]
+fn equal_length_checkpoints_with_different_roots_both_stay_valid() {
+    let mut map: ChampMap<u64, u64> = ChampMap::new();
+    map.insert(7, 10);
+    let full = map.checkpoint();
+    let lens = map.arena_len();
+    assert_eq!(map.remove(&7), Some(10));
+    let empty = map.checkpoint();
+    assert_eq!(map.arena_len(), lens, "the removal allocated nothing");
+    assert!(map.is_empty());
+
+    for _ in 0..3 {
+        assert_eq!(map.try_rollback(full.clone()), Ok(()));
+        assert_eq!(contents(&map), BTreeMap::from([(7, 10)]));
+        assert_eq!(map.validate_checkpoint(&empty), Ok(()));
+        assert!(map.registry_holds(&empty));
+
+        assert_eq!(map.try_rollback(empty.clone()), Ok(()));
+        assert!(map.is_empty());
+        assert_eq!(map.adhash(), 0);
+        assert_eq!(map.validate_checkpoint(&full), Ok(()));
+        assert!(map.registry_holds(&full));
+    }
+    assert_eq!(map.checkpoint_front(), map.memory_report().allocated);
 }
