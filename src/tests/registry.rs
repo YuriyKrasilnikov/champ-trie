@@ -124,7 +124,11 @@ fn clones_share_one_record_until_the_last_one_is_gone() {
     let a = map.checkpoint();
     let clones: Vec<ChampCheckpoint<u64, u64>> = (0..3).map(|_| a.clone()).collect();
     assert_eq!(map.registry_slots(), 1);
-    assert!(clones.iter().all(|c| c.ticket == a.ticket));
+    assert!(
+        clones
+            .iter()
+            .all(|c| c.registration.ticket() == a.registration.ticket())
+    );
 
     map.insert(2, 20);
     map.rollback(a);
@@ -171,7 +175,8 @@ fn records_are_reused_once_every_handle_of_a_checkpoint_is_gone() {
         assert_eq!(map.validate_checkpoint(handle), Ok(()));
     }
     assert_ne!(
-        c.ticket, d.ticket,
+        c.registration.ticket(),
+        d.registration.ticket(),
         "a reused slot carries a new sequence number"
     );
 }
@@ -195,7 +200,7 @@ fn checkpoints_registered_concurrently_are_distinct_and_all_valid() {
         handles
     });
     assert_eq!(handles.len(), 800);
-    let tickets: HashSet<_> = handles.iter().map(|h| h.ticket).collect();
+    let tickets: HashSet<_> = handles.iter().map(|h| h.registration.ticket()).collect();
     assert_eq!(tickets.len(), 800, "every registration gets its own ticket");
     assert_eq!(map.registry_slots(), 800);
     assert_eq!(map.checkpoint_front(), allocated(&map));

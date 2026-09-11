@@ -30,7 +30,6 @@
 )]
 
 use std::fmt;
-use std::sync::Arc;
 
 use safe_bump::Idx;
 
@@ -65,33 +64,46 @@ pub use memory::{ArenaCounts, MemoryReport};
 /// A checkpoint holds no key or value: it names a prefix of the map's
 /// storage and the root, length and fingerprint at that moment. Clones share
 /// one registration in the map; the map counts the checkpoint as live until
-/// the last clone is applied or dropped.
+/// the last clone is applied or dropped. Because it holds no key or value,
+/// a checkpoint may outlive the data its map's keys or values borrow:
+///
+/// ```
+/// use champ_trie::ChampMap;
+///
+/// let _checkpoint;
+/// let key = String::from("key");
+/// let mut map: ChampMap<&str, u64> = ChampMap::new();
+/// map.insert(key.as_str(), 1);
+/// _checkpoint = map.checkpoint();
+/// // `map` is dropped first, then `key`, and the checkpoint last.
+/// ```
+///
+/// ```
+/// use champ_trie::ChampMap;
+///
+/// let _checkpoint;
+/// let value = String::from("value");
+/// let mut map: ChampMap<u64, &str> = ChampMap::new();
+/// map.insert(1, value.as_str());
+/// _checkpoint = map.checkpoint();
+/// ```
 pub struct ChampCheckpoint<K, V> {
     store: store::StoreCheckpoint<K, V>,
     root: Option<Idx<node::Node<K, V>>>,
     size: usize,
     adhash: u64,
-    registry: Arc<registry::Registry>,
-    ticket: registry::Ticket,
+    registration: registry::Registration,
 }
 
 impl<K, V> Clone for ChampCheckpoint<K, V> {
     fn clone(&self) -> Self {
-        self.registry.retain(self.ticket);
         Self {
             store: self.store,
             root: self.root,
             size: self.size,
             adhash: self.adhash,
-            registry: Arc::clone(&self.registry),
-            ticket: self.ticket,
+            registration: self.registration.clone(),
         }
-    }
-}
-
-impl<K, V> Drop for ChampCheckpoint<K, V> {
-    fn drop(&mut self) {
-        self.registry.release(self.ticket);
     }
 }
 

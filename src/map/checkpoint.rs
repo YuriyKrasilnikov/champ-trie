@@ -1,7 +1,6 @@
 //! Checkpoint, validation and rollback of a [`ChampMap`].
 
-use std::sync::Arc;
-
+use crate::registry::Registration;
 use crate::store::ChampStore;
 use crate::{ChampCheckpoint, ChampCheckpointError};
 
@@ -23,15 +22,13 @@ impl<K, V> ChampMap<K, V> {
     }
 
     fn checkpoint_raw(&self) -> ChampCheckpoint<K, V> {
-        let registry = self.store.registry();
         let store = self.store.checkpoint();
         ChampCheckpoint {
             store,
             root: self.root,
             size: self.size,
             adhash: self.adhash,
-            registry: Arc::clone(registry),
-            ticket: registry.register(store.lengths()),
+            registration: Registration::new(self.store.registry(), store.lengths()),
         }
     }
 
@@ -64,9 +61,9 @@ impl<K, V> ChampMap<K, V> {
     /// by the registry alone, without consulting the arenas.
     #[cfg(test)]
     pub(crate) fn registry_holds(&self, cp: &ChampCheckpoint<K, V>) -> bool {
-        self.store.live_registry().is_some_and(|registry| {
-            Arc::ptr_eq(registry, &cp.registry) && registry.holds(cp.ticket)
-        })
+        self.store
+            .live_registry()
+            .is_some_and(|registry| cp.registration.is_held_by(registry))
     }
 
     /// Number of checkpoint records this map's registry has ever needed at
@@ -227,7 +224,7 @@ impl<K, V> ChampMap<K, V> {
         // Discard the checkpoints the truncation below will cut and lower
         // the front before any arena changes: from here on nothing names
         // the storage beyond the target, whatever the truncation gets to.
-        cp.registry.prune(cp.ticket);
+        cp.registration.prune_beyond();
         let (store, root, size, adhash) = (cp.store, cp.root, cp.size, cp.adhash);
         drop(cp);
 
@@ -256,9 +253,10 @@ impl<K, V> ChampMap<K, V> {
     /// can bring about.
     fn admit(&self, cp: &ChampCheckpoint<K, V>) -> Result<(), ChampCheckpointError> {
         self.store.validate_checkpoint(cp.store)?;
-        let held = self.store.live_registry().is_some_and(|registry| {
-            Arc::ptr_eq(registry, &cp.registry) && registry.holds(cp.ticket)
-        });
+        let held = self
+            .store
+            .live_registry()
+            .is_some_and(|registry| cp.registration.is_held_by(registry));
         assert!(held, "checkpoint registry disagrees with arena validation");
         Ok(())
     }
