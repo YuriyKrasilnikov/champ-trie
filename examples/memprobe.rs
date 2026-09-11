@@ -5,9 +5,11 @@
 //! operations, and `torn_down` after the map was dropped. Each window reports
 //! the allocator's cumulative requests and its live bytes, counted by a
 //! wrapper around the system allocator, the map's own `memory_report`, and
-//! the process high-water mark from `/proc/self/status` at that moment; the
-//! high-water mark is process-wide and never falls, so the value in a window
-//! is the peak reached by then, not a measure of what the map owns.
+//! the process high-water mark from `/proc/self/status` at that moment. The
+//! kernel updates this mark lazily, so the value read at a window is the
+//! mark as reported at that moment — a lower bound on the process's true
+//! peak, not an exact per-window reading of it — and can even come back
+//! lower than an earlier window's reading.
 //!
 //! ```text
 //! cargo run --release --example memprobe -- growth 1000000
@@ -158,7 +160,8 @@ fn growth(count: u64) -> [Window; 3] {
     [built, worked, window(None)]
 }
 
-/// Builds in bulk.
+/// Builds in bulk. There is no separate worked phase, so the built window
+/// is reported twice.
 fn bulk(count: u64) -> [Window; 3] {
     let map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(count).map(|k| (k, k)));
     let built = window(Some(map.memory_report()));
