@@ -42,11 +42,13 @@ mod memory;
 /// back before the panic is resumed; the published root, length, fingerprint
 /// and arena lengths remain unchanged. Applying the plan and publishing the
 /// new root, length and fingerprint run no user code; an internal panic in
-/// there leaves the storage half written, and every later operation that
-/// reads or changes the storage panics instead of touching it — lookups,
-/// iteration, the memory report, checkpoints, rollbacks, rebuilds and
-/// mutations alike. The same holds for a rollback interrupted before the
-/// entries arena is truncated. A key or value that an
+/// there leaves the storage half written, and every later operation of the
+/// map's own contract panics instead of touching it — `len`, `is_empty`,
+/// `adhash`, `Debug`, lookups, iteration, the memory report, checkpoints,
+/// rollbacks, rebuilds and mutations alike; only the diagnostic accessors
+/// `arena_len` and `has_live_checkpoints` keep answering. The same holds
+/// for a rollback interrupted before the entries arena is truncated. A key
+/// or value that an
 /// in-place overwrite displaced is dropped after the new state is published,
 /// at the end of the same call; a `Drop` implementation that panics there
 /// leaves the map in its new state, and the clone of the old value prepared
@@ -81,13 +83,15 @@ impl<K, V> ChampMap<K, V> {
 
     /// Returns the number of key-value pairs.
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
+        self.store.assert_usable();
         self.size
     }
 
     /// Returns `true` if the map contains no entries.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
+        self.store.assert_usable();
         self.size == 0
     }
 
@@ -101,7 +105,8 @@ impl<K, V> ChampMap<K, V> {
     /// insert or replace. Mutating a value in place afterwards — through a
     /// shared-mutability wrapper — is not tracked and does not update it.
     #[must_use]
-    pub const fn adhash(&self) -> u64 {
+    pub fn adhash(&self) -> u64 {
+        self.store.assert_usable();
         self.adhash
     }
 
@@ -410,6 +415,7 @@ impl<K, V> Default for ChampMap<K, V> {
 
 impl<K, V> fmt::Debug for ChampMap<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.store.assert_usable();
         f.debug_struct("ChampMap")
             .field("len", &self.size)
             .field("adhash", &format_args!("{:#018x}", self.adhash))

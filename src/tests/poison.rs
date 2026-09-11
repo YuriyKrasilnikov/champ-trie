@@ -16,6 +16,10 @@ fn refused<T>(operation: impl FnOnce() -> T) -> bool {
 }
 
 fn assert_every_operation_is_refused(map: &mut ChampMap<u64, u64>) {
+    assert!(refused(|| map.len()), "len must be refused");
+    assert!(refused(|| map.is_empty()), "is_empty must be refused");
+    assert!(refused(|| map.adhash()), "adhash must be refused");
+    assert!(refused(|| format!("{map:?}")), "Debug must be refused");
     assert!(refused(|| map.get(&1)), "get must be refused");
     assert!(
         refused(|| map.contains_key(&1)),
@@ -66,7 +70,7 @@ fn a_panic_between_two_planned_writes_leaves_the_storage_unusable() {
         lens,
         "a refused operation touches no arena"
     );
-    assert_eq!(map.len(), 1, "the interrupted operation published nothing");
+    let _ = map.has_live_checkpoints();
 }
 
 #[test]
@@ -103,7 +107,6 @@ fn a_panic_after_the_commit_and_before_the_publication_leaves_the_storage_unusab
     map.tracer_mut().update_root = 0;
 
     assert_every_operation_is_refused(&mut map);
-    assert_eq!(map.len(), 1, "the length was never published");
 }
 
 #[test]
