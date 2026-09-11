@@ -76,8 +76,17 @@ impl<K, V> ChampMap<K, V> {
         self.store.validate_checkpoint(cp.store)
     }
 
-    /// Number of checkpoint records this map's registry has ever needed at
-    /// once; zero before the first checkpoint.
+    /// Records the registry touched so far in releases and rollbacks.
+    #[cfg(test)]
+    pub(crate) fn registry_visits(&self) -> u64 {
+        self.store
+            .live_registry()
+            .map_or(0, |registry| registry.visited())
+    }
+
+    /// Number of checkpoint records this map's registry holds storage for,
+    /// free ones included; zero before the first checkpoint and again once
+    /// the last handle is gone.
     #[cfg(test)]
     pub(crate) fn registry_slots(&self) -> usize {
         self.store

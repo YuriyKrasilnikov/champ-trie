@@ -3,11 +3,19 @@
 //! One registry serves one storage epoch of a map: from construction, or from
 //! a whole-map rebuild, until the next rebuild. It records every checkpoint
 //! handed out in that epoch — the arena lengths it saved, how many handles
-//! refer to it, and whether a rollback has discarded it — and keeps a
-//! per-arena front: the largest saved length among the checkpoints that are
-//! still held and not discarded. No held checkpoint refers to a slot at or
-//! beyond the front, so such slots can be rewritten in place without
-//! affecting any rollback target.
+//! refer to it, and whether a rollback has discarded it — and keeps the
+//! front: the lengths saved by the newest checkpoint that is still held and
+//! not discarded. No held checkpoint refers to a slot at or beyond the front,
+//! so such slots can be rewritten in place without affecting any rollback
+//! target.
+//!
+//! The held, undiscarded records form a list in registration order. Among
+//! checkpoints that are all still valid, the saved lengths never decrease
+//! with creation time — a later checkpoint saw every earlier one's prefix
+//! intact — so the newest of them saves the largest lengths in every arena,
+//! and the checkpoints a rollback discards are exactly a suffix of the list.
+//! The front is therefore the tail of the list, a release unlinks one
+//! record, and a rollback walks only the records it discards.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -88,13 +96,22 @@ impl Drop for Registration {
     }
 }
 
+/// Link value of a record that has no neighbour, and of an empty list end.
+const NONE: usize = usize::MAX;
+
 struct Slots {
     next_seq: u64,
-    /// Records with at least one handle.
+    /// Records with at least one handle, discarded or not.
     held: usize,
     records: Vec<Record>,
     /// Slots whose record has no handle left, reused before `records` grows.
     free: Vec<usize>,
+    /// Oldest and newest record of the list of held, undiscarded records.
+    head: usize,
+    tail: usize,
+    /// Records touched by releases and rollbacks.
+    #[cfg(test)]
+    visited: u64,
 }
 
 /// One registered checkpoint.
@@ -103,10 +120,13 @@ struct Record {
     lens: ArenaCounts,
     handles: u32,
     pruned: bool,
+    /// Neighbours in the list of held, undiscarded records.
+    prev: usize,
+    next: usize,
 }
 
-/// Per-arena maximum of the lengths saved by the held, undiscarded
-/// checkpoints; zero when there is none.
+/// Lengths saved by the newest held, undiscarded checkpoint; zero when there
+/// is none.
 struct Front {
     nodes: AtomicUsize,
     entries: AtomicUsize,
@@ -126,11 +146,16 @@ impl Registry {
                 held: 0,
                 records: Vec::new(),
                 free: Vec::new(),
+                head: NONE,
+                tail: NONE,
+                #[cfg(test)]
+                visited: 0,
             }),
         }
     }
 
-    /// Registers a checkpoint that saved `lens`, counting one handle.
+    /// Registers a checkpoint that saved `lens`, counting one handle. The
+    /// record joins the list as its newest member.
     pub fn register(&self, lens: ArenaCounts) -> Ticket {
         self.locked(|slots| {
             let seq = slots.next_seq;
@@ -142,6 +167,8 @@ impl Registry {
                 lens,
                 handles: 1,
                 pruned: false,
+                prev: NONE,
+                next: NONE,
             };
             let slot = if let Some(slot) = slots.free.pop() {
                 slots.records[slot] = record;
@@ -151,11 +178,8 @@ impl Registry {
                 slots.records.len() - 1
             };
             slots.held += 1;
-            // A rollback discards every checkpoint longer than its target,
-            // so no held, undiscarded checkpoint saved more than the arenas
-            // hold now: the lengths registered here bound every other
-            // record.
-            self.front.raise(lens);
+            slots.link_tail(slot);
+            self.front.store(lens);
             Ticket { slot, seq }
         })
     }
@@ -172,10 +196,15 @@ impl Registry {
     }
 
     /// Counts one handle less for the checkpoint `ticket` names. The record
-    /// is freed with its last handle; if it still bounded the front, the
-    /// front is recomputed from the remaining records.
+    /// is freed with its last handle and leaves the list; when it was the
+    /// newest member, the front falls back to the member before it. Once no
+    /// handle is left at all, the registry gives its storage back.
     pub fn release(&self, ticket: Ticket) {
         self.locked(|slots| {
+            #[cfg(test)]
+            {
+                slots.visited += 1;
+            }
             let record = slots.record_mut(ticket);
             record.handles = record
                 .handles
@@ -184,26 +213,48 @@ impl Registry {
             if record.handles > 0 {
                 return;
             }
-            let bounded_front = !record.pruned && self.front.load().touches(record.lens);
+            let listed = !record.pruned;
             slots.held -= 1;
+            if listed {
+                slots.unlink(ticket.slot);
+                self.front.store(slots.tail_lens());
+            }
             slots.free.push(ticket.slot);
-            if bounded_front {
-                self.front.publish(slots);
+            if slots.held == 0 {
+                slots.reclaim();
             }
         });
     }
 
     /// Discards every held checkpoint that saved, in some arena, a longer
     /// prefix than the checkpoint `target` names: a rollback to `target`
-    /// truncates those prefixes. The checkpoint itself, and every other one
-    /// at or below its lengths, stays valid.
+    /// truncates those prefixes. They are the newest members of the list,
+    /// so the walk stops at the first member whose lengths do not exceed
+    /// the target's. The checkpoint itself, and every other one at or below
+    /// its lengths, stays valid.
     pub fn prune(&self, target: Ticket) {
         self.locked(|slots| {
             let lens = slots.record(target).lens;
-            for record in slots.records.iter_mut().filter(|r| r.handles > 0) {
-                record.pruned |= record.lens.exceeds(lens);
+            let mut cursor = slots.tail;
+            while cursor != NONE && slots.records[cursor].lens.exceeds(lens) {
+                #[cfg(test)]
+                {
+                    slots.visited += 1;
+                }
+                let prev = slots.records[cursor].prev;
+                slots.records[cursor].pruned = true;
+                slots.unlink(cursor);
+                cursor = prev;
             }
-            self.front.publish(slots);
+            #[cfg(test)]
+            {
+                slots.visited += 1;
+            }
+            debug_assert!(
+                cursor == NONE || slots.records[cursor].lens.at_most(lens),
+                "the remaining newest record must not exceed the target"
+            );
+            self.front.store(slots.tail_lens());
         });
     }
 
@@ -224,7 +275,7 @@ impl Registry {
     }
 
     /// Current front. The three components are read one by one without the
-    /// lock: a release on another thread may lower one between two reads,
+    /// lock: a release on another thread may lower them between two reads,
     /// and a mix of older and newer components then only overstates the
     /// front, never understates it.
     pub fn front(&self) -> ArenaCounts {
@@ -235,6 +286,12 @@ impl Registry {
     #[cfg(test)]
     pub fn slot_count(&self) -> usize {
         self.locked(|slots| slots.records.len())
+    }
+
+    /// Records touched so far by releases and rollbacks.
+    #[cfg(test)]
+    pub fn visited(&self) -> u64 {
+        self.locked(|slots| slots.visited)
     }
 
     /// Runs `f` on the records under the lock.
@@ -266,6 +323,55 @@ impl Slots {
         );
         record
     }
+
+    /// Appends `slot` as the newest member of the list.
+    fn link_tail(&mut self, slot: usize) {
+        let tail = self.tail;
+        self.records[slot].prev = tail;
+        self.records[slot].next = NONE;
+        if tail == NONE {
+            self.head = slot;
+        } else {
+            self.records[tail].next = slot;
+        }
+        self.tail = slot;
+    }
+
+    /// Removes `slot` from the list, wherever it is.
+    fn unlink(&mut self, slot: usize) {
+        let Record { prev, next, .. } = self.records[slot];
+        if prev == NONE {
+            self.head = next;
+        } else {
+            self.records[prev].next = next;
+        }
+        if next == NONE {
+            self.tail = prev;
+        } else {
+            self.records[next].prev = prev;
+        }
+        self.records[slot].prev = NONE;
+        self.records[slot].next = NONE;
+    }
+
+    /// Lengths saved by the newest member, or zero when the list is empty.
+    fn tail_lens(&self) -> ArenaCounts {
+        if self.tail == NONE {
+            ArenaCounts::default()
+        } else {
+            self.records[self.tail].lens
+        }
+    }
+
+    /// Gives the record storage back once no handle is left. Sequence
+    /// numbers keep counting, so a ticket of a released record can never
+    /// match a record created afterwards.
+    fn reclaim(&mut self) {
+        self.records = Vec::new();
+        self.free = Vec::new();
+        self.head = NONE;
+        self.tail = NONE;
+    }
 }
 
 impl Front {
@@ -277,21 +383,10 @@ impl Front {
         }
     }
 
-    fn raise(&self, lens: ArenaCounts) {
-        self.nodes.fetch_max(lens.nodes, Ordering::Relaxed);
-        self.entries.fetch_max(lens.entries, Ordering::Relaxed);
-        self.children.fetch_max(lens.children, Ordering::Relaxed);
-    }
-
-    fn publish(&self, slots: &Slots) {
-        let front = slots
-            .records
-            .iter()
-            .filter(|r| r.handles > 0 && !r.pruned)
-            .fold(ArenaCounts::default(), |acc, r| acc.max(r.lens));
-        self.nodes.store(front.nodes, Ordering::Relaxed);
-        self.entries.store(front.entries, Ordering::Relaxed);
-        self.children.store(front.children, Ordering::Relaxed);
+    fn store(&self, lens: ArenaCounts) {
+        self.nodes.store(lens.nodes, Ordering::Relaxed);
+        self.entries.store(lens.entries, Ordering::Relaxed);
+        self.children.store(lens.children, Ordering::Relaxed);
     }
 }
 
@@ -303,16 +398,8 @@ impl ArenaCounts {
             || self.children > target.children
     }
 
-    /// Whether `self` equals `lens` in at least one arena.
-    const fn touches(self, lens: Self) -> bool {
-        self.nodes == lens.nodes || self.entries == lens.entries || self.children == lens.children
-    }
-
-    fn max(self, other: Self) -> Self {
-        Self {
-            nodes: self.nodes.max(other.nodes),
-            entries: self.entries.max(other.entries),
-            children: self.children.max(other.children),
-        }
+    /// Whether `self` is at most `target` in every arena.
+    const fn at_most(self, target: Self) -> bool {
+        !self.exceeds(target)
     }
 }

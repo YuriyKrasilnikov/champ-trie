@@ -152,8 +152,8 @@ fn records_are_reused_once_every_handle_of_a_checkpoint_is_gone() {
     }
     assert_eq!(
         map.registry_slots(),
-        1,
-        "an apply-and-drop loop needs one record"
+        0,
+        "the last handle of an apply-and-drop loop gives the record storage back"
     );
 
     let a = map.checkpoint();
@@ -209,12 +209,62 @@ fn checkpoints_registered_concurrently_are_distinct_and_all_valid() {
     }
     drop(handles);
     assert!(!map.has_live_checkpoints());
-    let _again = map.checkpoint();
     assert_eq!(
         map.registry_slots(),
-        800,
-        "freed records are reused before new ones are added"
+        0,
+        "no handle left: the record storage is given back"
     );
+    let _again = map.checkpoint();
+    assert_eq!(map.registry_slots(), 1);
+}
+
+#[test]
+fn releasing_many_checkpoints_touches_a_constant_number_of_records_each() {
+    let mut map = ChampMap::new();
+    map.insert(1_u64, 10_u64);
+    for reversed in [false, true] {
+        let mut handles: Vec<ChampCheckpoint<u64, u64>> =
+            (0..10_000).map(|_| map.checkpoint()).collect();
+        if reversed {
+            handles.reverse();
+        }
+        let before = map.registry_visits();
+        for handle in handles {
+            drop(handle);
+        }
+        assert_eq!(
+            map.registry_visits() - before,
+            10_000,
+            "each release touches its own record only, in either drop order"
+        );
+        assert_eq!(map.checkpoint_front(), ArenaCounts::default());
+    }
+}
+
+#[test]
+fn a_rollback_after_a_large_history_visits_only_the_records_it_discards() {
+    let mut map = ChampMap::new();
+    map.insert(1_u64, 10_u64);
+    let many: Vec<ChampCheckpoint<u64, u64>> = (0..10_000).map(|_| map.checkpoint()).collect();
+    drop(many);
+    let target = map.checkpoint();
+    let later = map.checkpoint();
+    map.insert(2, 20);
+    let latest = map.checkpoint();
+
+    let before = map.registry_visits();
+    map.rollback(target);
+    let visits = map.registry_visits() - before;
+    assert!(
+        visits <= 3,
+        "a rollback walks the discarded suffix plus one: {visits} visits"
+    );
+    assert!(
+        map.registry_holds(&later),
+        "an equal-length later checkpoint stays"
+    );
+    assert!(!map.registry_holds(&latest));
+    assert_eq!(map.checkpoint_front(), map.memory_report().allocated);
 }
 
 #[test]
