@@ -1,4 +1,5 @@
-//! A₃ Completeness tests: insert/remove must not lose data.
+//! Every inserted pair is found again and every removed pair is gone: the
+//! map loses no data.
 
 use crate::ChampMap;
 

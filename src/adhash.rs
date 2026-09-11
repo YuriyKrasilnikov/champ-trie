@@ -22,14 +22,12 @@
 //! same raw hash, even when two domains happen to observe an identical byte
 //! stream (for example `K = V` and a key equal to its own value).
 //!
-//! This replaces an earlier, unpublished draft that seeded a separate
-//! `DefaultHasher` per domain with a byte-string prefix (up to five hasher
-//! instances per insert). That draft was never released, so no compatibility
-//! promise is broken by redefining `route_hash`, `key_fingerprint`, and
-//! `value_fingerprint`: the published `champ-trie` 0.2.0 exposed only an
-//! undifferentiated [`std::hash::Hash`] projection (no route/content-key
-//! split) and did not name any of these three functions. [`entry_adhash`]'s
-//! formula and mixing seeds, which 0.2.0 *did* publish, are unchanged here.
+//! No compatibility promise is broken by defining `route_hash`,
+//! `key_fingerprint`, and `value_fingerprint` this way: the published
+//! `champ-trie` 0.2.0 exposed only an undifferentiated
+//! [`std::hash::Hash`] projection (no route/content-key split) and did not
+//! name any of these three functions. [`entry_adhash`]'s formula and mixing
+//! seeds, which 0.2.0 *did* publish, are unchanged here.
 //!
 //! `DefaultHasher` is not stable across Rust releases, so none of these
 //! fingerprints are a cross-toolchain persistence format.

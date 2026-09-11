@@ -386,10 +386,11 @@ fn aba_at_equal_arena_length_is_rejected_and_map_is_unchanged_sync() {
 /// together with a `children` checkpoint that is foreign to it (taken from an
 /// unrelated arena). Validation reports exactly that arena and rejects the
 /// whole checkpoint. The second half of this test documents *why* validating
-/// first matters: skipping straight to the raw, unchecked `rollback` — the
-/// discipline this crate no longer uses — truncates the nodes arena
-/// successfully and only then panics on the foreign children checkpoint,
-/// leaving the store visibly, non-transactionally, half rolled back. That
+/// first matters: skipping straight to the raw, unchecked `rollback` — which
+/// truncates each arena in turn without validating any of them first —
+/// truncates the nodes arena successfully and only then panics on the
+/// foreign children checkpoint, leaving the store visibly,
+/// non-transactionally, half rolled back. That
 /// failure mode is exactly what `ChampMap::rollback`'s validate-before-mutate
 /// order (see `src/map.rs`) makes unreachable through the public API.
 #[test]
