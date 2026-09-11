@@ -157,3 +157,55 @@ fn batch_overwrite_without_a_live_checkpoint_writes_every_node_in_place() {
         "every visited node is rewritten in place for its new fingerprint"
     );
 }
+
+#[test]
+fn batch_without_a_live_checkpoint_allocates_no_more_than_an_insert_loop() {
+    fn total((nodes, entries, collisions): (usize, usize, usize)) -> usize {
+        nodes + entries + collisions
+    }
+
+    for seed in 0_u64..200 {
+        let base = workload(seed, (usize_from_u64(seed) % 40) + 1, 127);
+        let batch = workload(
+            seed.wrapping_add(50_000),
+            (usize_from_u64(seed) % 31) + 1,
+            127,
+        );
+
+        let batched_before = total(naive_map(&base).arena_len());
+        let mut batched = naive_map(&base);
+        batched.batch_extend(batch.clone());
+        let batched_delta = total(batched.arena_len()) - batched_before;
+
+        let mut inserted = naive_map(&base);
+        let inserted_before = total(inserted.arena_len());
+        for (key, value) in batch {
+            inserted.insert(key, value);
+        }
+        let inserted_delta = total(inserted.arena_len()) - inserted_before;
+
+        assert!(
+            batched_delta <= inserted_delta,
+            "seed {seed}: batch_extend allocated more than the insert loop \
+             ({batched_delta} > {inserted_delta})"
+        );
+    }
+}
+
+#[test]
+fn batch_with_a_live_checkpoint_copies_each_touched_node_at_most_once() {
+    let base = workload(1, 200, 127);
+    let batch = workload(2, 150, 127);
+    let mut map = naive_map(&base);
+    let _held = map.checkpoint();
+
+    let before = *map.tracer();
+    map.batch_extend(batch);
+    let delta = map.tracer().subtract(&before);
+
+    assert!(delta.copy_node > 0, "the route below the front is copied");
+    assert!(
+        delta.copy_node <= delta.visit_node,
+        "a touched node is copied at most once"
+    );
+}
