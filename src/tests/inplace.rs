@@ -419,3 +419,32 @@ fn a_front_that_falls_during_an_operation_only_saves_copies() {
     assert_eq!(early.write_entry + early.copy_entry_block, 1);
     assert_eq!(late.write_entry + late.copy_entry_block, 1);
 }
+
+#[test]
+fn no_user_callback_runs_inside_a_write_window() {
+    let mut map = grown(2_000);
+    let held = map.checkpoint();
+    for key in keys(2_000).step_by(3) {
+        map.insert(key, key + 1);
+    }
+    for key in keys(2_000).step_by(7) {
+        map.remove(&key);
+    }
+    map.batch_extend(keys(2_000).map(|k| (k ^ 0xABCD, k)));
+    map.rollback(held);
+    map.extend_rebuild_whole_map(std::iter::empty());
+    let trace = map.tracer();
+    assert!(trace.hash_key > 0 && trace.compare_key > 0 && trace.create_entry > 0);
+    assert_eq!(
+        trace.user_code_in_write, 0,
+        "user callbacks stayed outside every window"
+    );
+
+    // The detector itself is live: a user event inside a window is counted.
+    let tracer = map.tracer_mut();
+    tracer.enter_write();
+    tracer.compare_key();
+    tracer.leave_write();
+    tracer.compare_key();
+    assert_eq!(map.tracer().user_code_in_write, 1);
+}

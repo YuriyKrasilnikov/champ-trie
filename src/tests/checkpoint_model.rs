@@ -105,6 +105,11 @@ fn check_agreement(
     );
     let report = map.memory_report();
     assert_eq!(report.live.entries, map.len());
+    assert_eq!(
+        map.tracer().user_code_in_write,
+        0,
+        "no user callback may run inside a write window"
+    );
 }
 
 fn run(seed: u64, steps: u64) {

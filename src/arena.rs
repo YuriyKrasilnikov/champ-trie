@@ -159,11 +159,13 @@ impl<K, V> ChampArena<K, V> {
         self.assert_usable();
         self.displaced.reserve(self.prepared.len());
         self.window = WriteWindow::Open;
+        self.tracer.enter_write();
     }
 
     /// Closes the write window once the map has published.
     pub const fn end_write(&mut self) {
         self.window = WriteWindow::Closed;
+        self.tracer.leave_write();
     }
 
     /// Opens the write window and applies every planned write. Runs no user
