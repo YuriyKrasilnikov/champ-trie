@@ -247,11 +247,17 @@ impl<K, V> ChampArena<K, V> {
                     *self.children.get_mut(idx) = child;
                 }
                 Command::Entry { idx } => {
-                    // Everything that can fail runs before the prepared
-                    // entry leaves its queue, so no user value sits in a
-                    // local while a panic unwinds through the window.
+                    // No operation between the entry leaving its queue and
+                    // the displaced entry entering the buffer can fail:
+                    // begin_write reserved room for it before the window
+                    // opened, so the push below cannot allocate, and no
+                    // user code runs in between.
                     let slot = self.entries.get_mut(idx);
                     self.tracer.write_entry();
+                    assert!(
+                        self.displaced.len() < self.displaced.capacity(),
+                        "room for the displaced entry was reserved before the window opened"
+                    );
                     let entry = self
                         .prepared
                         .pop_front()
