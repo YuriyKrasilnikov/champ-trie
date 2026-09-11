@@ -29,13 +29,26 @@ impl ArenaCounts {
     }
 }
 
+/// Checkpoint records a map keeps for the handles it has issued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CheckpointCounts {
+    /// Checkpoints with at least one live handle.
+    pub held: usize,
+    /// Record slots held in storage, free ones included; zero once the last
+    /// handle is gone.
+    pub records: usize,
+    /// Bytes one record occupies.
+    pub record_bytes: usize,
+}
+
 /// Storage footprint of a [`ChampMap`](crate::ChampMap) at one moment.
 ///
 /// Arena slots are allocated at the end and released only by a rollback or a
-/// whole-map rebuild, so a slot that a copy-on-write update left unreferenced
-/// stays allocated until then. `allocated` counts every such slot, `live`
-/// counts the slots the trie still references, and their difference is the
-/// storage a rebuild would reclaim.
+/// whole-map rebuild, so a slot that an entry block's reallocation left
+/// unreferenced stays allocated until then. `allocated` counts every such
+/// slot, `live` counts the slots the trie still references, and their
+/// difference is the storage a rebuild would reclaim. `checkpoints` counts
+/// the records the map keeps for its checkpoint handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryReport {
     /// Slots allocated in each arena since construction or the last
@@ -47,6 +60,8 @@ pub struct MemoryReport {
     pub live: ArenaCounts,
     /// Bytes one slot of each arena occupies.
     pub slot_bytes: ArenaCounts,
+    /// Records kept for checkpoint handles.
+    pub checkpoints: CheckpointCounts,
 }
 
 impl MemoryReport {

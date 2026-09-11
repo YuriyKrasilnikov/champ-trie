@@ -5,7 +5,7 @@ use std::mem::size_of;
 use safe_bump::Idx;
 
 use crate::node::{Entry, Node};
-use crate::{ArenaCounts, ChampMap, ChampMapSync, MemoryReport};
+use crate::{ArenaCounts, ChampMap, ChampMapSync, CheckpointCounts, MemoryReport};
 
 fn triple(counts: ArenaCounts) -> (usize, usize, usize) {
     (counts.nodes, counts.entries, counts.children)
@@ -159,4 +159,38 @@ fn the_compatibility_facade_reports_the_same_footprint() {
     }
     assert_eq!(sync.memory_report(), plain.memory_report());
     assert_eq!(sync.arena_len(), plain.arena_len());
+}
+
+#[test]
+fn the_report_counts_checkpoint_records_until_the_last_handle_is_gone() {
+    let mut map = ChampMap::new();
+    map.insert(1_u64, 10_u64);
+    assert_eq!(map.memory_report().checkpoints, CheckpointCounts::default());
+
+    let a = map.checkpoint();
+    let b = map.checkpoint();
+    let clone = a.clone();
+    let counts = map.memory_report().checkpoints;
+    assert_eq!(
+        (counts.held, counts.records),
+        (2, 2),
+        "clones share a record"
+    );
+    assert!(counts.record_bytes > 0);
+
+    drop(a);
+    drop(b);
+    let counts = map.memory_report().checkpoints;
+    assert_eq!(
+        (counts.held, counts.records),
+        (1, 2),
+        "a freed record keeps its slot while others are held"
+    );
+    drop(clone);
+    let counts = map.memory_report().checkpoints;
+    assert_eq!(
+        (counts.held, counts.records),
+        (0, 0),
+        "the last handle gives the storage back"
+    );
 }

@@ -52,7 +52,7 @@ mod tests;
 pub use checkpoint_error::{ChampCheckpointError, CheckpointArena};
 pub use map::ChampMap;
 pub use map_sync::ChampMapSync;
-pub use memory::{ArenaCounts, MemoryReport};
+pub use memory::{ArenaCounts, CheckpointCounts, MemoryReport};
 
 /// Saved map state for rollback.
 ///

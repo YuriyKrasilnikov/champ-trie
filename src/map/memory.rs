@@ -4,9 +4,10 @@ use std::mem::size_of;
 
 use safe_bump::Idx;
 
-use crate::memory::{ArenaCounts, MemoryReport};
+use crate::memory::{ArenaCounts, CheckpointCounts, MemoryReport};
 use crate::node::{Entry, Node};
 use crate::ops::memory::live_counts;
+use crate::registry::Registry;
 use crate::store::ChampStore;
 
 use super::ChampMap;
@@ -26,11 +27,11 @@ impl<K, V> ChampMap<K, V> {
     /// Reports allocated, live and reserved slots of the three arenas,
     /// with the byte size of one slot in each.
     ///
-    /// Allocated and capacity counts are read in O(1); live counts walk the
-    /// trie, O(n) in the number of entries. Every count is exact at the
-    /// moment of the call. Bytes are the slot sizes of this map's key and
-    /// value types times the counts, without the arenas' fixed headers and
-    /// without heap memory the keys and values own themselves.
+    /// Allocated, capacity and checkpoint counts are read in O(1); live
+    /// counts walk the trie, O(n) in the number of entries. Every count is
+    /// exact at the moment of the call. Bytes are the slot sizes of this
+    /// map's key and value types times the counts, without the arenas' fixed
+    /// headers and without heap memory the keys and values own themselves.
     #[must_use]
     pub fn memory_report(&self) -> MemoryReport {
         self.store.assert_usable();
@@ -53,6 +54,17 @@ impl<K, V> ChampMap<K, V> {
                 entries: size_of::<Entry<K, V>>(),
                 children: size_of::<Idx<Node<K, V>>>(),
             },
+            checkpoints: self.store.live_registry().map_or_else(
+                CheckpointCounts::default,
+                |registry| {
+                    let (held, records) = registry.counts();
+                    CheckpointCounts {
+                        held,
+                        records,
+                        record_bytes: Registry::record_bytes(),
+                    }
+                },
+            ),
         }
     }
 }

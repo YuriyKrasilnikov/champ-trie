@@ -288,6 +288,17 @@ impl Registry {
         self.locked(|slots| slots.records.len())
     }
 
+    /// Records with a handle, and record slots held in storage, free ones
+    /// included.
+    pub fn counts(&self) -> (usize, usize) {
+        self.locked(|slots| (slots.held, slots.records.len()))
+    }
+
+    /// Bytes one record occupies.
+    pub const fn record_bytes() -> usize {
+        std::mem::size_of::<Record>()
+    }
+
     /// Records touched so far by releases and rollbacks.
     #[cfg(test)]
     pub fn visited(&self) -> u64 {
