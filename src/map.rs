@@ -194,8 +194,13 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         map
     }
 
-    /// Extends the map with a batch-aware merge that copies each touched
-    /// node once.
+    /// Extends the map with a batch-aware merge that rewrites each touched
+    /// node in place when no live checkpoint covers it and copies it once
+    /// when one does.
+    ///
+    /// Entries the batch overwrites in place are dropped at the end of this
+    /// call; a panic in the iterator or in `Clone` before the first write
+    /// leaves the map unchanged.
     ///
     /// Duplicate keys in the batch keep their first structural position and
     /// the last key-value representation wins.

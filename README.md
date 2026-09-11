@@ -122,7 +122,11 @@ assert_eq!(map.insert("key", 42), None);  // Send + Sync
 Collecting an iterator builds the trie directly. Extending an existing map is
 a no-op for an empty iterator, inserts a single item directly, and uses the
 batch merge for two or more items. Duplicate keys and full-hash collisions are
-supported on every path; the last value for a duplicate key wins.
+supported on every path; the last value for a duplicate key wins. The batch
+merge rewrites the nodes and entries it touches in place when no live
+checkpoint covers them and copies each touched node once when one does, so
+a batch never allocates more arena slots than inserting its items one by
+one.
 
 ```rust
 use champ_trie::ChampMap;
@@ -325,8 +329,9 @@ cloned into the new block, and an overwritten value is returned as a clone.
   maps; `memory_report` shows the allocated, live and dead slots of each
   arena and the checkpoint records at any moment.
 - **Displaced values**: overwriting a key whose slot no live checkpoint
-  covers drops the previous key and value at the end of that `insert` call
-  (the caller receives a clone of the old value), so an overwrite pays for
+  covers drops the previous key and value at the end of that `insert` or
+  `batch_extend` call (an `insert` caller receives a clone of the old
+  value), so an overwrite pays for
   that destructor. Below a live checkpoint
   the previous entry stays in the saved prefix until a rollback discards it,
   a rebuild replaces it, or the map is dropped.

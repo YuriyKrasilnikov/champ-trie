@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inserts of `u64` pairs peak at 327 MiB resident against 2031 MiB on
   0.3.0, measured on one host with `examples/memprobe.rs`, and overwriting
   existing keys afterwards allocates nothing.
+- **Breaking:** `batch_extend` follows the same rule: it prepares the whole
+  merge — hashing, duplicate collapsing, cloning, allocating — before it
+  writes, then rewrites the touched nodes, child pointers and entries in
+  place when no live checkpoint covers their slots and copies each touched
+  node once when one does; previously it copied every touched node
+  regardless of checkpoints. The entries a batch overwrites in place are
+  dropped at the end of the same call, as for `insert`. Overwriting all 64
+  keys of a 64-key map in one batch allocates no node and no entry block,
+  and a batch on a map without live checkpoints allocates no more arena
+  slots than the same items inserted one by one, checked over 200 seeded
+  workloads.
 - A mutation prepares all of its user-facing work — hashing, comparing,
   cloning, allocating — before it writes anything, so a panic in user code
   still leaves the map exactly as it was. An internal panic between the
