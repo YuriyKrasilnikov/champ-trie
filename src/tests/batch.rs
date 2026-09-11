@@ -277,12 +277,18 @@ fn empty_root_batch_matches_direct_bulk_build_for_single_and_sync() {
     map.batch_extend(entries);
     let expected = ChampMap::build_from_iter(entries);
     assert_same_map(&map, &expected);
+    assert_eq!(
+        map.arena_len(),
+        expected.arena_len(),
+        "a batch on an empty map allocates exactly what a direct build does"
+    );
 
     let mut sync = ChampMapSync::new();
     sync.batch_extend(entries);
     assert_eq!(sync.len(), expected.len());
     assert_eq!(sync.adhash(), expected.adhash());
     assert_eq!(sync.get(&1), Some(&11));
+    assert_eq!(sync.arena_len(), expected.arena_len());
 }
 
 #[test]
