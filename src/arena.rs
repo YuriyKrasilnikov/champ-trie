@@ -173,18 +173,57 @@ impl<K, V> ChampArena<K, V> {
         self.tracer.leave_write();
     }
 
+    /// Checks everything about the plan that can be checked before a write:
+    /// every index is live, every node record is well formed, and every
+    /// entry command has its prepared entry. A failure here is an internal
+    /// error found before the window opens, so it leaves the storage intact.
+    fn check_plan(&self) {
+        let mut entries = 0;
+        for command in &self.plan {
+            match *command {
+                Command::Node { idx, node } => {
+                    assert!(
+                        self.nodes.is_valid(idx),
+                        "a planned node write names a stale slot"
+                    );
+                    assert!(
+                        node.layout_is_valid(),
+                        "CHAMP node bitmaps and allocation blocks disagree"
+                    );
+                }
+                Command::Child { idx, .. } => {
+                    assert!(
+                        self.children.is_valid(idx),
+                        "a planned child write names a stale slot"
+                    );
+                }
+                Command::Entry { idx } => {
+                    assert!(
+                        self.entries.is_valid(idx),
+                        "a planned entry write names a stale slot"
+                    );
+                    entries += 1;
+                }
+            }
+        }
+        assert_eq!(
+            entries,
+            self.prepared.len(),
+            "every entry command has exactly one prepared entry"
+        );
+    }
+
     /// Opens the write window and applies every planned write. Runs no user
     /// code: the only values it moves are the ones the plan already owns.
+    /// Everything that can be checked about the plan is checked before the
+    /// window opens.
     pub fn commit(&mut self) {
+        self.check_plan();
         self.begin_write();
         let plan = mem::take(&mut self.plan);
         for command in &plan {
             match *command {
                 Command::Node { idx, node } => {
-                    assert!(
-                        node.layout_is_valid(),
-                        "CHAMP node bitmaps and allocation blocks disagree"
-                    );
                     self.tracer.write_node();
                     *self.nodes.get_mut(idx) = node;
                 }
