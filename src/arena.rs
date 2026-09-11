@@ -210,10 +210,25 @@ impl<K, V> ChampArena<K, V> {
         self.children.rollback(cp.children);
     }
 
-    /// Truncates the entries arena to `cp`, running the destructors of the
-    /// discarded keys and values.
+    /// Truncates the entries arena to `cp`: commits the arena's boundary
+    /// while the write window is still open, closes the window, and only
+    /// then runs the destructors of the discarded keys and values. A panic
+    /// before the boundary is committed is the arena's own and leaves the
+    /// window open; a panic after it is a destructor's and leaves the map
+    /// usable.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cp` does not validate, which the caller has ruled out
+    /// before opening the window, or if a discarded destructor panics.
     pub fn rollback_entries(&mut self, cp: StoreCheckpoint<K, V>) {
-        self.entries.rollback(cp.entries);
+        let pending = self
+            .entries
+            .begin_rollback(cp.entries)
+            .expect("the checkpoint validated before the window opened");
+        self.window = WriteWindow::Closed;
+        self.tracer.leave_write();
+        pending.finish();
     }
 
     /// Drops the entries displaced by committed writes, one at a time. A
@@ -349,7 +364,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
 
     fn rollback(&mut self, cp: StoreCheckpoint<K, V>) {
         self.rollback_structure(cp);
-        self.rollback_entries(cp);
+        self.entries.rollback(cp.entries);
     }
 
     fn arena_len(&self) -> (usize, usize, usize) {

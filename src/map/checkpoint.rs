@@ -241,12 +241,12 @@ impl<K, V> ChampMap<K, V> {
         // registration: a rejected handle stops counting as live.
         self.admit(&cp)?;
 
-        // The write window covers the registry, the published fields and
-        // the truncation of nodes and children: an internal failure in
-        // there leaves the storage unusable. The entries arena is truncated
-        // after the window closes, because only its destructors run user
-        // code, and a panic there is the documented boundary, not a broken
-        // storage.
+        // The write window covers the registry, the published fields, the
+        // truncation of nodes and children and the entries arena's boundary
+        // commit: an internal failure in there leaves the storage unusable.
+        // The discarded entries are dropped after the window closes,
+        // because only their destructors run user code, and a panic there
+        // is the documented boundary, not a broken storage.
         self.store.begin_write();
         // Discard the checkpoints the truncation below will cut and lower
         // the front before any arena changes: from here on nothing names
@@ -266,7 +266,6 @@ impl<K, V> ChampMap<K, V> {
         self.adhash = adhash;
         self.store.tracer_mut().rollback_arena();
         self.store.rollback_structure(store);
-        self.store.end_write();
         self.store.rollback_entries(store);
         Ok(())
     }
