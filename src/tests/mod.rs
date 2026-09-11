@@ -21,3 +21,4 @@ mod stress;
 mod sync;
 mod trace;
 mod traits;
+mod truncation_matrix;
