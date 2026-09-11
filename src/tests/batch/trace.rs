@@ -86,3 +86,22 @@ fn untouched_child_sibling_records_reuse() {
     let delta = map.tracer().subtract(&before);
     assert!(delta.reuse_unaffected_child > 0);
 }
+
+#[test]
+fn batch_overwrite_without_a_live_checkpoint_writes_every_node_in_place() {
+    let base: Vec<(u32, u32)> = (0..64_u32).map(|key| (key, key)).collect();
+    let batch: Vec<(u32, u32)> = (0..64_u32).map(|key| (key, key + 1)).collect();
+    let mut map = naive_map(&base);
+    let before = *map.tracer();
+    map.batch_extend(batch);
+    let delta = map.tracer().subtract(&before);
+    assert_eq!(delta.alloc_node, 0, "no route node is allocated afresh");
+    assert_eq!(
+        delta.copy_node, 0,
+        "no live checkpoint permits in-place rewrites"
+    );
+    assert_eq!(
+        delta.write_node, delta.visit_node,
+        "every visited node is rewritten in place for its new fingerprint"
+    );
+}

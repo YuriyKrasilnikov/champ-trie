@@ -153,3 +153,21 @@ fn a_front_that_falls_between_the_snapshot_and_the_writes_is_honoured() {
         );
     }
 }
+
+#[test]
+#[should_panic(expected = "distinct")]
+fn a_planned_write_that_repeats_an_arena_slot_is_rejected() {
+    let mut store: ChampArena<u64, u64> = ChampArena::new();
+    let entry = prepare_entry(&mut store, 1_u64, 1_u64);
+    store.begin_operation();
+    let outcome = insert_root(&mut store, None, entry);
+    store.commit();
+    store.end_write();
+    let idx = outcome.node;
+
+    store.begin_operation();
+    let node = *store.get_node(idx);
+    let _ = store.patch_node(idx, node);
+    let _ = store.patch_node(idx, node);
+    store.commit();
+}

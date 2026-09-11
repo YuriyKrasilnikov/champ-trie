@@ -12,7 +12,7 @@
 //! the storage half written, so the window stays open and every later
 //! operation on this storage is refused.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::mem;
 use std::sync::{Arc, OnceLock};
 
@@ -179,6 +179,9 @@ impl<K, V> ChampArena<K, V> {
     /// error found before the window opens, so it leaves the storage intact.
     fn check_plan(&self) {
         let mut entries = 0;
+        let mut node_slots = HashSet::new();
+        let mut child_slots = HashSet::new();
+        let mut entry_slots = HashSet::new();
         for command in &self.plan {
             match *command {
                 Command::Node { idx, node } => {
@@ -190,17 +193,29 @@ impl<K, V> ChampArena<K, V> {
                         node.layout_is_valid(),
                         "CHAMP node bitmaps and allocation blocks disagree"
                     );
+                    assert!(
+                        node_slots.insert(idx.slot()),
+                        "planned node writes must name distinct slots"
+                    );
                 }
                 Command::Child { idx, .. } => {
                     assert!(
                         self.children.is_valid(idx),
                         "a planned child write names a stale slot"
                     );
+                    assert!(
+                        child_slots.insert(idx.slot()),
+                        "planned child writes must name distinct slots"
+                    );
                 }
                 Command::Entry { idx } => {
                     assert!(
                         self.entries.is_valid(idx),
                         "a planned entry write names a stale slot"
+                    );
+                    assert!(
+                        entry_slots.insert(idx.slot()),
+                        "planned entry writes must name distinct slots"
                     );
                     entries += 1;
                 }

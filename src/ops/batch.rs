@@ -6,7 +6,7 @@ use safe_bump::{Block, Idx};
 
 use crate::adhash;
 use crate::node::{self, Entry, Node};
-use crate::ops::blocks::clone_entry;
+use crate::ops::blocks::{clone_entry, replace_child};
 use crate::ops::tree_builder::{self, PreparedEntry, PreparedEntryIndex};
 use crate::store::ChampStore;
 
@@ -55,7 +55,6 @@ struct MergeAccumulator<K, V> {
     inline_entries: Vec<PendingInlineEntry<K, V>>,
     children: Vec<Idx<Node<K, V>>>,
     data_changed: bool,
-    children_changed: bool,
     added: usize,
     adhash_delta: u64,
 }
@@ -68,7 +67,6 @@ impl<K, V> MergeAccumulator<K, V> {
             inline_entries: Vec::new(),
             children: Vec::new(),
             data_changed: false,
-            children_changed: false,
             added: 0,
             adhash_delta: 0,
         }
@@ -162,6 +160,7 @@ where
             adhash,
         } => merge_inner(
             store,
+            node_idx,
             InnerParts {
                 data_map,
                 node_map,
@@ -182,6 +181,7 @@ where
 
 fn merge_inner<K, V, S>(
     store: &mut S,
+    idx: Idx<Node<K, V>>,
     parts: InnerParts<K, V>,
     entries: Vec<PreparedEntry<K, V>>,
     shift: u32,
@@ -236,7 +236,6 @@ where
         inline_entries,
         children,
         data_changed,
-        children_changed,
         added,
         adhash_delta,
     } = merged;
@@ -253,29 +252,56 @@ where
     } else {
         parts.data
     };
-    let new_children = if children_changed {
-        store.tracer_mut().copy_child_block();
-        store.alloc_children(children)
+
+    // The set of child positions only grows when a batch entry lands on a
+    // previously unoccupied or purely inline fragment; whenever it stays the
+    // same, every entry in `children` names either the untouched pointer at
+    // its position or the outcome of recursing into the existing child
+    // there, so each can be placed by patching that one pointer instead of
+    // rebuilding the whole block.
+    let (new_children, children_changed) = if node_map == parts.node_map {
+        let mut block = parts.children;
+        let mut changed = false;
+        for (pos, &new_child) in children.iter().enumerate() {
+            let old_child = *store.get_child(node::block_index(parts.children, pos));
+            if new_child != old_child {
+                block = replace_child(store, block, pos, new_child);
+                changed = true;
+            }
+        }
+        (block, changed)
     } else {
-        parts.children
+        store.tracer_mut().copy_child_block();
+        (store.alloc_children(children), true)
     };
 
-    {
-        let t = store.tracer_mut();
-        t.copy_node();
-        t.create_inner_node();
-    }
     debug_assert!(
         data_map & node_map == 0,
         "inner node bitmaps must be disjoint (data_map & node_map == 0)"
     );
-    let node = store.alloc_node(Node::Inner {
-        data_map,
-        node_map,
-        data: new_data,
-        children: new_children,
-        adhash: parts.adhash.wrapping_add(adhash_delta),
-    });
+
+    if !data_changed && !children_changed && adhash_delta == 0 {
+        // Nothing about this node's record differs from what is already
+        // published: no inline entry or child pointer changed and the
+        // subtree's `AdHash` contribution is unchanged, so the existing slot
+        // is reused untouched.
+        return BatchMergeOutcome {
+            node: idx,
+            added,
+            adhash_delta,
+        };
+    }
+
+    let node = store.patch_node(
+        idx,
+        Node::Inner {
+            data_map,
+            node_map,
+            data: new_data,
+            children: new_children,
+            adhash: parts.adhash.wrapping_add(adhash_delta),
+        },
+    );
 
     BatchMergeOutcome {
         node,
@@ -353,7 +379,6 @@ fn merge_empty_position<K, V, S>(
         let child = tree_builder::build_prepared_node(store, bucket, node::next_shift(shift));
         merged.adhash_delta = merged.adhash_delta.wrapping_add(child.adhash);
         merged.added += new_entry_count;
-        merged.children_changed = true;
         merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
         merged.children.push(child.node);
     }
@@ -392,7 +417,6 @@ fn merge_inline_position<K, V, S>(
             child.adhash.wrapping_sub(old_contribution),
             inline.adhash_delta
         );
-        merged.children_changed = true;
         merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
         merged.children.push(child.node);
     }
@@ -417,7 +441,6 @@ fn merge_child_position<K, V, S>(
     let outcome = merge_node(store, old_child, bucket, node::next_shift(shift));
     merged.adhash_delta = merged.adhash_delta.wrapping_add(outcome.adhash_delta);
     merged.added += outcome.added;
-    merged.children_changed = true;
     merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
     merged.children.push(outcome.node);
 }
