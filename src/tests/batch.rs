@@ -444,4 +444,5 @@ fn compatibility_facade_matches_insert_loop() {
     }
 }
 
+mod panics;
 mod trace;
