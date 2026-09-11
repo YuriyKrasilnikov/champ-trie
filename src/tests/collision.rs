@@ -161,8 +161,9 @@ macro_rules! assert_same_contents {
 }
 
 /// Runs the differential collision-bucket suite for one map backend across
-/// every public write path and remove-half. `255` sat exactly at the old `u8` ceiling;
-/// `256` and `300` overflowed it and used to panic.
+/// every public write path and remove-half. `255`, `256` and `300` straddle
+/// the boundary of a bucket sized to fit a `u8` count: one below it, one
+/// exactly at it, one past it.
 macro_rules! wide_collision_differential {
     ($name:ident, $map_ty:ty) => {
         #[test]
