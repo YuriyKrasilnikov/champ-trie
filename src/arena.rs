@@ -2,10 +2,11 @@
 //!
 //! The adapter owns the three arenas, the registry of checkpoints issued on
 //! them, and the state of one mutating operation: the front snapshot the
-//! operation plans against, the in-place writes it has planned, and the
-//! entries those writes displaced, which are dropped only after the
-//! operation has published.
+//! operation plans against, the writes it has planned, the entries those
+//! writes will place, and the entries they displaced, which are dropped only
+//! after the operation has published.
 
+use std::collections::VecDeque;
 use std::mem;
 use std::sync::{Arc, OnceLock};
 
@@ -32,9 +33,12 @@ pub struct ChampArena<K, V> {
     /// Front the running operation plans against: slots at or beyond it in
     /// each arena belong to no live checkpoint and may be written in place.
     front: ArenaCounts,
-    /// In-place writes planned by the running operation, applied by
-    /// [`commit`](Self::commit).
-    plan: Vec<Patch<K, V>>,
+    /// Writes planned by the running operation, applied by
+    /// [`commit`](Self::commit) in this order. A command carries indices
+    /// and a node record only, so its size does not depend on `K` or `V`.
+    plan: Vec<Command<K, V>>,
+    /// Entries the planned writes place, in the order of their commands.
+    prepared: VecDeque<Entry<K, V>>,
     /// Entries replaced in place, awaiting their drop after publication.
     displaced: Vec<Entry<K, V>>,
     /// Set while a commit is writing; a commit that does not finish leaves
@@ -42,8 +46,9 @@ pub struct ChampArena<K, V> {
     mid_write: bool,
 }
 
-/// One in-place write of the plan.
-enum Patch<K, V> {
+/// One planned write. Carries indices and at most one node record, so it is
+/// `Copy` and its size does not depend on `K` or `V`.
+enum Command<K, V> {
     Node {
         idx: Idx<Node<K, V>>,
         node: Node<K, V>,
@@ -52,11 +57,17 @@ enum Patch<K, V> {
         idx: Idx<Idx<Node<K, V>>>,
         child: Idx<Node<K, V>>,
     },
-    Entry {
-        idx: Idx<Entry<K, V>>,
-        entry: Entry<K, V>,
-    },
+    /// Replaces the entry at `idx` with the next prepared entry.
+    Entry { idx: Idx<Entry<K, V>> },
 }
+
+impl<K, V> Clone for Command<K, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V> Copy for Command<K, V> {}
 
 const NO_FRONT: ArenaCounts = ArenaCounts {
     nodes: 0,
@@ -75,6 +86,7 @@ impl<K, V> ChampArena<K, V> {
             registry: OnceLock::new(),
             front: NO_FRONT,
             plan: Vec::new(),
+            prepared: VecDeque::new(),
             displaced: Vec::new(),
             mid_write: false,
         }
@@ -105,7 +117,7 @@ impl<K, V> ChampArena<K, V> {
             "a write of this map was interrupted and its storage is unusable"
         );
         assert!(
-            self.plan.is_empty(),
+            self.plan.is_empty() && self.prepared.is_empty(),
             "an operation left planned writes behind"
         );
         self.front = self
@@ -115,12 +127,16 @@ impl<K, V> ChampArena<K, V> {
     }
 
     /// Applies every planned write. Runs no user code: the only values it
-    /// moves are the ones the plan already owns.
+    /// moves are the ones the plan already owns. Room for the entries the
+    /// plan displaces is reserved before the first write, so no allocation
+    /// happens between the writes.
     pub fn commit(&mut self) {
+        self.displaced.reserve(self.prepared.len());
         self.mid_write = true;
-        for patch in self.plan.drain(..) {
-            match patch {
-                Patch::Node { idx, node } => {
+        let plan = mem::take(&mut self.plan);
+        for command in &plan {
+            match *command {
+                Command::Node { idx, node } => {
                     assert!(
                         node.layout_is_valid(),
                         "CHAMP node bitmaps and allocation blocks disagree"
@@ -128,17 +144,24 @@ impl<K, V> ChampArena<K, V> {
                     self.tracer.write_node();
                     *self.nodes.get_mut(idx) = node;
                 }
-                Patch::Child { idx, child } => {
+                Command::Child { idx, child } => {
                     self.tracer.write_child();
                     *self.children.get_mut(idx) = child;
                 }
-                Patch::Entry { idx, entry } => {
+                Command::Entry { idx } => {
+                    let entry = self
+                        .prepared
+                        .pop_front()
+                        .expect("every entry command has its prepared entry");
                     self.tracer.write_entry();
                     let displaced = mem::replace(self.entries.get_mut(idx), entry);
                     self.displaced.push(displaced);
                 }
             }
         }
+        // The plan keeps its capacity for the next operation.
+        self.plan = plan;
+        self.plan.clear();
         self.mid_write = false;
     }
 
@@ -212,7 +235,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
 
     fn patch_node(&mut self, idx: Idx<Node<K, V>>, node: Node<K, V>) -> Idx<Node<K, V>> {
         if idx.slot() >= self.front.nodes {
-            self.plan.push(Patch::Node { idx, node });
+            self.plan.push(Command::Node { idx, node });
             idx
         } else {
             self.tracer.copy_node();
@@ -226,7 +249,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         child: Idx<Node<K, V>>,
     ) -> Result<(), Idx<Node<K, V>>> {
         if idx.slot() >= self.front.children {
-            self.plan.push(Patch::Child { idx, child });
+            self.plan.push(Command::Child { idx, child });
             Ok(())
         } else {
             Err(child)
@@ -239,7 +262,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         entry: Entry<K, V>,
     ) -> Result<(), Entry<K, V>> {
         if idx.slot() >= self.front.entries {
-            self.plan.push(Patch::Entry { idx, entry });
+            self.plan.push(Command::Entry { idx });
+            self.prepared.push_back(entry);
             Ok(())
         } else {
             Err(entry)
@@ -248,6 +272,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
 
     fn discard_plan(&mut self) {
         self.plan.clear();
+        self.prepared.clear();
     }
 
     fn checkpoint(&self) -> StoreCheckpoint<K, V> {
