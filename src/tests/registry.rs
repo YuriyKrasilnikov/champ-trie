@@ -356,3 +356,23 @@ fn a_destructor_panic_during_rollback_leaves_registry_and_arenas_agreeing() {
     assert!(!map.has_live_checkpoints());
     assert_eq!(map.checkpoint_front(), NONE);
 }
+
+#[test]
+fn an_empty_registry_keeps_a_small_capacity_and_gives_a_large_peak_back() {
+    let mut map = ChampMap::new();
+    map.insert(1_u64, 10_u64);
+    for _ in 0..3 {
+        let one = map.checkpoint();
+        drop(one);
+    }
+    let small = map.registry_capacity();
+    assert!(
+        small <= 64,
+        "a drop loop keeps at most a few records: {small}"
+    );
+    let peak: Vec<ChampCheckpoint<u64, u64>> = (0..10_000).map(|_| map.checkpoint()).collect();
+    assert!(map.registry_capacity() >= 10_000);
+    drop(peak);
+    assert!(map.registry_capacity() <= 64, "the peak is given back");
+    assert_eq!(map.registry_slots(), 0);
+}

@@ -99,6 +99,9 @@ impl Drop for Registration {
 /// Link value of a record that has no neighbour, and of an empty list end.
 const NONE: usize = usize::MAX;
 
+/// Record slots kept allocated after the last handle is gone.
+const RETAINED_RECORDS: usize = 64;
+
 struct Slots {
     next_seq: u64,
     /// Records with at least one handle, discarded or not.
@@ -288,6 +291,12 @@ impl Registry {
         self.locked(|slots| slots.records.len())
     }
 
+    /// Record slots the storage can hold without growing.
+    #[cfg(test)]
+    pub fn slot_capacity(&self) -> usize {
+        self.locked(|slots| slots.records.capacity())
+    }
+
     /// Records with a handle, and record slots held in storage, free ones
     /// included.
     pub fn counts(&self) -> (usize, usize) {
@@ -374,12 +383,16 @@ impl Slots {
         }
     }
 
-    /// Gives the record storage back once no handle is left. Sequence
+    /// Empties the record storage once no handle is left, keeping room for
+    /// a few records so that a checkpoint taken and dropped in a loop does
+    /// not allocate every time, and giving a larger peak back. Sequence
     /// numbers keep counting, so a ticket of a released record can never
     /// match a record created afterwards.
     fn reclaim(&mut self) {
-        self.records = Vec::new();
-        self.free = Vec::new();
+        self.records.clear();
+        self.records.shrink_to(RETAINED_RECORDS);
+        self.free.clear();
+        self.free.shrink_to(RETAINED_RECORDS);
         self.head = NONE;
         self.tail = NONE;
     }

@@ -77,6 +77,14 @@ impl<K, V> ChampMap<K, V> {
         self.store.validate_checkpoint(cp.store)
     }
 
+    /// Record slots the registry can hold without growing.
+    #[cfg(test)]
+    pub(crate) fn registry_capacity(&self) -> usize {
+        self.store
+            .live_registry()
+            .map_or(0, |registry| registry.slot_capacity())
+    }
+
     /// Records the registry touched so far in releases and rollbacks.
     #[cfg(test)]
     pub(crate) fn registry_visits(&self) -> u64 {

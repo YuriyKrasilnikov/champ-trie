@@ -91,5 +91,26 @@ fn rollback_tiny(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, create, drop_newest, drop_inner, rollback_tiny);
+/// Taking and dropping one checkpoint with none held, and the same after a
+/// peak of 10 000 held checkpoints was released.
+fn churn_none_held(c: &mut Criterion) {
+    let mut group = c.benchmark_group("registry/churn_none_held");
+    for (label, peak) in [("fresh", 0), ("after_10k_peak", 10_000)] {
+        let map = ChampMap::build_from_iter(unique_entries(BASE_LEN));
+        drop(held(&map, peak));
+        group.bench_with_input(BenchmarkId::from_parameter(label), &peak, |b, _| {
+            b.iter(|| drop(black_box(map.checkpoint())));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    create,
+    drop_newest,
+    drop_inner,
+    rollback_tiny,
+    churn_none_held
+);
 criterion_main!(benches);
