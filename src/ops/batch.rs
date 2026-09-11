@@ -6,7 +6,7 @@ use safe_bump::{Block, Idx};
 
 use crate::adhash;
 use crate::node::{self, Entry, Node};
-use crate::ops::blocks::{clone_entry, replace_child};
+use crate::ops::blocks::{clone_entry, replace_child, replace_entry};
 use crate::ops::tree_builder::{self, PreparedEntry, PreparedEntryIndex};
 use crate::store::ChampStore;
 
@@ -54,7 +54,6 @@ struct MergeAccumulator<K, V> {
     node_map: u32,
     inline_entries: Vec<PendingInlineEntry<K, V>>,
     children: Vec<Idx<Node<K, V>>>,
-    data_changed: bool,
     added: usize,
     adhash_delta: u64,
 }
@@ -66,7 +65,6 @@ impl<K, V> MergeAccumulator<K, V> {
             node_map: 0,
             inline_entries: Vec::new(),
             children: Vec::new(),
-            data_changed: false,
             added: 0,
             adhash_delta: 0,
         }
@@ -235,45 +233,12 @@ where
         node_map,
         inline_entries,
         children,
-        data_changed,
         added,
         adhash_delta,
     } = merged;
-    let new_data = if data_changed {
-        store.tracer_mut().copy_entry_block();
-        let materialized: Vec<_> = inline_entries
-            .into_iter()
-            .map(|entry| match entry {
-                PendingInlineEntry::Reuse(idx) => clone_entry(store, idx),
-                PendingInlineEntry::Owned(entry) => entry,
-            })
-            .collect();
-        store.alloc_entries(materialized)
-    } else {
-        parts.data
-    };
 
-    // The set of child positions only grows when a batch entry lands on a
-    // previously unoccupied or purely inline fragment; whenever it stays the
-    // same, every entry in `children` names either the untouched pointer at
-    // its position or the outcome of recursing into the existing child
-    // there, so each can be placed by patching that one pointer instead of
-    // rebuilding the whole block.
-    let (new_children, children_changed) = if node_map == parts.node_map {
-        let mut block = parts.children;
-        let mut changed = false;
-        for (pos, &new_child) in children.iter().enumerate() {
-            let old_child = *store.get_child(node::block_index(parts.children, pos));
-            if new_child != old_child {
-                block = replace_child(store, block, pos, new_child);
-                changed = true;
-            }
-        }
-        (block, changed)
-    } else {
-        store.tracer_mut().copy_child_block();
-        (store.alloc_children(children), true)
-    };
+    let (new_data, data_changed) = place_inline_entries(store, parts, data_map, inline_entries);
+    let (new_children, children_changed) = place_children(store, parts, node_map, children);
 
     debug_assert!(
         data_map & node_map == 0,
@@ -307,6 +272,84 @@ where
         node,
         added,
         adhash_delta,
+    }
+}
+
+/// Places the merged inline entries.
+///
+/// The set of inline positions only grows when a batch entry lands on a
+/// previously unoccupied fragment or splits an inline entry into a child;
+/// whenever it stays the same, every slot in `inline_entries` names either
+/// the untouched entry at its position or the entry that overwrites it, so
+/// each replaced slot can be patched in place instead of rebuilding the
+/// whole block. Returns the block that holds the entries after commit and
+/// whether any slot in it actually changed.
+fn place_inline_entries<K, V, S>(
+    store: &mut S,
+    parts: InnerParts<K, V>,
+    data_map: u32,
+    inline_entries: Vec<PendingInlineEntry<K, V>>,
+) -> (Block<Entry<K, V>>, bool)
+where
+    K: Clone,
+    V: Clone,
+    S: ChampStore<K, V>,
+{
+    if data_map == parts.data_map {
+        let mut block = parts.data;
+        let mut changed = false;
+        for (pos, entry) in inline_entries.into_iter().enumerate() {
+            if let PendingInlineEntry::Owned(entry) = entry {
+                block = replace_entry(store, block, pos, entry);
+                changed = true;
+            }
+        }
+        (block, changed)
+    } else {
+        store.tracer_mut().copy_entry_block();
+        let materialized: Vec<_> = inline_entries
+            .into_iter()
+            .map(|entry| match entry {
+                PendingInlineEntry::Reuse(idx) => clone_entry(store, idx),
+                PendingInlineEntry::Owned(entry) => entry,
+            })
+            .collect();
+        (store.alloc_entries(materialized), true)
+    }
+}
+
+/// Places the merged children.
+///
+/// The set of child positions only grows when a batch entry lands on a
+/// previously unoccupied or purely inline fragment; whenever it stays the
+/// same, every entry in `children` names either the untouched pointer at its
+/// position or the outcome of recursing into the existing child there, so
+/// each can be placed by patching that one pointer instead of rebuilding the
+/// whole block. Returns the block that holds the pointers after commit and
+/// whether any pointer in it actually changed.
+fn place_children<K, V, S>(
+    store: &mut S,
+    parts: InnerParts<K, V>,
+    node_map: u32,
+    children: Vec<Idx<Node<K, V>>>,
+) -> (Block<Idx<Node<K, V>>>, bool)
+where
+    S: ChampStore<K, V>,
+{
+    if node_map == parts.node_map {
+        let mut block = parts.children;
+        let mut changed = false;
+        for (pos, &new_child) in children.iter().enumerate() {
+            let old_child = *store.get_child(node::block_index(parts.children, pos));
+            if new_child != old_child {
+                block = replace_child(store, block, pos, new_child);
+                changed = true;
+            }
+        }
+        (block, changed)
+    } else {
+        store.tracer_mut().copy_child_block();
+        (store.alloc_children(children), true)
     }
 }
 
@@ -368,7 +411,6 @@ fn merge_empty_position<K, V, S>(
         let entry = bucket.pop().expect("single bucket entry");
         merged.adhash_delta = merged.adhash_delta.wrapping_add(entry.contribution);
         merged.added += 1;
-        merged.data_changed = true;
         merged.data_map = node::with_disjoint_bit(merged.data_map, bit);
         merged
             .inline_entries
@@ -404,7 +446,6 @@ fn merge_inline_position<K, V, S>(
     let inline = merge_inline_bucket(store, old_entry_idx, bucket);
     merged.adhash_delta = merged.adhash_delta.wrapping_add(inline.adhash_delta);
     merged.added += inline.added;
-    merged.data_changed = true;
 
     if let Some(entry) = inline.inline_entry {
         merged.data_map = node::with_disjoint_bit(merged.data_map, bit);

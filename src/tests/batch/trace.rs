@@ -78,6 +78,28 @@ fn shared_prefix_batch_visits_less_than_insert_loop() {
 }
 
 #[test]
+fn batch_overwrite_without_a_live_checkpoint_patches_every_entry_in_place() {
+    let base: Vec<(u32, u32)> = (0..64_u32).map(|key| (key, key)).collect();
+    let batch: Vec<(u32, u32)> = (0..64_u32).map(|key| (key, key + 1)).collect();
+    let mut map = naive_map(&base);
+    let before = *map.tracer();
+    map.batch_extend(batch);
+    let delta = map.tracer().subtract(&before);
+    assert_eq!(
+        delta.write_entry, 64,
+        "every overwritten entry is patched in place"
+    );
+    assert_eq!(
+        delta.copy_entry_block, 0,
+        "no live checkpoint forces a block copy"
+    );
+    assert_eq!(
+        delta.alloc_entry_block, 0,
+        "no new entry block is allocated"
+    );
+}
+
+#[test]
 fn untouched_child_sibling_records_reuse() {
     let (base, batch) = two_child_groups();
     let mut map = naive_map(&base);
