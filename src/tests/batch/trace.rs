@@ -100,6 +100,33 @@ fn batch_overwrite_without_a_live_checkpoint_patches_every_entry_in_place() {
 }
 
 #[test]
+fn collision_overwrite_without_a_live_checkpoint_patches_the_entry_in_place() {
+    let forced = 0xA11C_E000;
+    let replaced_key = ControlledHashKey::new(1, forced);
+    let survivor_key = ControlledHashKey::new(2, forced);
+    let mut map =
+        ChampMap::build_from_iter([(replaced_key.clone(), 10_u32), (survivor_key, 20_u32)]);
+    let before = *map.tracer();
+    map.batch_extend([(replaced_key.clone(), 11_u32)]);
+    let delta = map.tracer().subtract(&before);
+
+    assert_eq!(
+        delta.write_entry, 1,
+        "the overwritten collision entry is patched in place"
+    );
+    assert_eq!(
+        delta.copy_entry_block, 0,
+        "no live checkpoint forces a block copy"
+    );
+    assert_eq!(delta.alloc_node, 0, "no new node is allocated");
+    assert_eq!(
+        delta.copy_node, 0,
+        "no live checkpoint permits in-place rewrites"
+    );
+    assert_eq!(map.get(&replaced_key), Some(&11));
+}
+
+#[test]
 fn untouched_child_sibling_records_reuse() {
     let (base, batch) = two_child_groups();
     let mut map = naive_map(&base);
