@@ -12,6 +12,7 @@ readme = "README.md"
 include = [
     "/src/**",
     "/benches/**",
+    "/examples/**",
     "/README.md",
     "/CHANGELOG.md",
     "/LICENSE",
