@@ -164,9 +164,11 @@ fn batch_without_a_live_checkpoint_allocates_no_more_than_an_insert_loop() {
         nodes + entries + collisions
     }
 
+    let mut collision_nodes = 0_u64;
+    let mut entry_patches = 0_u64;
     for seed in 0_u64..200 {
-        let base = workload(seed, (usize_from_u64(seed) % 40) + 1, 127);
-        let batch = workload(
+        let base = workload_with_forced_collisions(seed, (usize_from_u64(seed) % 40) + 1, 127);
+        let batch = workload_with_forced_collisions(
             seed.wrapping_add(50_000),
             (usize_from_u64(seed) % 31) + 1,
             127,
@@ -174,7 +176,11 @@ fn batch_without_a_live_checkpoint_allocates_no_more_than_an_insert_loop() {
 
         let batched_before = total(naive_map(&base).arena_len());
         let mut batched = naive_map(&base);
+        let trace_before = *batched.tracer();
         batched.batch_extend(batch.clone());
+        let trace_delta = batched.tracer().subtract(&trace_before);
+        collision_nodes += trace_delta.create_collision_node;
+        entry_patches += trace_delta.write_entry;
         let batched_delta = total(batched.arena_len()) - batched_before;
 
         let mut inserted = naive_map(&base);
@@ -190,6 +196,14 @@ fn batch_without_a_live_checkpoint_allocates_no_more_than_an_insert_loop() {
              ({batched_delta} > {inserted_delta})"
         );
     }
+    assert!(
+        collision_nodes > 0,
+        "no seed among 200 created a collision node"
+    );
+    assert!(
+        entry_patches > 0,
+        "no seed among 200 patched an entry in place"
+    );
 }
 
 #[test]
@@ -207,5 +221,80 @@ fn batch_with_a_live_checkpoint_copies_each_touched_node_at_most_once() {
     assert!(
         delta.copy_node <= delta.visit_node,
         "a touched node is copied at most once"
+    );
+}
+
+#[test]
+fn batch_under_a_checkpoint_with_nodes_above_the_front_bounds_allocation() {
+    fn total((nodes, entries, collisions): (usize, usize, usize)) -> usize {
+        nodes + entries + collisions
+    }
+
+    let mut collision_nodes = 0_u64;
+    let mut child_patches = 0_u64;
+    let mut entry_patches = 0_u64;
+    for seed in 0_u64..200 {
+        let base = workload_with_forced_collisions(seed, (usize_from_u64(seed) % 40) + 1, 127);
+        let extra = workload_with_forced_collisions(
+            seed.wrapping_add(20_000),
+            (usize_from_u64(seed) % 5) + 1,
+            127,
+        );
+        let batch = workload_with_forced_collisions(
+            seed.wrapping_add(50_000),
+            (usize_from_u64(seed) % 31) + 1,
+            127,
+        );
+
+        // A checkpoint held across some inserts leaves the base below its
+        // front and the inserted route above it, so the following batch
+        // both copies protected nodes and patches unprotected ones.
+        let mut batched = naive_map(&base);
+        let _held_batched = batched.checkpoint();
+        for (key, value) in extra.clone() {
+            batched.insert(key, value);
+        }
+        let batched_before = total(batched.arena_len());
+        let trace_before = *batched.tracer();
+        batched.batch_extend(batch.clone());
+        let trace_delta = batched.tracer().subtract(&trace_before);
+        let batched_delta = total(batched.arena_len()) - batched_before;
+
+        assert!(
+            trace_delta.copy_node <= trace_delta.visit_node,
+            "seed {seed}: a touched node was copied more than once"
+        );
+        collision_nodes += trace_delta.create_collision_node;
+        child_patches += trace_delta.write_child;
+        entry_patches += trace_delta.write_entry;
+
+        let mut inserted = naive_map(&base);
+        let _held_inserted = inserted.checkpoint();
+        for (key, value) in extra {
+            inserted.insert(key, value);
+        }
+        let inserted_before = total(inserted.arena_len());
+        for (key, value) in batch {
+            inserted.insert(key, value);
+        }
+        let inserted_delta = total(inserted.arena_len()) - inserted_before;
+
+        assert!(
+            batched_delta <= inserted_delta,
+            "seed {seed}: batch_extend allocated more than the insert loop \
+             ({batched_delta} > {inserted_delta})"
+        );
+    }
+    assert!(
+        collision_nodes > 0,
+        "no seed among 200 created a collision node"
+    );
+    assert!(
+        child_patches > 0,
+        "no seed among 200 patched a child pointer in place"
+    );
+    assert!(
+        entry_patches > 0,
+        "no seed among 200 patched an entry in place"
     );
 }

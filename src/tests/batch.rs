@@ -179,6 +179,31 @@ fn workload(seed: u64, len: usize, modulo: u32) -> Vec<(u32, u32)> {
     out
 }
 
+/// Same shape as [`workload`], except one id in eight forces its 64-bit hash
+/// into a four-value pool shared by every id in that class, so distinct ids
+/// collide on one hash while the rest stay pairwise distinct.
+fn workload_with_forced_collisions(seed: u64, len: usize, modulo: u32) -> Vec<ControlledEntry> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let id = u32_from_u64(state >> 32) % modulo;
+        let forced = if id.is_multiple_of(8) {
+            u64::from(id % 4)
+        } else {
+            0x1_0000_0000_u64 + u64::from(id)
+        };
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let value = u32_from_u64(state >> 32);
+        out.push((ControlledHashKey::new(id, forced), value));
+    }
+    out
+}
+
 fn find_same_prefix_pair() -> (ControlledHashKey, ControlledHashKey) {
     let mut seen: [Option<(u64, u32)>; 32] = [None; 32];
     for forced in 0_u64..100_000 {
