@@ -181,6 +181,10 @@ impl Registry {
                 slots.records.len() - 1
             };
             slots.held += 1;
+            debug_assert!(
+                slots.tail_lens().at_most(lens),
+                "a new checkpoint saves at least the lengths of the newest held one"
+            );
             slots.link_tail(slot);
             self.front.store(lens);
             Ticket { slot, seq }
