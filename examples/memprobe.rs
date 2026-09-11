@@ -4,9 +4,10 @@
 //! `built` after the workload built it, `worked` after the workload's
 //! operations, and `torn_down` after the map was dropped. Each window reports
 //! the allocator's cumulative requests and its live bytes, counted by a
-//! wrapper around the system allocator, and the map's own `memory_report`.
-//! The process high-water mark from `/proc/self/status` is read once at the
-//! end; it is process-wide and is not a measure of what the map owns.
+//! wrapper around the system allocator, the map's own `memory_report`, and
+//! the process high-water mark from `/proc/self/status` at that moment; the
+//! high-water mark is process-wide and never falls, so the value in a window
+//! is the peak reached by then, not a measure of what the map owns.
 //!
 //! ```text
 //! cargo run --release --example memprobe -- growth 1000000
@@ -78,6 +79,7 @@ struct Window {
     requested: u64,
     live: u64,
     peak_live: u64,
+    vm_hwm_kib: u64,
     report: Option<MemoryReport>,
 }
 
@@ -86,6 +88,7 @@ fn window(report: Option<MemoryReport>) -> Window {
         requested: REQUESTED.load(Ordering::Relaxed),
         live: LIVE.load(Ordering::Relaxed),
         peak_live: PEAK.load(Ordering::Relaxed),
+        vm_hwm_kib: vm_hwm_kib(),
         report,
     }
 }
@@ -118,8 +121,8 @@ fn report_json(r: MemoryReport) -> String {
 fn window_json(name: &str, w: Window) -> String {
     let report = w.report.map_or_else(|| "null".to_string(), report_json);
     format!(
-        "\"{name}\":{{\"requested_bytes\":{},\"live_bytes\":{},\"peak_live_bytes\":{},\"map\":{report}}}",
-        w.requested, w.live, w.peak_live
+        "\"{name}\":{{\"requested_bytes\":{},\"live_bytes\":{},\"peak_live_bytes\":{},\"vm_hwm_kib\":{},\"map\":{report}}}",
+        w.requested, w.live, w.peak_live, w.vm_hwm_kib
     )
 }
 
@@ -218,11 +221,10 @@ fn main() {
         }
     };
     println!(
-        "{{\"format\":1,\"mode\":\"{mode}\",\"count\":{count},\"units\":\"bytes; slots\",{},{},{},{},\"vm_hwm_kib\":{}}}",
+        "{{\"format\":2,\"mode\":\"{mode}\",\"count\":{count},\"units\":\"bytes; slots; KiB\",{},{},{},{}}}",
         window_json("baseline", baseline),
         window_json("built", built),
         window_json("worked", worked),
         window_json("torn_down", torn_down),
-        vm_hwm_kib()
     );
 }
