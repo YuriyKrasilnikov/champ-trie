@@ -363,6 +363,7 @@ fn no_user_callback_runs_inside_a_write_window() {
         map.remove(&key);
     }
     map.batch_extend(keys(2_000).map(|k| (k ^ 0xABCD, k)));
+    map.batch_extend(keys(2_000).step_by(2).map(|k| (k, k + 5)));
     map.rollback(held);
     map.extend_rebuild_whole_map(std::iter::empty());
     let trace = map.tracer();

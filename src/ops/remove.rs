@@ -270,11 +270,11 @@ where
         return RemoveOutcome::NotFound;
     }
 
+    ctx.store.tracer_mut().clone_value();
     let (removed_contrib, removed_val) = {
         let e = ctx.store.get_entry(node::block_index(parts.data, pos));
         (e.contribution, e.value.clone())
     };
-    ctx.store.tracer_mut().clone_value();
     let removal = Removal {
         adhash_delta: removed_contrib,
         value: removed_val,

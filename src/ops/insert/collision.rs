@@ -37,11 +37,11 @@ where
             t.compare_key();
         }
         if key_eq {
+            store.tracer_mut().clone_value();
             let (old_contrib, old_val) = {
                 let e = store.get_entry(node::block_index(entries_block, i));
                 (e.contribution, e.value.clone())
             };
-            store.tracer_mut().clone_value();
             let delta = entry.contribution.wrapping_sub(old_contrib);
             let entries = replace_entry(store, entries_block, i, entry);
             let node = store.patch_node(

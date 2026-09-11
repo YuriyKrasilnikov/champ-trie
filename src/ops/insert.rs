@@ -257,11 +257,11 @@ where
     S: ChampStore<K, V>,
 {
     let parts = layout.parts;
+    store.tracer_mut().clone_value();
     let (old_contrib, old_value) = {
         let old = store.get_entry(node::block_index(parts.data, pos));
         (old.contribution, old.value.clone())
     };
-    store.tracer_mut().clone_value();
     let delta = entry.contribution.wrapping_sub(old_contrib);
     let data = replace_entry(store, parts.data, pos, entry);
     debug_assert!(

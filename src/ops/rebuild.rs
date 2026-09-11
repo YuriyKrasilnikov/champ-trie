@@ -64,6 +64,7 @@ where
 
             for position in 0..data_len {
                 store.tracer_mut().read_entry();
+                store.tracer_mut().create_entry();
                 let entry: &Entry<K, V> = store.get_entry(node::block_index(data, position));
                 out.push((entry.key.clone(), entry.value.clone()));
             }
@@ -76,6 +77,7 @@ where
         Node::Collision { entries, .. } => {
             for position in 0..entries.len() {
                 store.tracer_mut().read_entry();
+                store.tracer_mut().create_entry();
                 let entry: &Entry<K, V> = store.get_entry(node::block_index(entries, position));
                 out.push((entry.key.clone(), entry.value.clone()));
             }

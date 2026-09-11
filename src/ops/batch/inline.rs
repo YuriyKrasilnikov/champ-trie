@@ -150,6 +150,8 @@ where
 
     let added = new_entries.len();
     let old_prepared = overwrite.unwrap_or_else(|| {
+        store.tracer_mut().clone_value();
+        store.tracer_mut().create_entry();
         let old_entry = store.get_entry(old_entry_idx);
         PreparedEntry {
             route_hash: old_entry.route_hash,
