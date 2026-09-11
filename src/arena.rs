@@ -47,6 +47,10 @@ pub struct ChampArena<K, V> {
     prepared: VecDeque<Entry<K, V>>,
     /// Entries replaced in place, awaiting their drop after publication.
     displaced: Vec<Entry<K, V>>,
+    /// A value prepared for the caller, kept here across the write window so
+    /// that an internal failure inside it cannot drop the value while
+    /// unwinding.
+    parked: Option<V>,
     /// Whether the write window is open.
     window: WriteWindow,
 }
@@ -103,6 +107,7 @@ impl<K, V> ChampArena<K, V> {
             plan: Vec::new(),
             prepared: VecDeque::new(),
             displaced: Vec::new(),
+            parked: None,
             window: WriteWindow::Closed,
         }
     }
@@ -188,12 +193,16 @@ impl<K, V> ChampArena<K, V> {
                     *self.children.get_mut(idx) = child;
                 }
                 Command::Entry { idx } => {
+                    // Everything that can fail runs before the prepared
+                    // entry leaves its queue, so no user value sits in a
+                    // local while a panic unwinds through the window.
+                    let slot = self.entries.get_mut(idx);
+                    self.tracer.write_entry();
                     let entry = self
                         .prepared
                         .pop_front()
                         .expect("every entry command has its prepared entry");
-                    self.tracer.write_entry();
-                    let displaced = mem::replace(self.entries.get_mut(idx), entry);
+                    let displaced = mem::replace(slot, entry);
                     self.displaced.push(displaced);
                 }
             }
@@ -229,6 +238,18 @@ impl<K, V> ChampArena<K, V> {
         self.window = WriteWindow::Closed;
         self.tracer.leave_write();
         pending.finish();
+    }
+
+    /// Keeps a value prepared for the caller until the write window has
+    /// closed.
+    pub fn park(&mut self, value: Option<V>) {
+        debug_assert!(self.parked.is_none(), "one parked value per operation");
+        self.parked = value;
+    }
+
+    /// Hands back the value parked for the caller.
+    pub const fn unpark(&mut self) -> Option<V> {
+        self.parked.take()
     }
 
     /// Drops the entries displaced by committed writes, one at a time. A

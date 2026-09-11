@@ -162,3 +162,50 @@ fn a_removal_of_an_absent_key_closes_the_window_it_opened() {
     map.insert(2, 20);
     assert_eq!(map.len(), 2);
 }
+
+#[test]
+fn no_user_destructor_runs_inside_an_open_window_on_an_internal_panic() {
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Value whose drops are counted.
+    struct Spy(Arc<AtomicUsize>);
+    impl Clone for Spy {
+        fn clone(&self) -> Self {
+            Self(Arc::clone(&self.0))
+        }
+    }
+    impl Hash for Spy {
+        fn hash<H: Hasher>(&self, _: &mut H) {}
+    }
+    impl Drop for Spy {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut map: ChampMap<u64, Spy> = ChampMap::new();
+    map.insert(1, Spy(Arc::clone(&drops)));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    // The entry write itself panics while the window is open: the prepared
+    // entry, the displaced entry and the clone prepared for the caller must
+    // all survive the unwinding inside the adapter.
+    map.tracer_mut().write_entry = u64::MAX;
+    assert!(refused(|| map.insert(1, Spy(Arc::clone(&drops)))));
+    map.tracer_mut().write_entry = 0;
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "no user destructor ran while the write window was open"
+    );
+
+    drop(map);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        3,
+        "the stored, the prepared and the parked values are dropped with the map"
+    );
+}

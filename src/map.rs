@@ -47,8 +47,8 @@ mod memory;
 /// `adhash`, `Debug`, lookups, iteration, the memory report, checkpoints,
 /// rollbacks, rebuilds and mutations alike; only the diagnostic accessors
 /// `arena_len` and `has_live_checkpoints` keep answering. The same holds
-/// for a rollback interrupted before the entries arena is truncated. A key
-/// or value that an
+/// for a rollback interrupted before the entries arena's boundary is
+/// committed. A key or value that an
 /// in-place overwrite displaced is dropped after the new state is published,
 /// at the end of the same call; a `Drop` implementation that panics there
 /// leaves the map in its new state, and the clone of the old value prepared
@@ -305,6 +305,10 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
             insert_root(store, root, entry)
         });
+        let replaced = outcome.old_value.is_some();
+        // The clone prepared for the caller waits in the adapter: an
+        // internal failure inside the window must not drop it.
+        self.store.park(outcome.old_value);
         self.store.commit();
         self.root = Some(outcome.node);
         self.adhash = self.adhash.wrapping_add(outcome.adhash_delta);
@@ -313,12 +317,13 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             t.update_root();
             t.update_adhash();
         }
-        if outcome.old_value.is_none() {
+        if !replaced {
             self.size += 1;
         }
         self.store.end_write();
+        let old_value = self.store.unpark();
         self.store.drop_displaced();
-        outcome.old_value
+        old_value
     }
 
     /// Removes a key from the map. Returns the removed value, or `None` if
@@ -355,17 +360,21 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
                 } => Some((Some(node), adhash_delta, removed_value)),
             }
         });
+        let published = removed.map(|(new_root, adhash_delta, removed_value)| {
+            self.store.park(Some(removed_value));
+            (new_root, adhash_delta)
+        });
         self.store.commit();
-        let removed_value = removed.map(|(new_root, adhash_delta, removed_value)| {
+        if let Some((new_root, adhash_delta)) = published {
             self.root = new_root;
             self.size -= 1;
             self.adhash = self.adhash.wrapping_sub(adhash_delta);
             let t = self.store.tracer_mut();
             t.update_root();
             t.update_adhash();
-            removed_value
-        });
+        }
         self.store.end_write();
+        let removed_value = self.store.unpark();
         self.store.drop_displaced();
         removed_value
     }
