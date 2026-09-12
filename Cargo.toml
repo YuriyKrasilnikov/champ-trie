@@ -72,5 +72,9 @@ harness = false
 name = "registry"
 harness = false
 
+[[bench]]
+name = "batch_profiles"
+harness = false
+
 [workspace]
 resolver = "3"
