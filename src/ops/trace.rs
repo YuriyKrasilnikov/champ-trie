@@ -192,5 +192,8 @@ trace_events!(
     group_by_path,
     reuse_unaffected_child,
     rebuild_subtree,
+    reuse_plan_node,
+    reuse_plan_entry_block,
+    reuse_plan_child_block,
     ]
 );

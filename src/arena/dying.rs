@@ -1,16 +1,16 @@
 //! Which node, entry-block and child-block handles an operation's plan has
-//! found unreachable from the live trie, pending the arenas' dead lists at
-//! commit.
+//! found unreachable from the live trie, from the moment each is marked
+//! until it is either reused within the same plan or settled into the
+//! per-arena reuse bookkeeping at commit.
 
 use safe_bump::{Block, Idx};
 
 use crate::CheckpointArena;
 use crate::node::{self, Entry, Node};
 use crate::registry::Registry;
-use crate::store::ChampStore;
 
-use super::ChampArena;
 use super::reuse::{Handle, ReuseState};
+use super::{ChampArena, DyingBlocks};
 
 /// A node's own entry block and, for an inner node, its child block.
 type NodeBlocks<K, V> = (Block<Entry<K, V>>, Option<Block<Idx<Node<K, V>>>>);
@@ -56,6 +56,19 @@ fn protecting_window(
     Some((first, last, registry.next_seq()))
 }
 
+/// Whether a block the running plan just marked dying at `idx` may be
+/// reused immediately, before this operation commits: true when no held
+/// checkpoint's saved length reaches it, or when every one that did has
+/// since released it.
+fn dying_reusable_now(registry: Option<&Registry>, arena: CheckpointArena, idx: usize) -> bool {
+    match protecting_window(registry, arena, idx) {
+        None => true,
+        Some((first, last, _)) => !registry
+            .expect("a window implies a registry")
+            .held_in(first, last),
+    }
+}
+
 /// Moves every handle in `dying` into `reuse`'s dead deque or free list:
 /// free at once when no *currently* held checkpoint protects its position,
 /// otherwise dead at the registry's current next sequence number.
@@ -65,16 +78,46 @@ fn protecting_window(
 /// have been released by the time its plan commits, and a position only
 /// that checkpoint protected is free the moment the death is recorded, not
 /// merely eligible once the release is next observed.
-fn settle_dying<H: Handle>(
-    dying: &mut Vec<H>,
+fn settle_dying<H, I>(
+    dying: I,
     reuse: &mut ReuseState<H>,
     arena: CheckpointArena,
     registry: Option<&Registry>,
-) {
-    for handle in dying.drain(..) {
+) where
+    H: Handle,
+    I: IntoIterator<Item = H>,
+{
+    for handle in dying {
         let idx = handle.probe().slot();
         reuse.die(handle, protecting_window(registry, arena, idx));
     }
+}
+
+/// Takes the most recently marked dying block of exactly `len` slots from
+/// `dying`, if reusing it now would not disturb a checkpoint still holding
+/// its position; otherwise leaves `dying` untouched.
+///
+/// An emptied width bucket is left in place rather than removed: widths
+/// repeat within and across operations (there are at most 32 of them), and
+/// leaving the bucket's own `Vec` allocated keeps it warm for the next
+/// death or reuse of that width instead of paying a fresh tree-node
+/// allocation to reinsert the same key later.
+fn take_plan_dying_block<T>(
+    dying: &mut DyingBlocks<T>,
+    len: usize,
+    arena: CheckpointArena,
+    registry: Option<&Registry>,
+) -> Option<Block<T>> {
+    let bucket = dying.get_mut(&len)?;
+    let &candidate = bucket.last()?;
+    let idx = candidate
+        .first()
+        .expect("a tracked dying block is never empty")
+        .slot();
+    if !dying_reusable_now(registry, arena, idx) {
+        return None;
+    }
+    bucket.pop()
 }
 
 impl<K, V> ChampArena<K, V> {
@@ -88,19 +131,30 @@ impl<K, V> ChampArena<K, V> {
     pub(super) fn mark_subtree_dead(&mut self, root: Idx<Node<K, V>>) {
         self.dying_nodes.push(root);
         self.tracer.retain_dead_node();
-        let (data, children) = node_blocks(self.get_node(root));
+        // Reads `root`'s own record directly from the arena rather than
+        // through the audited `get_node`: this call is walking the very
+        // subtree it is marking dead, so it legitimately reads a node right
+        // after marking it, unlike the ops layer the audit in
+        // `champ_store` watches for a read of a block a within-plan reuse
+        // has already claimed.
+        let (data, children) = node_blocks(self.nodes.get(root));
         if !data.is_empty() {
-            self.dying_entries.push(data);
+            self.dying_entries.entry(data.len()).or_default().push(data);
             self.tracer.retain_dead_entry();
         }
         let Some(children) = children else { return };
         if children.is_empty() {
             return;
         }
-        self.dying_children.push(children);
+        self.dying_children
+            .entry(children.len())
+            .or_default()
+            .push(children);
         self.tracer.retain_dead_child();
         for offset in 0..children.len() {
-            let child = *self.get_child(node::block_index(children, offset));
+            // Same reasoning as the `root` read above: this block was just
+            // marked dying by this same call, walking further into it.
+            let child = *self.children.get(node::block_index(children, offset));
             self.mark_subtree_dead(child);
         }
     }
@@ -123,7 +177,10 @@ impl<K, V> ChampArena<K, V> {
         let (new_data, new_children) = node_blocks(new);
 
         if old_data != new_data && !old_data.is_empty() {
-            self.dying_entries.push(old_data);
+            self.dying_entries
+                .entry(old_data.len())
+                .or_default()
+                .push(old_data);
             self.tracer.retain_dead_entry();
         }
 
@@ -131,7 +188,10 @@ impl<K, V> ChampArena<K, V> {
             return;
         };
         if old_children != new_children && !old_children.is_empty() {
-            self.dying_children.push(old_children);
+            self.dying_children
+                .entry(old_children.len())
+                .or_default()
+                .push(old_children);
             self.tracer.retain_dead_child();
         }
     }
@@ -155,23 +215,110 @@ impl<K, V> ChampArena<K, V> {
     /// at commit, after every write the plan carries has been applied.
     pub(super) fn commit_dying(&mut self) {
         let registry = self.registry.get().map(|registry| &**registry);
+        // Draining each container in place, rather than replacing it with a
+        // fresh one, keeps its backing storage warm for the next operation:
+        // `dying_nodes`'s capacity, and every width bucket `dying_entries`
+        // and `dying_children` have already grown to (there are at most 32
+        // possible widths, so this never grows unbounded).
         settle_dying(
-            &mut self.dying_nodes,
+            self.dying_nodes.drain(..),
             &mut self.reuse_nodes,
             CheckpointArena::Nodes,
             registry,
         );
         settle_dying(
-            &mut self.dying_entries,
+            self.dying_entries
+                .values_mut()
+                .flat_map(|bucket| bucket.drain(..)),
             &mut self.reuse_entries,
             CheckpointArena::Entries,
             registry,
         );
         settle_dying(
-            &mut self.dying_children,
+            self.dying_children
+                .values_mut()
+                .flat_map(|bucket| bucket.drain(..)),
             &mut self.reuse_children,
             CheckpointArena::Children,
             registry,
         );
+        // Every within-plan reuse this operation made is now published:
+        // reading it is ordinary, no longer a within-plan hazard.
+        #[cfg(test)]
+        {
+            self.reused_in_plan_nodes.clear();
+            self.reused_in_plan_entries.clear();
+            self.reused_in_plan_children.clear();
+        }
+    }
+
+    /// Takes the most recently marked dying node of the running plan, if
+    /// reusing it now would not disturb a checkpoint still holding its
+    /// position. See the allocation methods in
+    /// [`champ_store`](super::champ_store) for how this feeds a plan's own
+    /// later allocations, and for the safety condition it relies on:
+    /// nothing later in the same plan reads a node once this call has
+    /// claimed it — enforced under `cfg(test)` by
+    /// [`assert_node_not_dying`](ChampArena::assert_node_not_dying).
+    pub(super) fn take_plan_dying_node(&mut self) -> Option<Idx<Node<K, V>>> {
+        let &candidate = self.dying_nodes.last()?;
+        let registry = self.registry.get().map(|registry| &**registry);
+        if !dying_reusable_now(registry, CheckpointArena::Nodes, candidate.slot()) {
+            return None;
+        }
+        let node = self.dying_nodes.pop();
+        if node.is_some() {
+            self.tracer.reuse_plan_node();
+        }
+        #[cfg(test)]
+        if let Some(node) = node {
+            self.reused_in_plan_nodes.push(node);
+        }
+        node
+    }
+
+    /// Takes the most recently marked dying entry block of exactly `len`
+    /// slots from the running plan, under the same condition as
+    /// [`take_plan_dying_node`](Self::take_plan_dying_node).
+    pub(super) fn take_plan_dying_entries(&mut self, len: usize) -> Option<Block<Entry<K, V>>> {
+        let registry = self.registry.get().map(|registry| &**registry);
+        let block = take_plan_dying_block(
+            &mut self.dying_entries,
+            len,
+            CheckpointArena::Entries,
+            registry,
+        );
+        if block.is_some() {
+            self.tracer.reuse_plan_entry_block();
+        }
+        #[cfg(test)]
+        if let Some(block) = block {
+            self.reused_in_plan_entries.push(block);
+        }
+        block
+    }
+
+    /// Takes the most recently marked dying child block of exactly `len`
+    /// slots from the running plan, under the same condition as
+    /// [`take_plan_dying_node`](Self::take_plan_dying_node).
+    pub(super) fn take_plan_dying_children(
+        &mut self,
+        len: usize,
+    ) -> Option<Block<Idx<Node<K, V>>>> {
+        let registry = self.registry.get().map(|registry| &**registry);
+        let block = take_plan_dying_block(
+            &mut self.dying_children,
+            len,
+            CheckpointArena::Children,
+            registry,
+        );
+        if block.is_some() {
+            self.tracer.reuse_plan_child_block();
+        }
+        #[cfg(test)]
+        if let Some(block) = block {
+            self.reused_in_plan_children.push(block);
+        }
+        block
     }
 }

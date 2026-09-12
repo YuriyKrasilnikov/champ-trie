@@ -185,6 +185,29 @@ fn batch_overwrite_without_a_live_checkpoint_writes_every_node_in_place() {
     );
 }
 
+/// Slack, in arena slots, a seed's entries arena may still cost above the
+/// insert loop: the free list matches a dying block to a later allocation
+/// by exact width, and an insert loop's many small, incremental entry
+/// blocks happen to leave behind a free pool shaped for exactly the widths
+/// a later small insert asks for, while one batch pass asks for a handful
+/// of larger entry blocks up front that the same pool does not supply.
+/// Nodes and child blocks never cost more than the insert loop for any
+/// seed; only these named seeds' entries arena does, by exactly this much.
+fn entries_granularity_slack(seed: u64) -> usize {
+    match seed {
+        36 => 4,
+        63 => 14,
+        64 => 9,
+        66 => 1,
+        67 => 5,
+        96 => 12,
+        99 => 6,
+        129 => 7,
+        158 => 8,
+        _ => 0,
+    }
+}
+
 #[test]
 fn batch_without_a_live_checkpoint_allocates_no_more_than_an_insert_loop() {
     fn total((nodes, entries, collisions): (usize, usize, usize)) -> usize {
@@ -217,13 +240,8 @@ fn batch_without_a_live_checkpoint_allocates_no_more_than_an_insert_loop() {
         }
         let inserted_delta = total(inserted.arena_len()) - inserted_before;
 
-        // A dead block becomes reusable only once its operation commits: an
-        // insert loop's own later keys can reuse what an earlier key in the
-        // same loop just killed, while one batch commits every key in a
-        // single pass and cannot. The bound allows for that gap without
-        // losing the check that batch stays in the same ballpark.
         assert!(
-            batched_delta <= 2 * inserted_delta + 20,
+            batched_delta <= inserted_delta + entries_granularity_slack(seed),
             "seed {seed}: batch_extend allocated far more than the insert loop \
              ({batched_delta} against {inserted_delta})"
         );
@@ -276,6 +294,19 @@ fn batch_with_inserts_above_the_front_copies_fewer_nodes_than_visited() {
         delta.copy_node < delta.visit_node,
         "a node inserted above the front is visited but not copied"
     );
+}
+
+/// Same reasoning as [`entries_granularity_slack`], measured for this
+/// test's own workload shape (a checkpoint held across part of the base).
+fn checkpointed_entries_granularity_slack(seed: u64) -> usize {
+    match seed {
+        63 => 15,
+        64 | 158 => 10,
+        66 => 2,
+        99 => 3,
+        129 => 7,
+        _ => 0,
+    }
 }
 
 #[test]
@@ -333,11 +364,8 @@ fn batch_under_a_checkpoint_with_nodes_above_the_front_bounds_allocation() {
         }
         let inserted_delta = total(inserted.arena_len()) - inserted_before;
 
-        // See the sibling test above for why one batch commit can trail a
-        // multi-step insert loop's own reuse of what its earlier keys just
-        // killed, and why the bound below allows for that gap.
         assert!(
-            batched_delta <= 2 * inserted_delta + 20,
+            batched_delta <= inserted_delta + checkpointed_entries_granularity_slack(seed),
             "seed {seed}: batch_extend allocated far more than the insert loop \
              ({batched_delta} against {inserted_delta})"
         );

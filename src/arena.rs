@@ -12,6 +12,7 @@
 //! the storage half written, so the window stays open and every later
 //! operation on this storage is refused.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use safe_bump::{Arena, Block, Idx};
@@ -36,6 +37,8 @@ type FingerprintPatch<K, V> = (Idx<Node<K, V>>, u64);
 type NodePatch<K, V> = (Idx<Node<K, V>>, Node<K, V>);
 /// One planned child-pointer write: target slot and replacement pointer.
 type ChildPatch<K, V> = (Idx<Idx<Node<K, V>>>, Idx<Node<K, V>>);
+/// Blocks a running plan has marked dying, grouped by width.
+type DyingBlocks<T> = BTreeMap<usize, Vec<Block<T>>>;
 
 /// Storage backend using three [`Arena`]s.
 pub struct ChampArena<K, V> {
@@ -78,12 +81,17 @@ pub struct ChampArena<K, V> {
     /// held before, awaiting their own drop.
     entry_buffer: Vec<Entry<K, V>>,
     /// Node records the running operation's plan has found unreachable,
-    /// pending the arenas' dead lists at commit.
+    /// pending the arenas' dead lists at commit; also the source of a later
+    /// allocation's own within-plan reuse (LIFO, by `Vec::pop`), since every
+    /// node handle has the same width.
     dying_nodes: Vec<Idx<Node<K, V>>>,
-    /// Entry blocks the running operation's plan has found unreachable.
-    dying_entries: Vec<Block<Entry<K, V>>>,
-    /// Child blocks the running operation's plan has found unreachable.
-    dying_children: Vec<Block<Idx<Node<K, V>>>>,
+    /// Entry blocks the running operation's plan has found unreachable,
+    /// grouped by width so a later allocation's within-plan reuse can find
+    /// one of matching width without scanning the others.
+    dying_entries: DyingBlocks<Entry<K, V>>,
+    /// Child blocks the running operation's plan has found unreachable,
+    /// grouped the same way as `dying_entries`.
+    dying_children: DyingBlocks<Idx<Node<K, V>>>,
     /// Node slots available for reuse below the front.
     reuse_nodes: ReuseState<Idx<Node<K, V>>>,
     /// Entry blocks available for reuse below the front.
@@ -103,12 +111,27 @@ pub struct ChampArena<K, V> {
     /// open, in application order; cleared when the window opens.
     #[cfg(test)]
     applied: Vec<CommandKind>,
+    /// Nodes the running operation's plan has reused from `dying_nodes`,
+    /// audited so the read path can catch a later step of the same plan
+    /// reading one of them; cleared when a new operation begins.
+    #[cfg(test)]
+    reused_in_plan_nodes: Vec<Idx<Node<K, V>>>,
+    /// Entry blocks the running operation's plan has reused from
+    /// `dying_entries`, audited the same way as `reused_in_plan_nodes`.
+    #[cfg(test)]
+    reused_in_plan_entries: Vec<Block<Entry<K, V>>>,
+    /// Child blocks the running operation's plan has reused from
+    /// `dying_children`, audited the same way as `reused_in_plan_nodes`.
+    #[cfg(test)]
+    reused_in_plan_children: Vec<Block<Idx<Node<K, V>>>>,
 }
 
 #[cfg(test)]
 mod applied;
 #[cfg(test)]
 pub use applied::CommandKind;
+#[cfg(test)]
+mod audit;
 
 /// State of the write window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,8 +178,8 @@ impl<K, V> ChampArena<K, V> {
             distinct_scratch: Vec::new(),
             entry_buffer: Vec::new(),
             dying_nodes: Vec::new(),
-            dying_entries: Vec::new(),
-            dying_children: Vec::new(),
+            dying_entries: BTreeMap::new(),
+            dying_children: BTreeMap::new(),
             reuse_nodes: ReuseState::new(),
             reuse_entries: ReuseState::new(),
             reuse_children: ReuseState::new(),
@@ -165,6 +188,12 @@ impl<K, V> ChampArena<K, V> {
             policy: MemoryPolicy::new(),
             #[cfg(test)]
             applied: Vec::new(),
+            #[cfg(test)]
+            reused_in_plan_nodes: Vec::new(),
+            #[cfg(test)]
+            reused_in_plan_entries: Vec::new(),
+            #[cfg(test)]
+            reused_in_plan_children: Vec::new(),
         }
     }
 
@@ -225,6 +254,12 @@ impl<K, V> ChampArena<K, V> {
             .registry
             .get()
             .map_or(NO_FRONT, |registry| registry.front());
+        #[cfg(test)]
+        {
+            self.reused_in_plan_nodes.clear();
+            self.reused_in_plan_entries.clear();
+            self.reused_in_plan_children.clear();
+        }
     }
 
     /// Opens the write window.

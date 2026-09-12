@@ -97,9 +97,8 @@ fn collision_pair_remove_promotes_without_intermediate_nodes() {
 
     let (nodes_after, _, _) = map.arena_len();
     assert_eq!(
-        nodes_after - nodes_before,
-        1,
-        "promotion cascade must allocate only the materialized root"
+        nodes_after, nodes_before,
+        "the materialized root reuses the collapsed collision node's slot"
     );
     assert_eq!(map.len(), 1);
     assert_eq!(map.get(&FullCollider(2)), Some(&20));
@@ -230,9 +229,9 @@ fn promotion_cascades_to_root_through_shared_prefix() {
 
     let (nodes_after, _, _) = map.arena_len();
     assert_eq!(
-        nodes_after - nodes_before,
-        1,
-        "cascade must not allocate singleton chain nodes"
+        nodes_after, nodes_before,
+        "the materialized root reuses one collapsed chain node's slot, \
+         and no singleton chain node is allocated"
     );
     assert_eq!(map.get(&b), Some(&2));
 
@@ -250,7 +249,10 @@ fn root_pair_remove_promotes_survivor() {
     assert_eq!(map.remove(&a), Some(1));
 
     let (nodes_after, _, _) = map.arena_len();
-    assert_eq!(nodes_after - nodes_before, 1);
+    assert_eq!(
+        nodes_after, nodes_before,
+        "the materialized root reuses the collapsed root's slot"
+    );
     assert_eq!(map.get(&b), Some(&2));
 
     let expected = ChampMap::build_from_iter([(b, 2_u32)]);
@@ -272,7 +274,10 @@ fn sync_collision_pair_remove_promotes_without_intermediate_nodes() {
     assert_eq!(map.remove(&FullCollider(1)), Some(10));
 
     let (nodes_after, _, _) = map.arena_len();
-    assert_eq!(nodes_after - nodes_before, 1);
+    assert_eq!(
+        nodes_after, nodes_before,
+        "the materialized root reuses the collapsed collision node's slot"
+    );
     assert_eq!(map.get(&FullCollider(2)), Some(&20));
 
     let expected = ChampMapSync::build_from_iter([(FullCollider(2), 20_u32)]);

@@ -57,6 +57,10 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             "CHAMP node bitmaps and allocation blocks disagree"
         );
         self.tracer.alloc_node();
+        if let Some(idx) = self.take_plan_dying_node() {
+            self.node_patches.push((idx, node));
+            return idx;
+        }
         let registry = self.registry.get().map(|registry| &**registry);
         if let Some(idx) = self.reuse_nodes.try_reuse(1, &self.nodes, registry) {
             self.node_patches.push((idx, node));
@@ -66,6 +70,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn get_node(&self, idx: Idx<Node<K, V>>) -> &Node<K, V> {
+        #[cfg(test)]
+        self.assert_node_not_dying(idx);
         self.nodes.get(idx)
     }
 
@@ -76,8 +82,11 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             return self.entries.alloc_block(values);
         }
         self.tracer.alloc_entry_block();
-        let registry = self.registry.get().map(|registry| &**registry);
-        if let Some(block) = self.reuse_entries.try_reuse(len, &self.entries, registry) {
+        let block = self.take_plan_dying_entries(len).or_else(|| {
+            let registry = self.registry.get().map(|registry| &**registry);
+            self.reuse_entries.try_reuse(len, &self.entries, registry)
+        });
+        if let Some(block) = block {
             for (offset, entry) in values.into_iter().enumerate() {
                 let target = block
                     .get(offset)
@@ -91,6 +100,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn get_entry(&self, idx: Idx<Entry<K, V>>) -> &Entry<K, V> {
+        #[cfg(test)]
+        self.assert_entry_not_dying(idx);
         self.entries.get(idx)
     }
 
@@ -104,8 +115,11 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             return self.children.alloc_block(values);
         }
         self.tracer.alloc_child_block();
-        let registry = self.registry.get().map(|registry| &**registry);
-        if let Some(block) = self.reuse_children.try_reuse(len, &self.children, registry) {
+        let block = self.take_plan_dying_children(len).or_else(|| {
+            let registry = self.registry.get().map(|registry| &**registry);
+            self.reuse_children.try_reuse(len, &self.children, registry)
+        });
+        if let Some(block) = block {
             for (offset, child) in values.into_iter().enumerate() {
                 let target = block
                     .get(offset)
@@ -118,6 +132,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn get_child(&self, idx: Idx<Idx<Node<K, V>>>) -> &Idx<Node<K, V>> {
+        #[cfg(test)]
+        self.assert_child_not_dying(idx);
         self.children.get(idx)
     }
 
@@ -189,6 +205,12 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.dying_nodes.clear();
         self.dying_entries.clear();
         self.dying_children.clear();
+        #[cfg(test)]
+        {
+            self.reused_in_plan_nodes.clear();
+            self.reused_in_plan_entries.clear();
+            self.reused_in_plan_children.clear();
+        }
     }
 
     fn checkpoint(&self) -> StoreCheckpoint<K, V> {

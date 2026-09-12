@@ -26,10 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   node once when one does; previously it copied every touched node
   regardless of checkpoints. The entries a batch overwrites in place are
   dropped at the end of the same call, as for `insert`. Overwriting all 64
-  keys of a 64-key map in one batch allocates no node and no entry block,
-  and a batch on a map without live checkpoints allocates no more arena
-  slots than the same items inserted one by one, checked over 200 seeded
-  workloads.
+  keys of a 64-key map in one batch allocates no node and no entry block.
+  A node or child block a batch's own plan finds unreachable becomes
+  available to a later allocation of matching width within that same
+  plan, so a batch on a map without live checkpoints allocates no more
+  node or child slots than the same items inserted one by one, checked
+  over 200 seeded workloads; entries stay within a small, named margin on
+  a handful of those workloads, where the free list's exact-width match
+  favors the many smaller entry blocks an insert loop leaves behind over
+  the few larger ones a batch allocates up front for a newly built
+  subtree.
 - A mutation prepares all of its user-facing work — hashing, comparing,
   cloning, allocating — before it writes anything, so a panic in user code
   still leaves the map exactly as it was. An internal panic between the
