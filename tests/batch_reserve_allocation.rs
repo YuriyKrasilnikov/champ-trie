@@ -48,17 +48,14 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 fn a_first_batch_costs_close_to_no_more_than_a_repeat() {
     // A fresh key is irreducibly new storage: even on the most warmed map,
     // inserting one allocates at least its own entry, so no batch shape
-    // isolates `reserve_plan`'s effect down to zero total allocations —
-    // `merge_node`'s per-node fragment buckets and the batch's own
-    // deduplication scratch allocate on every call, warmed or not, and
-    // dominate the count at this size. What `reserve_plan` removes
-    // specifically is entry_targets' and the entry buffer's own share of
-    // that cost: on a fresh map, growing both one push at a time from
-    // empty to the batch's size cost 24 more allocation events on the
-    // first of two otherwise identical 10 000-entry overwrite batches
-    // before `reserve_plan`; reserving once up front leaves only the
-    // other, unreserved plan buffers' ordinary warm-up between the two
-    // calls.
+    // drives total allocations to zero — the batch's own deduplication
+    // scratch and its per-depth build scratch allocate on every call,
+    // warmed or not, and dominate the count at this size. `reserve_plan`
+    // reserves the entry buffer and entry_targets once, from the
+    // deduplicated batch size, so growing them from empty on the first of
+    // two otherwise identical 10 000-entry overwrite batches costs only a
+    // few more allocation events than the repeat; the other, unreserved
+    // plan buffers warm up the same way on both calls.
     let keys: Vec<(u64, u64)> = (0..10_000_u64).map(|k| (k, k)).collect();
     let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys.clone());
 

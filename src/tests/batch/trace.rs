@@ -107,7 +107,7 @@ fn batch_overwrite_without_a_live_checkpoint_patches_every_entry_in_place() {
 }
 
 #[test]
-fn typed_plan_retains_far_fewer_bytes_per_entry_than_one_tagged_union() {
+fn typed_plan_retains_few_bytes_per_overwritten_entry() {
     // Building 64 keys by single inserts and then overwriting all of them
     // exercises every one of the plan's four typed buffers — entry_targets,
     // fingerprint_patches, node_patches and child_patches — each sized only

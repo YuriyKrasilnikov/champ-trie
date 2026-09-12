@@ -1,14 +1,13 @@
 //! Checking and applying the write plan.
 //!
-//! A plan is typed by what each write actually carries instead of one
-//! tagged union sized for the largest kind: entry writes name only a slot,
-//! since the value to place already waits in [`ChampArena`]'s entry buffer;
-//! node writes that would only change the `AdHash` field carry that field
-//! alone; every other node write carries the whole record; child writes
-//! carry one pointer. [`commit`](ChampArena::commit) applies the four kinds
-//! in this fixed order — entries, `AdHash`-only node patches, full node
-//! patches, child pointers — recording which kind produced each write in
-//! [`CommandKind`] for the test suite alone.
+//! A plan is typed by what each write actually carries: entry writes name
+//! only a slot, since the value to place already waits in [`ChampArena`]'s
+//! entry buffer; node writes that would only change the `AdHash` field
+//! carry that field alone; every other node write carries the whole record;
+//! child writes carry one pointer. [`commit`](ChampArena::commit) applies
+//! the four kinds in this fixed order — entries, `AdHash`-only node
+//! patches, full node patches, child pointers — recording which kind
+//! produced each write in [`CommandKind`] for the test suite alone.
 
 use std::mem;
 

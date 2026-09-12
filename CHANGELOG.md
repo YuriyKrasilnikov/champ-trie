@@ -63,13 +63,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other two arenas already truncated.
 - A batch's write plan is typed by what each planned write actually
   carries — an entry's target slot, a node's `AdHash`-only fingerprint
-  patch, a full node record, or a child pointer — instead of one tagged
-  union sized for its largest kind, and the entry buffer that holds
-  entries about to be placed doubles as the buffer for the entries a
-  commit displaces, swapped in place instead of copied through a separate
-  buffer. A 64-key full-overlap overwrite batch retains under 34 bytes per
-  entry in its plan and entry buffers against 176 bytes under the old
-  union. `batch_extend` reserves the entry buffer and the entry targets
+  patch, a full node record, or a child pointer — and the entry buffer
+  that holds entries about to be placed doubles as the buffer for the
+  entries a commit displaces, swapped in place instead of copied through a
+  separate buffer. A 64-key full-overlap overwrite batch retains under 34
+  bytes per entry in its plan and entry buffers. `batch_extend` reserves
+  the entry buffer and the entry targets
   once, from the deduplicated batch size, instead of growing them one
   push at a time; a first 10 000-entry overwrite batch on a fresh map
   allocates within 40 events of a repeat of the same batch. A 1 000 000-key
