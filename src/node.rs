@@ -119,6 +119,34 @@ pub const fn with_disjoint_bit(bitmap: u32, bit: u32) -> u32 {
     result
 }
 
+/// Reorders `hash`'s fragments so that ascending numeric order matches the
+/// order [`fragment`] extracts and visits them in: the fragment used at
+/// `shift = 0` becomes the most significant bits of the result, the one used
+/// at `shift = BITS_PER_LEVEL` the next, and so on down to the deepest live
+/// level's four-bit fragment, which becomes the least significant.
+///
+/// Each fragment keeps its own bit order — only the fragments change places,
+/// as whole units — so a fragment's numeric value, and hence the ascending
+/// order of same-prefix entries by that fragment, is preserved exactly.
+/// Sorting entries by this key therefore groups them by their first-level
+/// fragment ascending, then within each group by their second-level fragment
+/// ascending, and so on to the last level, all from one ascending sort.
+#[inline]
+#[must_use]
+pub const fn trie_order_key(hash: u64) -> u64 {
+    let mut key = 0_u64;
+    let mut shift = 0_u32;
+    while shift < MAX_SHIFT {
+        let chunk = (hash >> shift) & 0x1F;
+        let dest = u64::BITS - BITS_PER_LEVEL - shift;
+        key |= chunk << dest;
+        shift += BITS_PER_LEVEL;
+    }
+    // The deepest live level's fragment is only four bits wide (64 - 60);
+    // shifting it into place needs no further masking.
+    key | (hash >> MAX_SHIFT)
+}
+
 /// Returns the next recursive CHAMP shift.
 ///
 /// Live inner nodes occur only at five-bit level boundaries `0..=60`; the

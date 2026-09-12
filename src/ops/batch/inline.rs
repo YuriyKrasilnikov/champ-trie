@@ -9,34 +9,39 @@ use crate::node::{self, Entry};
 use crate::ops::tree_builder::{self, PreparedEntry};
 use crate::store::ChampStore;
 
-use super::{InnerParts, MergeAccumulator, PendingInlineEntry, merge_node};
+use super::{InnerParts, MergeAccumulator, MergeCtx, PendingInlineEntry, merge_node};
 
 /// Adds a non-empty batch bucket at a previously unoccupied fragment.
 pub fn merge_empty_position<K, V, S>(
     store: &mut S,
-    merged: &mut MergeAccumulator<K, V>,
-    mut bucket: Vec<PreparedEntry<K, V>>,
+    merged: &mut MergeAccumulator,
+    ctx: &mut MergeCtx<K, V>,
+    count: usize,
     bit: u32,
     shift: u32,
 ) where
     S: ChampStore<K, V>,
 {
-    if bucket.len() == 1 {
-        let entry = bucket.pop().expect("single bucket entry");
+    debug_assert!(count > 0);
+    if count == 1 {
+        let entry = ctx
+            .iter
+            .next()
+            .expect("bucket count matches remaining entries");
         merged.adhash_delta = merged.adhash_delta.wrapping_add(entry.contribution);
         merged.added += 1;
         merged.data_map = node::with_disjoint_bit(merged.data_map, bit);
-        merged
+        ctx.level_mut(shift)
             .inline_entries
             .push(PendingInlineEntry::Owned(entry.into_entry()));
     } else {
-        let new_entry_count = bucket.len();
         store.tracer_mut().rebuild_subtree();
+        let bucket: Vec<PreparedEntry<K, V>> = ctx.iter.by_ref().take(count).collect();
         let child = tree_builder::build_prepared_node(store, bucket, node::next_shift(shift));
         merged.adhash_delta = merged.adhash_delta.wrapping_add(child.adhash);
-        merged.added += new_entry_count;
+        merged.added += count;
         merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
-        merged.children.push(child.node);
+        ctx.level_mut(shift).children.push(child.node);
     }
 }
 
@@ -44,8 +49,9 @@ pub fn merge_empty_position<K, V, S>(
 pub fn merge_inline_position<K, V, S>(
     store: &mut S,
     parts: InnerParts<K, V>,
-    merged: &mut MergeAccumulator<K, V>,
-    bucket: Vec<PreparedEntry<K, V>>,
+    merged: &mut MergeAccumulator,
+    ctx: &mut MergeCtx<K, V>,
+    count: usize,
     bit: u32,
     shift: u32,
 ) where
@@ -57,13 +63,15 @@ pub fn merge_inline_position<K, V, S>(
     let old_entry_idx = node::block_index(parts.data, pos);
     store.tracer_mut().read_entry();
     let old_contribution = store.get_entry(old_entry_idx).contribution;
-    let inline = merge_inline_bucket(store, old_entry_idx, bucket);
+    let inline = merge_inline_bucket(store, old_entry_idx, &mut ctx.iter, count);
     merged.adhash_delta = merged.adhash_delta.wrapping_add(inline.adhash_delta);
     merged.added += inline.added;
 
     if let Some(entry) = inline.inline_entry {
         merged.data_map = node::with_disjoint_bit(merged.data_map, bit);
-        merged.inline_entries.push(PendingInlineEntry::Owned(entry));
+        ctx.level_mut(shift)
+            .inline_entries
+            .push(PendingInlineEntry::Owned(entry));
     } else {
         let entries = inline.child_entries.expect("child entries");
         store.tracer_mut().rebuild_subtree();
@@ -73,7 +81,7 @@ pub fn merge_inline_position<K, V, S>(
             inline.adhash_delta
         );
         merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
-        merged.children.push(child.node);
+        ctx.level_mut(shift).children.push(child.node);
     }
 }
 
@@ -81,8 +89,9 @@ pub fn merge_inline_position<K, V, S>(
 pub fn merge_child_position<K, V, S>(
     store: &mut S,
     parts: InnerParts<K, V>,
-    merged: &mut MergeAccumulator<K, V>,
-    bucket: Vec<PreparedEntry<K, V>>,
+    merged: &mut MergeAccumulator,
+    ctx: &mut MergeCtx<K, V>,
+    count: usize,
     bit: u32,
     shift: u32,
 ) where
@@ -93,11 +102,11 @@ pub fn merge_child_position<K, V, S>(
     let pos = node::index(parts.node_map, bit);
     let old_child = *store.get_child(node::block_index(parts.children, pos));
     store.tracer_mut().read_child();
-    let outcome = merge_node(store, old_child, bucket, node::next_shift(shift));
+    let outcome = merge_node(store, old_child, ctx, node::next_shift(shift), count);
     merged.adhash_delta = merged.adhash_delta.wrapping_add(outcome.adhash_delta);
     merged.added += outcome.added;
     merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
-    merged.children.push(outcome.node);
+    ctx.level_mut(shift).children.push(outcome.node);
 }
 
 /// Outcome of merging a batch bucket against one existing inline entry.
@@ -108,13 +117,15 @@ struct InlineMerge<K, V> {
     adhash_delta: u64,
 }
 
-/// Merges `bucket` against the single inline entry at `old_entry_idx`: a
-/// bucket that only overwrites it keeps it inline, otherwise it becomes the
-/// first entry of a fresh subtree alongside the incoming keys.
+/// Merges `count` entries taken from the front of `iter` against the single
+/// inline entry at `old_entry_idx`: a bucket that only overwrites it keeps it
+/// inline, otherwise it becomes the first entry of a fresh subtree alongside
+/// the incoming keys.
 fn merge_inline_bucket<K, V, S>(
     store: &mut S,
     old_entry_idx: Idx<Entry<K, V>>,
-    bucket: Vec<PreparedEntry<K, V>>,
+    iter: &mut std::vec::IntoIter<PreparedEntry<K, V>>,
+    count: usize,
 ) -> InlineMerge<K, V>
 where
     K: Eq + Clone,
@@ -125,7 +136,8 @@ where
     let mut overwrite = None;
     let mut new_entries = Vec::new();
 
-    for entry in bucket {
+    for _ in 0..count {
+        let entry = iter.next().expect("bucket count matches remaining entries");
         let route_hash_matches = store.get_entry(old_entry_idx).route_hash == entry.route_hash;
         let matches_old = route_hash_matches && {
             store.tracer_mut().compare_key();

@@ -172,9 +172,10 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     {
         // Hashing and duplicate-key collapsing (`bulk::prepare_entries` /
         // `batch::collect_batch`) touch only the input iterator and plain
-        // `Vec`/`HashMap` scratch space, never the arena, so a panic there
-        // has nothing to unwind. Only the construction/merge step that
-        // follows allocates and needs `rollback_allocations_on_unwind`.
+        // scratch space (a `Vec`, plus a `HashMap` for a first build), never
+        // the arena, so a panic there has nothing to unwind. Only the
+        // construction/merge step that follows allocates and needs
+        // `rollback_allocations_on_unwind`.
         self.store.assert_usable();
         let Some(old_root) = self.root else {
             let prepared = bulk::prepare_entries(&mut self.store, iter);
@@ -204,11 +205,14 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         if entries.is_empty() {
             return;
         }
-        self.store.reserve_plan(entries.len());
+        let count = entries.len();
+        self.store.reserve_plan(count);
         self.store.begin_operation();
+        let mut ctx = batch::MergeCtx::new(entries);
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
-            batch::merge_node(store, old_root, entries, 0)
+            batch::merge_node(store, old_root, &mut ctx, 0, count)
         });
+        drop(ctx);
         self.store.commit();
 
         self.root = Some(outcome.node);

@@ -1,13 +1,15 @@
 //! `batch_extend` reserves its entry buffers once, from the deduplicated
-//! batch size, instead of growing them one push at a time.
+//! batch size, instead of growing them one push at a time, and a warmed
+//! batch that only overwrites existing keys allocates a bounded, small
+//! number of times regardless of how many nodes it visits.
 //!
 //! This lives outside `src/` for the same reason as
 //! `warmed_overwrite_allocation.rs`: counting allocations needs a
 //! `#[global_allocator]`, which needs `unsafe impl GlobalAlloc`, forbidden
-//! under `src/`. Unlike that file's single-key witness, a batch's own
-//! per-node scratch allocates on every call regardless of warming, so this
-//! file measures the one-time cost the entry buffers add on a cold start
-//! instead of an absolute allocation count.
+//! under `src/`. Both witnesses share one `#[test]` function and its one
+//! pair of `batch_extend` calls — a second, concurrently scheduled test in
+//! this file would allocate on its own thread and corrupt the shared
+//! allocation counter mid-measurement.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -74,5 +76,15 @@ fn a_first_batch_costs_close_to_no_more_than_a_repeat() {
         "the first of two identical 10 000-entry batches performed {cold_start_tax} \
          more allocation events than the repeat, more than the pre-registered bound \
          (first={first}, repeat={repeat})"
+    );
+
+    // The repeat call is a warmed 10 000-entry overwrite batch: every key
+    // already exists, so grouping the input and rebuilding each touched node
+    // in place should not scale allocation events with how many nodes the
+    // batch happens to visit.
+    assert!(
+        repeat <= 200,
+        "a warmed 10 000-entry overwrite batch performed {repeat} allocation \
+         events, more than the pre-registered bound of 200"
     );
 }
