@@ -241,9 +241,11 @@ impl<K, V> ChampMap<K, V> {
     ///
     /// # Panics
     ///
-    /// Only a destructor of a discarded key or value can panic, after
-    /// validation succeeded and the checkpoint state was published; see
-    /// [`rollback`](Self::rollback).
+    /// An internal failure before the entries arena's boundary is committed
+    /// leaves the storage unusable: every later read or write refuses
+    /// instead of touching it, the same outcome as an interrupted write.
+    /// After that boundary is committed, only a destructor of a discarded
+    /// key or value can panic; see [`rollback`](Self::rollback).
     pub fn try_rollback(&mut self, cp: ChampCheckpoint<K, V>) -> Result<(), ChampCheckpointError> {
         // On the error path `cp` is dropped here, which releases its
         // registration: a rejected handle stops counting as live.

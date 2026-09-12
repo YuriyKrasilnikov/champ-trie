@@ -35,10 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still leaves the map exactly as it was. An internal panic between the
   first structural write and the publication of the new root, length and
   fingerprint leaves the storage unusable, and every later operation that
-  reads or changes it — lookups, iteration, the memory report,
-  checkpoints, rollbacks, rebuilds and mutations — panics instead of
-  touching it. The same holds for a rollback interrupted before the
-  entries arena is truncated.
+  reads or changes it — lookups, the indexing operator, iteration,
+  `Extend::extend`, the memory report, checkpoints, rollbacks, rebuilds
+  and mutations — panics instead of touching it. The same holds for a
+  rollback interrupted before the entries arena is truncated.
 - `checkpoint` registers its handle with the map and is O(1) amortized: the
   registry keeps one record per checkpoint in creation order; the newest
   held, undiscarded one bounds the slots mutations may write in place, a
