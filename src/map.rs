@@ -454,6 +454,7 @@ impl<K, V> fmt::Debug for ChampMap<K, V> {
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> Extend<(K, V)> for ChampMap<K, V> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
+        self.store.assert_usable();
         let mut iter = iter.into_iter();
         let Some(first) = iter.next() else {
             return;
