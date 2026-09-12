@@ -58,8 +58,39 @@ fn assert_consistent(map: &ChampMap<u64, u64>, report: MemoryReport) {
     assert_eq!(report.live_bytes(), report.live.bytes(report.slot_bytes));
     assert_eq!(
         report.capacity_bytes(),
-        report.capacity.bytes(report.slot_bytes)
+        report.capacity.bytes(report.slot_bytes) + report.scratch.scratch_bytes()
     );
+}
+
+#[test]
+fn scratch_item_bytes_match_the_real_element_types() {
+    let mut map = ChampMap::new();
+    for k in 0..64u64 {
+        map.insert(k, k);
+    }
+    map.insert(0, 1);
+    let scratch = map.memory_report().scratch;
+    assert_eq!(
+        scratch.entry_buffer.item_bytes,
+        size_of::<Entry<u64, u64>>()
+    );
+    assert_eq!(
+        scratch.entry_targets.item_bytes,
+        size_of::<Idx<Entry<u64, u64>>>()
+    );
+    assert_eq!(
+        scratch.fingerprint_patches.item_bytes,
+        size_of::<(Idx<Node<u64, u64>>, u64)>()
+    );
+    assert_eq!(
+        scratch.node_patches.item_bytes,
+        size_of::<(Idx<Node<u64, u64>>, Node<u64, u64>)>()
+    );
+    assert_eq!(
+        scratch.child_patches.item_bytes,
+        size_of::<(Idx<Idx<Node<u64, u64>>>, Idx<Node<u64, u64>>)>()
+    );
+    assert_eq!(scratch.distinct_scratch.item_bytes, size_of::<usize>());
 }
 
 #[test]

@@ -116,7 +116,12 @@ fn typed_plan_retains_far_fewer_bytes_per_entry_than_one_tagged_union() {
     let mut map = naive_map(&base);
     let batch_len = batch.len();
     map.batch_extend(batch);
-    let per_entry = map.plan_capacity_bytes() / batch_len;
+    let scratch = map.memory_report().scratch;
+    let plan_bytes = scratch.entry_targets.bytes()
+        + scratch.fingerprint_patches.bytes()
+        + scratch.node_patches.bytes()
+        + scratch.child_patches.bytes();
+    let per_entry = plan_bytes / batch_len;
     assert!(
         per_entry < 60,
         "typed plan should retain well under the old union's 176 B/entry, got {per_entry} B/entry"

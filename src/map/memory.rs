@@ -90,6 +90,7 @@ impl<K, V> ChampMap<K, V> {
                     }
                 },
             ),
+            scratch: self.store.scratch_counts(),
         }
     }
 }

@@ -7,6 +7,10 @@ fn overwrite_batch(n: u64) -> Vec<(u64, u64)> {
     (0..n).map(|k| (k, k + 1)).collect()
 }
 
+fn scratch_bytes(map: &ChampMap<u64, u64>) -> usize {
+    map.memory_report().scratch.scratch_bytes()
+}
+
 #[test]
 fn the_default_policy_keeps_a_one_mebibyte_ceiling() {
     let policy = MemoryPolicy::default();
@@ -15,15 +19,21 @@ fn the_default_policy_keeps_a_one_mebibyte_ceiling() {
 }
 
 #[test]
+fn a_fresh_map_reports_zero_scratch() {
+    let map: ChampMap<u64, u64> = ChampMap::new();
+    assert_eq!(scratch_bytes(&map), 0);
+}
+
+#[test]
 fn a_large_batch_settles_at_or_under_the_default_ceiling() {
     let keys: Vec<(u64, u64)> = (0..100_000_u64).map(|k| (k, k)).collect();
     let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys);
     map.batch_extend(overwrite_batch(100_000));
+    let policy = map.memory_policy().retained_scratch_bytes;
     assert!(
-        map.scratch_capacity_bytes() <= map.memory_policy().retained_scratch_bytes,
-        "scratch bytes {} exceed the default policy {}",
-        map.scratch_capacity_bytes(),
-        map.memory_policy().retained_scratch_bytes
+        scratch_bytes(&map) <= policy,
+        "scratch bytes {} exceed the default policy {policy}",
+        scratch_bytes(&map)
     );
 }
 
@@ -34,13 +44,14 @@ fn usize_max_retention_keeps_the_batch_peak() {
         ChampMap::with_policy(MemoryPolicy::new().with_retained_scratch_bytes(usize::MAX));
     map.extend(keys);
     map.batch_extend(overwrite_batch(100_000));
-    let peak = map.scratch_capacity_bytes();
+    let peak = scratch_bytes(&map);
     assert!(peak > 0, "a 100 000-entry batch should retain some scratch");
 
     // A further no-op-shaped operation does not shrink what usize::MAX
-    // never asked to release.
+    // never asked to release, and the report's scratch bytes match the
+    // measured capacities exactly.
     map.batch_extend(overwrite_batch(100_000));
-    assert_eq!(map.scratch_capacity_bytes(), peak);
+    assert_eq!(scratch_bytes(&map), peak);
 }
 
 #[test]
@@ -48,20 +59,20 @@ fn zero_retention_frees_every_scratch_buffer_after_every_operation() {
     let mut map: ChampMap<u64, u64> =
         ChampMap::with_policy(MemoryPolicy::new().with_retained_scratch_bytes(0));
     map.insert(1, 10);
-    assert_eq!(map.scratch_capacity_bytes(), 0);
+    assert_eq!(scratch_bytes(&map), 0);
     map.insert(1, 11);
-    assert_eq!(map.scratch_capacity_bytes(), 0);
+    assert_eq!(scratch_bytes(&map), 0);
 
     let keys: Vec<(u64, u64)> = (0..1_000_u64).map(|k| (k, k)).collect();
     map.extend(keys);
-    assert_eq!(map.scratch_capacity_bytes(), 0);
+    assert_eq!(scratch_bytes(&map), 0);
     map.batch_extend(overwrite_batch(1_000));
-    assert_eq!(map.scratch_capacity_bytes(), 0);
+    assert_eq!(scratch_bytes(&map), 0);
 
     let held = map.checkpoint();
     map.insert(2_000, 1);
     map.rollback(held);
-    assert_eq!(map.scratch_capacity_bytes(), 0);
+    assert_eq!(scratch_bytes(&map), 0);
 }
 
 #[test]
@@ -72,7 +83,7 @@ fn set_memory_policy_takes_effect_on_the_next_mutation() {
     assert_eq!(map.memory_policy().retained_scratch_bytes, 0);
 
     map.insert(1, 10);
-    assert_eq!(map.scratch_capacity_bytes(), 0);
+    assert_eq!(scratch_bytes(&map), 0);
 }
 
 #[test]

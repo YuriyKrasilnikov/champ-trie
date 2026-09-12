@@ -278,15 +278,6 @@ impl<K, V> ChampArena<K, V> {
     pub const fn front(&self) -> ArenaCounts {
         self.front
     }
-
-    /// Bytes retained by the plan's four typed buffers' backing storage.
-    #[cfg(test)]
-    pub const fn plan_capacity_bytes(&self) -> usize {
-        self.entry_targets.capacity() * std::mem::size_of::<Idx<Entry<K, V>>>()
-            + self.fingerprint_patches.capacity() * std::mem::size_of::<FingerprintPatch<K, V>>()
-            + self.node_patches.capacity() * std::mem::size_of::<NodePatch<K, V>>()
-            + self.child_patches.capacity() * std::mem::size_of::<ChildPatch<K, V>>()
-    }
 }
 
 impl<K, V> Default for ChampArena<K, V> {

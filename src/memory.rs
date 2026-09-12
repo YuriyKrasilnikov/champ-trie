@@ -29,6 +29,54 @@ impl ArenaCounts {
     }
 }
 
+/// Capacity and per-item byte size of one retained scratch buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferCounts {
+    /// Items the buffer can hold before its backing storage grows.
+    pub capacity: usize,
+    /// Bytes one item occupies.
+    pub item_bytes: usize,
+}
+
+impl BufferCounts {
+    /// Bytes reserved by this buffer's backing storage.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        self.capacity * self.item_bytes
+    }
+}
+
+/// Capacity of every scratch buffer a map's memory policy governs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScratchCounts {
+    /// Entries a running operation's entry commands will place, or that an
+    /// earlier commit displaced and no drop has reached yet.
+    pub entry_buffer: BufferCounts,
+    /// Targets of planned entry writes.
+    pub entry_targets: BufferCounts,
+    /// Planned node writes that change only the `AdHash` field.
+    pub fingerprint_patches: BufferCounts,
+    /// Planned node writes that replace the whole record.
+    pub node_patches: BufferCounts,
+    /// Planned child-pointer writes.
+    pub child_patches: BufferCounts,
+    /// Scratch for the plan's distinctness checks.
+    pub distinct_scratch: BufferCounts,
+}
+
+impl ScratchCounts {
+    /// Bytes reserved by every scratch buffer's backing storage.
+    #[must_use]
+    pub const fn scratch_bytes(self) -> usize {
+        self.entry_buffer.bytes()
+            + self.entry_targets.bytes()
+            + self.fingerprint_patches.bytes()
+            + self.node_patches.bytes()
+            + self.child_patches.bytes()
+            + self.distinct_scratch.bytes()
+    }
+}
+
 /// Checkpoint records a map keeps for the handles it has issued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CheckpointCounts {
@@ -62,6 +110,8 @@ pub struct MemoryReport {
     pub slot_bytes: ArenaCounts,
     /// Records kept for checkpoint handles.
     pub checkpoints: CheckpointCounts,
+    /// Capacity of the scratch buffers the memory policy governs.
+    pub scratch: ScratchCounts,
 }
 
 impl MemoryReport {
@@ -83,9 +133,10 @@ impl MemoryReport {
         self.live.bytes(self.slot_bytes)
     }
 
-    /// Bytes reserved by the arenas' backing storage.
+    /// Bytes reserved by the arenas' and the scratch buffers' backing
+    /// storage.
     #[must_use]
     pub const fn capacity_bytes(self) -> usize {
-        self.capacity.bytes(self.slot_bytes)
+        self.capacity.bytes(self.slot_bytes) + self.scratch.scratch_bytes()
     }
 }

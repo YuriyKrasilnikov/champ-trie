@@ -14,6 +14,7 @@ use std::mem;
 
 use safe_bump::Idx;
 
+use crate::memory::{BufferCounts, ScratchCounts};
 use crate::node::{Entry, Node};
 
 #[cfg(test)]
@@ -154,22 +155,42 @@ impl<K, V> ChampArena<K, V> {
         self.child_patches.clear();
     }
 
-    /// Total capacity, in bytes, of the plan's four typed buffers, the
-    /// entry buffer and the distinctness scratch.
-    pub(crate) const fn scratch_capacity_bytes(&self) -> usize {
-        self.entry_targets.capacity() * mem::size_of::<Idx<Entry<K, V>>>()
-            + self.fingerprint_patches.capacity() * mem::size_of::<FingerprintPatch<K, V>>()
-            + self.node_patches.capacity() * mem::size_of::<NodePatch<K, V>>()
-            + self.child_patches.capacity() * mem::size_of::<ChildPatch<K, V>>()
-            + self.entry_buffer.capacity() * mem::size_of::<Entry<K, V>>()
-            + self.distinct_scratch.capacity() * mem::size_of::<usize>()
+    /// Capacity and per-item byte size of the plan's four typed buffers,
+    /// the entry buffer and the distinctness scratch.
+    pub(crate) const fn scratch_counts(&self) -> ScratchCounts {
+        ScratchCounts {
+            entry_buffer: BufferCounts {
+                capacity: self.entry_buffer.capacity(),
+                item_bytes: mem::size_of::<Entry<K, V>>(),
+            },
+            entry_targets: BufferCounts {
+                capacity: self.entry_targets.capacity(),
+                item_bytes: mem::size_of::<Idx<Entry<K, V>>>(),
+            },
+            fingerprint_patches: BufferCounts {
+                capacity: self.fingerprint_patches.capacity(),
+                item_bytes: mem::size_of::<FingerprintPatch<K, V>>(),
+            },
+            node_patches: BufferCounts {
+                capacity: self.node_patches.capacity(),
+                item_bytes: mem::size_of::<NodePatch<K, V>>(),
+            },
+            child_patches: BufferCounts {
+                capacity: self.child_patches.capacity(),
+                item_bytes: mem::size_of::<ChildPatch<K, V>>(),
+            },
+            distinct_scratch: BufferCounts {
+                capacity: self.distinct_scratch.capacity(),
+                item_bytes: mem::size_of::<usize>(),
+            },
+        }
     }
 
     /// Drops every scratch buffer's allocation when their combined capacity
     /// exceeds the memory policy's retained-scratch ceiling, one full reset
     /// rather than a partial shrink of each.
     pub fn enforce_scratch_retention(&mut self) {
-        if self.scratch_capacity_bytes() > self.policy.retained_scratch_bytes {
+        if self.scratch_counts().scratch_bytes() > self.policy.retained_scratch_bytes {
             self.entry_targets = Vec::new();
             self.fingerprint_patches = Vec::new();
             self.node_patches = Vec::new();
