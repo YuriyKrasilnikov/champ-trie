@@ -133,6 +133,11 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         }
     }
 
+    fn reserve_plan(&mut self, entries: usize) {
+        self.entry_targets.reserve(entries);
+        self.entry_buffer.reserve(entries);
+    }
+
     fn discard_plan(&mut self) {
         // The entry buffer's tail, one per `entry_targets` slot, holds this
         // operation's own prepared entries; truncating to its length before

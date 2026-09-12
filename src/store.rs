@@ -92,6 +92,11 @@ pub trait ChampStore<K, V> {
     fn patch_entry(&mut self, idx: Idx<Entry<K, V>>, entry: Entry<K, V>)
     -> Result<(), Entry<K, V>>;
 
+    /// Reserves room for `entries` more planned entry writes, so preparing
+    /// them cannot reallocate the plan's entry buffers one growth step at a
+    /// time.
+    fn reserve_plan(&mut self, entries: usize);
+
     /// Drops every planned write of an operation that will not commit.
     fn discard_plan(&mut self);
 

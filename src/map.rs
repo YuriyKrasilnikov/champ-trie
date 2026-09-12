@@ -203,6 +203,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         if entries.is_empty() {
             return;
         }
+        self.store.reserve_plan(entries.len());
         self.store.begin_operation();
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
             batch::merge_node(store, old_root, entries, 0)
@@ -273,6 +274,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         // user `Hash` here has nothing to roll back; only grafting the
         // entry into the tree below can leave orphaned allocations behind.
         self.store.assert_usable();
+        self.store.reserve_plan(1);
         let entry = prepare_entry(&mut self.store, key, value);
         self.store.begin_operation();
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
@@ -303,6 +305,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     /// the key was not present.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.store.assert_usable();
+        self.store.reserve_plan(1);
         let root = self.root?;
         self.store.tracer_mut().hash_key();
         let route_hash = adhash::route_hash(key);
