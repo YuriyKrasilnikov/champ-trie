@@ -67,10 +67,11 @@ pub struct ChampArena<K, V> {
     /// Planned child-pointer writes.
     child_patches: Vec<ChildPatch<K, V>>,
     /// Reused scratch buffer for [`check_plan`](ChampArena::check_plan)'s
-    /// distinctness scan: filled with one arena's touched slots, sorted,
-    /// checked for adjacent duplicates and cleared, so a plan of
-    /// already-touched slots checks without allocating. Capacity is bounded
-    /// by the plan length and never shrunk.
+    /// node and child distinctness scans: filled with one arena's touched
+    /// slots, sorted, checked for adjacent duplicates and cleared, so a plan
+    /// of already-touched slots checks without allocating. Entry targets are
+    /// checked directly, without this buffer (see `check_plan`). Capacity is
+    /// bounded by the plan length and never shrunk.
     distinct_scratch: Vec<usize>,
     /// The entry buffer, in two segments: entries an earlier commit
     /// displaced and [`drop_displaced`](Self::drop_displaced) has not yet

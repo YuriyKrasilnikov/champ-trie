@@ -27,10 +27,16 @@ impl<K, V> ChampArena<K, V> {
     /// entry command has its prepared entry. A failure here is an internal
     /// error found before the window opens, so it leaves the storage intact.
     ///
-    /// Distinctness is checked by one reused buffer, sorted and scanned for
-    /// adjacent duplicates, one arena at a time: the node arena's scan
+    /// Node and child distinctness are each checked by one reused buffer,
+    /// sorted and scanned for adjacent duplicates: the node arena's scan
     /// covers the `AdHash`-only and full-record patches together, since both
-    /// write into it, then the child and entry arenas get their own scan.
+    /// write into it, then the child arena gets its own scan. Entry targets
+    /// are checked without that buffer: every target this operation's plan
+    /// names for one block is produced in ascending slot order as that
+    /// block is built (see [`champ_store`](super::champ_store) and
+    /// [`blocks`](crate::ops::blocks)), so scanning adjacent pairs in the
+    /// order the plan already holds them in catches a repeated slot without
+    /// sorting a copy of up to one entry per planned write.
     pub(super) fn check_plan(&mut self) {
         for &idx in &self.entry_targets {
             assert!(
@@ -41,6 +47,12 @@ impl<K, V> ChampArena<K, V> {
         assert!(
             self.entry_targets.len() <= self.entry_buffer.len(),
             "every entry command has a prepared entry"
+        );
+        assert!(
+            self.entry_targets
+                .windows(2)
+                .all(|pair| pair[0].slot() != pair[1].slot()),
+            "planned entry writes must name distinct slots"
         );
 
         for &(idx, _) in &self.fingerprint_patches {
@@ -83,14 +95,6 @@ impl<K, V> ChampArena<K, V> {
         assert_distinct_scratch(
             &mut self.distinct_scratch,
             "planned child writes must name distinct slots",
-        );
-
-        for &idx in &self.entry_targets {
-            self.distinct_scratch.push(idx.slot());
-        }
-        assert_distinct_scratch(
-            &mut self.distinct_scratch,
-            "planned entry writes must name distinct slots",
         );
     }
 

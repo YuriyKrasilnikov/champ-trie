@@ -60,7 +60,7 @@ pub struct ScratchCounts {
     pub node_patches: BufferCounts,
     /// Planned child-pointer writes.
     pub child_patches: BufferCounts,
-    /// Scratch for the plan's distinctness checks.
+    /// Scratch for the plan's node and child distinctness checks.
     pub distinct_scratch: BufferCounts,
 }
 
