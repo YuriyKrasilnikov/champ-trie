@@ -324,7 +324,12 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
                 RemoveOutcome::Removed {
                     adhash_delta,
                     removed_value,
-                } => Some((None, adhash_delta, removed_value)),
+                } => {
+                    // The old root never reached `patch_node`: every node
+                    // and block below it is unreachable now.
+                    store.mark_dead_subtree(root);
+                    Some((None, adhash_delta, removed_value))
+                }
                 RemoveOutcome::Promoted {
                     entry_idx,
                     contribution,
@@ -333,7 +338,9 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
                 } => {
                     // The whole tree collapsed to one survivor; only the
                     // root may hold a single-entry node, so it is
-                    // materialized here.
+                    // materialized here. The old root, survivor included,
+                    // never reached `patch_node` either.
+                    store.mark_dead_subtree(root);
                     let node = promote_root(store, entry_idx, contribution);
                     Some((Some(node), adhash_delta, removed_value))
                 }

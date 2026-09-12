@@ -92,8 +92,9 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn patch_node(&mut self, idx: Idx<Node<K, V>>, node: Node<K, V>) -> Idx<Node<K, V>> {
+        let old = *self.nodes.get(idx);
+        self.record_block_deaths(&old, &node);
         if idx.slot() >= self.front.nodes {
-            let old = *self.nodes.get(idx);
             if same_shape(&old, &node) {
                 self.fingerprint_patches.push((idx, node.adhash()));
             } else {
@@ -101,9 +102,15 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             }
             idx
         } else {
+            self.dying_nodes.push(idx);
+            self.tracer.retain_dead_node();
             self.tracer.copy_node();
             self.alloc_node(node)
         }
+    }
+
+    fn mark_dead_subtree(&mut self, root: Idx<Node<K, V>>) {
+        self.mark_subtree_dead(root);
     }
 
     fn patch_child(
@@ -149,6 +156,9 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.fingerprint_patches.clear();
         self.node_patches.clear();
         self.child_patches.clear();
+        self.dying_nodes.clear();
+        self.dying_entries.clear();
+        self.dying_children.clear();
     }
 
     fn checkpoint(&self) -> StoreCheckpoint<K, V> {

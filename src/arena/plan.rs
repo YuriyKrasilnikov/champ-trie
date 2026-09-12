@@ -153,6 +153,8 @@ impl<K, V> ChampArena<K, V> {
         }
         self.child_patches = child_patches;
         self.child_patches.clear();
+
+        self.commit_dying();
     }
 
     /// Capacity and per-item byte size of the plan's four typed buffers,

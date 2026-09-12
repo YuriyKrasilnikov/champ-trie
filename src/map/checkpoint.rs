@@ -262,10 +262,14 @@ impl<K, V> ChampMap<K, V> {
         // because only their destructors run user code, and a panic there
         // is the documented boundary, not a broken storage.
         self.store.begin_write();
+        let target_seq = cp.registration.seq();
         // Discard the checkpoints the truncation below will cut and lower
         // the front before any arena changes: from here on nothing names
         // the storage beyond the target, whatever the truncation gets to.
         cp.registration.prune_beyond();
+        // A block that died after this checkpoint but was never reused is
+        // live again in the version it restores.
+        self.store.discard_dead_after_rollback(target_seq);
         let (store, root, size, adhash) = (cp.store, cp.root, cp.size, cp.adhash);
         drop(cp);
 

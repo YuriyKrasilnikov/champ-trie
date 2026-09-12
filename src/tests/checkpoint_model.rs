@@ -105,6 +105,23 @@ fn check_agreement(
     );
     let report = map.memory_report();
     assert_eq!(report.live.entries, map.len());
+    let (nodes, entries, children) = map.arena_len();
+    let reusable = map.reusable();
+    assert_eq!(
+        nodes - reusable.nodes,
+        report.live.nodes,
+        "allocated - reusable == live (nodes)"
+    );
+    assert_eq!(
+        entries - reusable.entries,
+        report.live.entries,
+        "allocated - reusable == live (entries)"
+    );
+    assert_eq!(
+        children - reusable.children,
+        report.live.children,
+        "allocated - reusable == live (children)"
+    );
     assert_eq!(
         map.tracer().user_code_in_write,
         0,

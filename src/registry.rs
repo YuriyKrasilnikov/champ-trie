@@ -67,6 +67,11 @@ impl Registration {
         self.ticket
     }
 
+    /// Sequence number this checkpoint was registered with.
+    pub const fn seq(&self) -> u64 {
+        self.ticket.seq
+    }
+
     /// Whether this registration belongs to `registry` and is still held
     /// there and not discarded.
     pub fn is_held_by(&self, registry: &Arc<Registry>) -> bool {
@@ -287,6 +292,13 @@ impl Registry {
     /// front, never understates it.
     pub fn front(&self) -> ArenaCounts {
         self.front.load()
+    }
+
+    /// The registry's next sequence number: no checkpoint issued so far
+    /// carries it, and it is the one the next registered checkpoint
+    /// receives. O(1).
+    pub fn next_seq(&self) -> u64 {
+        self.locked(|slots| slots.next_seq)
     }
 
     /// Number of record slots, free ones included.

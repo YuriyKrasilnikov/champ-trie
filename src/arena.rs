@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use safe_bump::{Arena, Idx};
+use safe_bump::{Arena, Block, Idx};
 
 use crate::ArenaCounts;
 use crate::node::{Entry, Node};
@@ -23,8 +23,11 @@ use crate::policy::MemoryPolicy;
 use crate::registry::Registry;
 use crate::store::StoreCheckpoint;
 
+use reuse::ReuseState;
+
 mod champ_store;
 mod plan;
+mod reuse;
 
 /// One planned `AdHash`-only node patch: target slot and new fingerprint.
 type FingerprintPatch<K, V> = (Idx<Node<K, V>>, u64);
@@ -73,6 +76,19 @@ pub struct ChampArena<K, V> {
     /// target slot, turning the same segment into the entries that slot
     /// held before, awaiting their own drop.
     entry_buffer: Vec<Entry<K, V>>,
+    /// Node records the running operation's plan has found unreachable,
+    /// pending the arenas' dead lists at commit.
+    dying_nodes: Vec<Idx<Node<K, V>>>,
+    /// Entry blocks the running operation's plan has found unreachable.
+    dying_entries: Vec<Block<Entry<K, V>>>,
+    /// Child blocks the running operation's plan has found unreachable.
+    dying_children: Vec<Block<Idx<Node<K, V>>>>,
+    /// Node slots available for reuse below the front.
+    reuse_nodes: ReuseState<Idx<Node<K, V>>>,
+    /// Entry blocks available for reuse below the front.
+    reuse_entries: ReuseState<Block<Entry<K, V>>>,
+    /// Child blocks available for reuse below the front.
+    reuse_children: ReuseState<Block<Idx<Node<K, V>>>>,
     /// A value prepared for the caller, kept here across the write window so
     /// that an internal failure inside it cannot drop the value while
     /// unwinding.
@@ -137,6 +153,12 @@ impl<K, V> ChampArena<K, V> {
             child_patches: Vec::new(),
             distinct_scratch: Vec::new(),
             entry_buffer: Vec::new(),
+            dying_nodes: Vec::new(),
+            dying_entries: Vec::new(),
+            dying_children: Vec::new(),
+            reuse_nodes: ReuseState::new(),
+            reuse_entries: ReuseState::new(),
+            reuse_children: ReuseState::new(),
             parked: None,
             window: WriteWindow::Closed,
             policy: MemoryPolicy::new(),
@@ -277,6 +299,17 @@ impl<K, V> ChampArena<K, V> {
     #[cfg(test)]
     pub const fn front(&self) -> ArenaCounts {
         self.front
+    }
+
+    /// Slots each arena holds dead or free: allocated, but no longer
+    /// reachable from the live trie.
+    #[cfg(test)]
+    pub fn reusable(&self) -> ArenaCounts {
+        ArenaCounts {
+            nodes: self.reuse_nodes.reusable_slots(&self.nodes),
+            entries: self.reuse_entries.reusable_slots(&self.entries),
+            children: self.reuse_children.reusable_slots(&self.children),
+        }
     }
 }
 

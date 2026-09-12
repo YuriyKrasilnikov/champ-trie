@@ -100,6 +100,12 @@ pub trait ChampStore<K, V> {
     /// Drops every planned write of an operation that will not commit.
     fn discard_plan(&mut self);
 
+    /// Marks every node and block of the subtree rooted at `root`
+    /// unreachable from the live trie. For a removal whose whole path
+    /// collapses or empties without ever calling [`patch_node`](Self::patch_node)
+    /// on the old root.
+    fn mark_dead_subtree(&mut self, root: Idx<Node<K, V>>);
+
     /// Saves the current state of all three arenas.
     fn checkpoint(&self) -> StoreCheckpoint<K, V>;
 

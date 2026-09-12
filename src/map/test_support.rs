@@ -28,6 +28,12 @@ impl<K, V> ChampMap<K, V> {
         self.store.displaced_len()
     }
 
+    /// Returns, per arena, the slots held dead or free: allocated, but no
+    /// longer reachable from the live trie.
+    pub(crate) fn reusable(&self) -> crate::ArenaCounts {
+        self.store.reusable()
+    }
+
     /// Returns the kinds of commands applied so far in the write window this
     /// map's storage currently has open, in application order.
     pub(crate) fn applied(&self) -> &[CommandKind] {

@@ -48,7 +48,10 @@ fn non_empty_batch_trace_has_cow_bounds() {
     assert_eq!(delta.update_root, 1);
     assert_eq!(delta.update_adhash, 1);
     assert_eq!(delta.retain_dead_node, 0);
-    assert_eq!(delta.retain_dead_entry, 0);
+    assert_eq!(
+        delta.retain_dead_entry, 1,
+        "the root's inline entries grow, replacing its one data block"
+    );
     assert_eq!(delta.retain_dead_child, 0);
 }
 
