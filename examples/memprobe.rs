@@ -1,26 +1,27 @@
 //! Memory footprint of one map under a few workloads.
 //!
-//! Every workload is measured in windows: `baseline` before the map exists,
-//! `built` after the workload built it, `worked` after the workload's
-//! operations, and `torn_down` after the map was dropped. Each window reports
-//! the allocator's cumulative requests and its live bytes, counted by a
-//! wrapper around the system allocator, the map's own `memory_report`, and
-//! the process high-water mark from `/proc/self/status` at that moment. The
-//! kernel updates this mark lazily, so the value read at a window is the
-//! mark as reported at that moment — a lower bound on the process's true
-//! peak, not an exact per-window reading of it — and can even come back
-//! lower than an earlier window's reading.
+//! Every workload is measured in named windows, `baseline` (before the map
+//! exists) and `torn_down` (after it was dropped) always among them. Each
+//! window reports the allocator's cumulative requests and its live bytes,
+//! counted by a wrapper around the system allocator, the map's own
+//! `memory_report`, and the process high-water mark from `/proc/self/status`
+//! at that moment. The kernel updates this mark lazily, so the value read at
+//! a window is the mark as reported at that moment — a lower bound on the
+//! process's true peak, not an exact per-window reading of it — and can even
+//! come back lower than an earlier window's reading.
 //!
 //! ```text
 //! cargo run --release --example memprobe -- growth 1000000
 //! cargo run --release --example memprobe -- every1000 1000000
+//! cargo run --release --example memprobe -- overlap 1000000
+//! cargo run --release --example memprobe -- overlap_max 1000000
 //! ```
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use champ_trie::{ChampCheckpoint, ChampMap, MemoryReport};
+use champ_trie::{ChampCheckpoint, ChampMap, MemoryPolicy, MemoryReport};
 
 struct Counting;
 
@@ -99,7 +100,8 @@ fn report_json(r: MemoryReport) -> String {
     format!(
         "{{\"allocated\":[{},{},{}],\"live\":[{},{},{}],\"capacity\":[{},{},{}],\
          \"slot_bytes\":[{},{},{}],\"allocated_bytes\":{},\"live_bytes\":{},\
-         \"checkpoints_held\":{},\"checkpoint_records\":{},\"checkpoint_record_bytes\":{}}}",
+         \"capacity_bytes\":{},\"checkpoints_held\":{},\"checkpoint_records\":{},\
+         \"checkpoint_record_bytes\":{},\"scratch_bytes\":{}}}",
         r.allocated.nodes,
         r.allocated.entries,
         r.allocated.children,
@@ -114,9 +116,11 @@ fn report_json(r: MemoryReport) -> String {
         r.slot_bytes.children,
         r.allocated_bytes(),
         r.live_bytes(),
+        r.capacity_bytes(),
         r.checkpoints.held,
         r.checkpoints.records,
         r.checkpoints.record_bytes,
+        r.scratch.scratch_bytes(),
     )
 }
 
@@ -145,8 +149,11 @@ fn keys(count: u64) -> impl Iterator<Item = u64> {
     0..count
 }
 
+/// Named windows a workload reports, in recording order.
+type Windows = Vec<(&'static str, Window)>;
+
 /// Builds by single inserts, then overwrites every key.
-fn growth(count: u64) -> [Window; 3] {
+fn growth(count: u64) -> Windows {
     let mut map: ChampMap<u64, u64> = ChampMap::new();
     for key in keys(count) {
         map.insert(key, key);
@@ -157,21 +164,29 @@ fn growth(count: u64) -> [Window; 3] {
     }
     let worked = window(Some(map.memory_report()));
     drop(map);
-    [built, worked, window(None)]
+    vec![
+        ("built", built),
+        ("worked", worked),
+        ("torn_down", window(None)),
+    ]
 }
 
 /// Builds in bulk. There is no separate worked phase, so the built window
 /// is reported twice.
-fn bulk(count: u64) -> [Window; 3] {
+fn bulk(count: u64) -> Windows {
     let map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(count).map(|k| (k, k)));
     let built = window(Some(map.memory_report()));
     drop(map);
-    [built, built, window(None)]
+    vec![
+        ("built", built),
+        ("worked", built),
+        ("torn_down", window(None)),
+    ]
 }
 
 /// Builds by single inserts with a checkpoint every 1000 inserts; `held`
 /// keeps every checkpoint alive, otherwise only the latest one.
-fn every_1000(count: u64, held: bool) -> [Window; 3] {
+fn every_1000(count: u64, held: bool) -> Windows {
     let mut map: ChampMap<u64, u64> = ChampMap::new();
     let mut checkpoints: Vec<ChampCheckpoint<u64, u64>> = Vec::new();
     for key in keys(count) {
@@ -187,12 +202,16 @@ fn every_1000(count: u64, held: bool) -> [Window; 3] {
     drop(checkpoints);
     let worked = window(Some(map.memory_report()));
     drop(map);
-    [built, worked, window(None)]
+    vec![
+        ("built", built),
+        ("worked", worked),
+        ("torn_down", window(None)),
+    ]
 }
 
 /// Holds `count` checkpoints of a million-entry map, then `count` clones of
 /// one checkpoint.
-fn checkpoints(count: u64) -> [Window; 3] {
+fn checkpoints(count: u64) -> Windows {
     let map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(1_000_000).map(|k| (k, k)));
     let handles: Vec<ChampCheckpoint<u64, u64>> = keys(count).map(|_| map.checkpoint()).collect();
     let held = window(Some(map.memory_report()));
@@ -203,7 +222,31 @@ fn checkpoints(count: u64) -> [Window; 3] {
     drop(clones);
     drop(one);
     drop(map);
-    [held, with_clones, window(None)]
+    vec![
+        ("held", held),
+        ("with_clones", with_clones),
+        ("torn_down", window(None)),
+    ]
+}
+
+/// Builds `count` keys in bulk, overwrites every one of them in a single
+/// batch, inserts one fresh key, then drops the map. `policy` governs
+/// scratch retention throughout.
+fn overlap(count: u64, policy: MemoryPolicy) -> Windows {
+    let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(count).map(|k| (k, k)));
+    map.set_memory_policy(policy);
+    let built = window(Some(map.memory_report()));
+    map.batch_extend(keys(count).map(|k| (k, k + 1)));
+    let overwritten = window(Some(map.memory_report()));
+    map.insert(count, 0);
+    let settled = window(Some(map.memory_report()));
+    drop(map);
+    vec![
+        ("built", built),
+        ("overwritten", overwritten),
+        ("settled", settled),
+        ("torn_down", window(None)),
+    ]
 }
 
 fn main() {
@@ -213,21 +256,28 @@ fn main() {
         .next()
         .map_or(1_000_000, |value| value.parse().expect("count is a number"));
     let baseline = window(None);
-    let [built, worked, torn_down] = match mode.as_str() {
+    let windows = match mode.as_str() {
         "growth" => growth(count),
         "bulk" => bulk(count),
         "every1000" => every_1000(count, false),
         "every1000_held" => every_1000(count, true),
         "checkpoints" => checkpoints(count),
-        other => {
-            panic!("unknown mode {other}: growth, bulk, every1000, every1000_held, checkpoints")
-        }
+        "overlap" => overlap(count, MemoryPolicy::default()),
+        "overlap_max" => overlap(
+            count,
+            MemoryPolicy::new().with_retained_scratch_bytes(usize::MAX),
+        ),
+        other => panic!(
+            "unknown mode {other}: growth, bulk, every1000, every1000_held, \
+             checkpoints, overlap, overlap_max"
+        ),
     };
+    let mut sections = window_json("baseline", baseline);
+    for (name, window) in windows {
+        sections.push(',');
+        sections.push_str(&window_json(name, window));
+    }
     println!(
-        "{{\"format\":2,\"mode\":\"{mode}\",\"count\":{count},\"units\":\"bytes; slots; KiB\",{},{},{},{}}}",
-        window_json("baseline", baseline),
-        window_json("built", built),
-        window_json("worked", worked),
-        window_json("torn_down", torn_down),
+        "{{\"format\":3,\"mode\":\"{mode}\",\"count\":{count},\"units\":\"bytes; slots; KiB\",{sections}}}",
     );
 }
