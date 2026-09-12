@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::ArenaCounts;
+use crate::ChampCheckpoint;
 use crate::adhash;
 use crate::tests::refusal::refused;
 
@@ -27,6 +28,47 @@ fn snapshot<K: std::hash::Hash, V: std::hash::Hash>(map: &ChampMap<K, V>) -> Sna
     )
 }
 
+/// Whether a preparation-phase panic test also holds a checkpoint across
+/// the panic that follows, so the front it pins is exercised too.
+#[derive(Clone, Copy)]
+enum PreparationMode {
+    NoCheckpoint,
+    WithCheckpoint,
+}
+
+impl PreparationMode {
+    const ALL: [Self; 2] = [Self::NoCheckpoint, Self::WithCheckpoint];
+}
+
+/// In [`PreparationMode::WithCheckpoint`], inserts `extra` and holds a
+/// checkpoint over the result, then asserts the front it pins is not the
+/// default one — the property a preparation failure must leave untouched.
+fn checkpoint_for_mode<K, V>(
+    map: &mut ChampMap<K, V>,
+    mode: PreparationMode,
+    extra: [(K, V); 2],
+) -> Option<ChampCheckpoint<K, V>>
+where
+    K: std::hash::Hash + Eq + Clone,
+    V: std::hash::Hash + Clone,
+{
+    match mode {
+        PreparationMode::NoCheckpoint => None,
+        PreparationMode::WithCheckpoint => {
+            for (key, value) in extra {
+                map.insert(key, value);
+            }
+            let held = map.checkpoint();
+            assert_ne!(
+                map.checkpoint_front(),
+                ArenaCounts::default(),
+                "a checkpoint held over two inserts names a non-default front"
+            );
+            Some(held)
+        }
+    }
+}
+
 /// An iterator that panics on its `n`-th call to `next`, having already
 /// yielded the items before it.
 struct PanicsOnNth<I> {
@@ -46,19 +88,26 @@ impl<I: Iterator> Iterator for PanicsOnNth<I> {
 
 #[test]
 fn panic_in_batch_iterator_leaves_the_map_untouched() {
-    let mut map = ChampMap::build_from_iter([(1_u64, 10_u32), (2, 20)]);
-    let before = snapshot(&map);
+    for mode in PreparationMode::ALL {
+        let mut map = ChampMap::build_from_iter([(1_u64, 10_u32), (2, 20)]);
+        let _held = checkpoint_for_mode(&mut map, mode, [(90_u64, 900_u32), (91, 910)]);
+        let before = snapshot(&map);
 
-    let iter = PanicsOnNth {
-        inner: vec![(3_u64, 30_u32), (4, 40)].into_iter(),
-        remaining: 1,
-    };
-    assert!(refused(|| map.batch_extend(iter)));
+        let iter = PanicsOnNth {
+            inner: vec![(3_u64, 30_u32), (4, 40)].into_iter(),
+            remaining: 1,
+        };
+        assert!(refused(|| map.batch_extend(iter)));
 
-    assert_eq!(snapshot(&map), before);
-    assert_eq!(map.get(&1), Some(&10));
-    map.insert(5, 50);
-    assert_eq!(map.len(), 3);
+        assert_eq!(snapshot(&map), before);
+        assert_eq!(
+            map.has_live_checkpoints(),
+            matches!(mode, PreparationMode::WithCheckpoint)
+        );
+        assert_eq!(map.get(&1), Some(&10));
+        map.insert(5, 50);
+        assert_eq!(map.len(), before.0 + 1);
+    }
 }
 
 /// Value whose drop panics while armed; a clone is always born disarmed.
@@ -90,37 +139,63 @@ impl Drop for DropBomb {
 
 #[test]
 fn panic_in_batch_duplicate_drop_leaves_the_map_untouched() {
-    let mut map = ChampMap::build_from_iter([(
-        1_u64,
-        DropBomb {
-            id: 1,
-            panic_on_drop: false,
-        },
-    )]);
-    let before = snapshot(&map);
+    for mode in PreparationMode::ALL {
+        let mut map = ChampMap::build_from_iter([(
+            1_u64,
+            DropBomb {
+                id: 1,
+                panic_on_drop: false,
+            },
+        )]);
+        let _held = checkpoint_for_mode(
+            &mut map,
+            mode,
+            [
+                (
+                    90_u64,
+                    DropBomb {
+                        id: 90,
+                        panic_on_drop: false,
+                    },
+                ),
+                (
+                    91_u64,
+                    DropBomb {
+                        id: 91,
+                        panic_on_drop: false,
+                    },
+                ),
+            ],
+        );
+        let before = snapshot(&map);
 
-    let armed = DropBomb {
-        id: 10,
-        panic_on_drop: true,
-    };
-    let replacement = DropBomb {
-        id: 11,
-        panic_on_drop: false,
-    };
-    assert!(refused(
-        || map.batch_extend([(2_u64, armed), (2, replacement)])
-    ));
-
-    assert_eq!(snapshot(&map), before);
-    assert_eq!(map.get(&1).map(|v| v.id), Some(1));
-    map.insert(
-        3,
-        DropBomb {
-            id: 3,
+        let armed = DropBomb {
+            id: 10,
+            panic_on_drop: true,
+        };
+        let replacement = DropBomb {
+            id: 11,
             panic_on_drop: false,
-        },
-    );
-    assert_eq!(map.len(), 2);
+        };
+        assert!(refused(
+            || map.batch_extend([(2_u64, armed), (2, replacement)])
+        ));
+
+        assert_eq!(snapshot(&map), before);
+        assert_eq!(
+            map.has_live_checkpoints(),
+            matches!(mode, PreparationMode::WithCheckpoint)
+        );
+        assert_eq!(map.get(&1).map(|v| v.id), Some(1));
+        map.insert(
+            3,
+            DropBomb {
+                id: 3,
+                panic_on_drop: false,
+            },
+        );
+        assert_eq!(map.len(), before.0 + 1);
+    }
 }
 
 /// A key whose root fragment differs from `reference`'s.
@@ -135,27 +210,65 @@ fn key_with_fresh_root_fragment(reference: &ControlledHashKey) -> ControlledHash
     panic!("failed to find a key with a fresh root fragment");
 }
 
+/// Two keys whose root fragments are absent from `avoid` and distinct from
+/// each other, for the checkpoint held across a preparation-phase panic.
+fn two_keys_avoiding_root_fragments(avoid: [u64; 3]) -> [ControlledHashKey; 2] {
+    let mut used = avoid.to_vec();
+    let mut out = Vec::new();
+    for forced in 250_000_u64..300_000 {
+        let key = ControlledHashKey::new(u32::try_from(forced).expect("fits u32"), forced);
+        let frag = adhash::route_hash(&key) & 0x1F;
+        if !used.contains(&frag) {
+            used.push(frag);
+            out.push(key);
+            if out.len() == 2 {
+                return [out.remove(0), out.remove(0)];
+            }
+        }
+    }
+    panic!("failed to find two keys with fresh root fragments");
+}
+
 #[test]
 fn panic_in_clone_during_batch_merge_rolls_back_the_map() {
-    let (child_a, child_b) = find_same_prefix_pair();
-    let parent_inline = key_with_other_root_fragment(&child_a);
-    let fresh = key_with_fresh_root_fragment(&parent_inline);
-    let bomb = CloneProbeValue::disarmed(10);
-    let mut map = ChampMap::build_from_iter([
-        (parent_inline.clone(), bomb),
-        (child_a, CloneProbeValue::disarmed(20)),
-        (child_b, CloneProbeValue::disarmed(30)),
-    ]);
-    let before = snapshot(&map);
+    for mode in PreparationMode::ALL {
+        let (child_a, child_b) = find_same_prefix_pair();
+        let parent_inline = key_with_other_root_fragment(&child_a);
+        let fresh = key_with_fresh_root_fragment(&parent_inline);
+        let avoid = [
+            adhash::route_hash(&parent_inline) & 0x1F,
+            adhash::route_hash(&child_a) & 0x1F,
+            adhash::route_hash(&fresh) & 0x1F,
+        ];
+        let [extra_a, extra_b] = two_keys_avoiding_root_fragments(avoid);
+        let bomb = CloneProbeValue::disarmed(10);
+        let mut map = ChampMap::build_from_iter([
+            (parent_inline.clone(), bomb),
+            (child_a, CloneProbeValue::disarmed(20)),
+            (child_b, CloneProbeValue::disarmed(30)),
+        ]);
+        let _held = checkpoint_for_mode(
+            &mut map,
+            mode,
+            [
+                (extra_a, CloneProbeValue::disarmed(101)),
+                (extra_b, CloneProbeValue::disarmed(102)),
+            ],
+        );
+        let before = snapshot(&map);
 
-    map.get(&parent_inline)
-        .expect("protected entry exists")
-        .arm();
-    assert!(refused(
-        || map.batch_extend([(fresh, CloneProbeValue::disarmed(40))])
-    ));
+        map.get(&parent_inline)
+            .expect("protected entry exists")
+            .arm();
+        assert!(refused(
+            || map.batch_extend([(fresh, CloneProbeValue::disarmed(40))])
+        ));
 
-    assert_eq!(snapshot(&map), before);
-    assert!(!map.has_live_checkpoints());
-    assert_eq!(map.get(&parent_inline).map(|v| v.id), Some(10));
+        assert_eq!(snapshot(&map), before);
+        assert_eq!(
+            map.has_live_checkpoints(),
+            matches!(mode, PreparationMode::WithCheckpoint)
+        );
+        assert_eq!(map.get(&parent_inline).map(|v| v.id), Some(10));
+    }
 }
