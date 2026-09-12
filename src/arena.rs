@@ -12,7 +12,7 @@
 //! the storage half written, so the window stays open and every later
 //! operation on this storage is refused.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::mem;
 use std::sync::{Arc, OnceLock};
 
@@ -45,6 +45,12 @@ pub struct ChampArena<K, V> {
     /// [`commit`](Self::commit) in this order. A command carries indices
     /// and a node record only, so its size does not depend on `K` or `V`.
     plan: Vec<Command<K, V>>,
+    /// Reused scratch buffer for [`check_plan`](Self::check_plan)'s
+    /// distinctness scan: filled with one command kind's slots, sorted,
+    /// checked for adjacent duplicates and cleared, so a plan of
+    /// already-touched slots checks without allocating. Capacity is bounded
+    /// by the plan length and never shrunk.
+    distinct_scratch: Vec<usize>,
     /// Entries the planned writes place, in the order of their commands.
     prepared: VecDeque<Entry<K, V>>,
     /// Entries replaced in place, awaiting their drop after publication.
@@ -105,6 +111,18 @@ const NO_FRONT: ArenaCounts = ArenaCounts {
     children: 0,
 };
 
+/// Asserts every element of `values` is distinct, by sorting and scanning
+/// for an adjacent repeat. Leaves `values` empty but keeps its capacity for
+/// the next call.
+fn assert_distinct_scratch(values: &mut Vec<usize>, message: &str) {
+    values.sort_unstable();
+    assert!(
+        values.windows(2).all(|pair| pair[0] != pair[1]),
+        "{message}"
+    );
+    values.clear();
+}
+
 impl<K, V> ChampArena<K, V> {
     /// Creates an empty store.
     pub const fn new() -> Self {
@@ -116,6 +134,7 @@ impl<K, V> ChampArena<K, V> {
             registry: OnceLock::new(),
             front: NO_FRONT,
             plan: Vec::new(),
+            distinct_scratch: Vec::new(),
             prepared: VecDeque::new(),
             displaced: Vec::new(),
             parked: None,
@@ -192,11 +211,13 @@ impl<K, V> ChampArena<K, V> {
     /// every index is live, every node record is well formed, and every
     /// entry command has its prepared entry. A failure here is an internal
     /// error found before the window opens, so it leaves the storage intact.
-    fn check_plan(&self) {
+    ///
+    /// Distinctness of each command kind's slots is checked by one reused
+    /// buffer sorted and scanned for adjacent duplicates, one command kind at
+    /// a time, instead of a fresh hash set per kind: a plan that names only
+    /// slots the buffer has already grown to hold checks without allocating.
+    fn check_plan(&mut self) {
         let mut entries = 0;
-        let mut node_slots = HashSet::new();
-        let mut child_slots = HashSet::new();
-        let mut entry_slots = HashSet::new();
         for command in &self.plan {
             match *command {
                 Command::Node { idx, node } => {
@@ -208,29 +229,17 @@ impl<K, V> ChampArena<K, V> {
                         node.layout_is_valid(),
                         "CHAMP node bitmaps and allocation blocks disagree"
                     );
-                    assert!(
-                        node_slots.insert(idx.slot()),
-                        "planned node writes must name distinct slots"
-                    );
                 }
                 Command::Child { idx, .. } => {
                     assert!(
                         self.children.is_valid(idx),
                         "a planned child write names a stale slot"
                     );
-                    assert!(
-                        child_slots.insert(idx.slot()),
-                        "planned child writes must name distinct slots"
-                    );
                 }
                 Command::Entry { idx } => {
                     assert!(
                         self.entries.is_valid(idx),
                         "a planned entry write names a stale slot"
-                    );
-                    assert!(
-                        entry_slots.insert(idx.slot()),
-                        "planned entry writes must name distinct slots"
                     );
                     entries += 1;
                 }
@@ -240,6 +249,36 @@ impl<K, V> ChampArena<K, V> {
             entries,
             self.prepared.len(),
             "every entry command has exactly one prepared entry"
+        );
+
+        for command in &self.plan {
+            if let Command::Node { idx, .. } = *command {
+                self.distinct_scratch.push(idx.slot());
+            }
+        }
+        assert_distinct_scratch(
+            &mut self.distinct_scratch,
+            "planned node writes must name distinct slots",
+        );
+
+        for command in &self.plan {
+            if let Command::Child { idx, .. } = *command {
+                self.distinct_scratch.push(idx.slot());
+            }
+        }
+        assert_distinct_scratch(
+            &mut self.distinct_scratch,
+            "planned child writes must name distinct slots",
+        );
+
+        for command in &self.plan {
+            if let Command::Entry { idx } = *command {
+                self.distinct_scratch.push(idx.slot());
+            }
+        }
+        assert_distinct_scratch(
+            &mut self.distinct_scratch,
+            "planned entry writes must name distinct slots",
         );
     }
 
