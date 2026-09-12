@@ -126,11 +126,11 @@ where
     let mut new_entries = Vec::new();
 
     for entry in bucket {
-        let matches_old = {
-            let old_entry = store.get_entry(old_entry_idx);
-            entry.route_hash == old_entry.route_hash && entry.key == old_entry.key
+        let route_hash_matches = store.get_entry(old_entry_idx).route_hash == entry.route_hash;
+        let matches_old = route_hash_matches && {
+            store.tracer_mut().compare_key();
+            store.get_entry(old_entry_idx).key == entry.key
         };
-        store.tracer_mut().compare_key();
         if matches_old {
             overwrite = Some(entry);
         } else {

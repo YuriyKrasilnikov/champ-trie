@@ -40,11 +40,11 @@ where
             let Some(candidate) = entry.as_ref() else {
                 continue;
             };
+            store.tracer_mut().compare_key();
             let matches_old = {
                 let old_entry = store.get_entry(old_entry_idx);
                 candidate.route_hash == old_entry.route_hash && candidate.key == old_entry.key
             };
-            store.tracer_mut().compare_key();
             if matches_old {
                 replacement = Some(pending_idx);
                 break;

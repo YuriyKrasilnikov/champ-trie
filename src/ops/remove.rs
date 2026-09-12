@@ -256,15 +256,13 @@ where
     S: ChampStore<K, V>,
 {
     let pos = node::index(parts.data_map, bit);
-    let found = {
-        let e = ctx.store.get_entry(node::block_index(parts.data, pos));
-        e.route_hash == ctx.route_hash && e.key == *ctx.key
+    let existing_idx = node::block_index(parts.data, pos);
+    let route_hash_matches = ctx.store.get_entry(existing_idx).route_hash == ctx.route_hash;
+    ctx.store.tracer_mut().read_entry();
+    let found = route_hash_matches && {
+        ctx.store.tracer_mut().compare_key();
+        ctx.store.get_entry(existing_idx).key == *ctx.key
     };
-    {
-        let t = ctx.store.tracer_mut();
-        t.read_entry();
-        t.compare_key();
-    }
 
     if !found {
         return RemoveOutcome::NotFound;

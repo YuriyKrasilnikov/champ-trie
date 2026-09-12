@@ -102,17 +102,16 @@ where
 
     for (key, value) in iter {
         input_len += 1;
+        store.tracer_mut().hash_key();
         let key_hashes = adhash::observe_key(&key);
+        store.tracer_mut().hash_value();
         let value_fingerprint = adhash::value_fingerprint(&value);
         let contribution = adhash::entry_adhash(key_hashes.fingerprint, value_fingerprint);
-        {
-            let t = store.tracer_mut();
-            t.hash_key();
-            t.hash_value();
-            t.create_entry();
-        }
+        store.tracer_mut().create_entry();
 
-        if let Some(idx) = index_by_key.find(&entries, key_hashes.route_hash, &key) {
+        if let Some(idx) =
+            index_by_key.find(&entries, key_hashes.route_hash, &key, store.tracer_mut())
+        {
             let old = &mut entries[idx];
             old.key = key;
             old.value = value;

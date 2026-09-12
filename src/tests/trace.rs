@@ -175,4 +175,27 @@ mod with_test_counters {
         counters.alloc_node = u64::MAX;
         counters.alloc_node();
     }
+
+    #[test]
+    fn hash_key_is_recorded_before_a_panicking_hash_runs() {
+        use crate::tests::refusal::panicked;
+
+        #[derive(Clone, PartialEq, Eq)]
+        struct PanickingKey;
+
+        impl Hash for PanickingKey {
+            fn hash<H: Hasher>(&self, _state: &mut H) {
+                panic!("injected hash panic");
+            }
+        }
+
+        let mut map: ChampMap<PanickingKey, u32> = ChampMap::new();
+        assert!(panicked(|| map.insert(PanickingKey, 10)));
+        assert_eq!(
+            map.tracer().hash_key,
+            1,
+            "the event is recorded before the panicking call it names"
+        );
+        assert_eq!(map.len(), 0, "the panic left the map unchanged");
+    }
 }

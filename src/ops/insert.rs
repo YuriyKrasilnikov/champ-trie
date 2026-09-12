@@ -88,11 +88,11 @@ where
     V: Hash,
     S: ChampStore<K, V>,
 {
+    store.tracer_mut().hash_key();
     let key_hashes = adhash::observe_key(&key);
     let route_hash = key_hashes.route_hash;
-    store.tracer_mut().hash_key();
-    let value_fingerprint = adhash::value_fingerprint(&value);
     store.tracer_mut().hash_value();
+    let value_fingerprint = adhash::value_fingerprint(&value);
     let contribution = adhash::entry_adhash(key_hashes.fingerprint, value_fingerprint);
     let entry = Entry {
         route_hash,
@@ -222,15 +222,13 @@ where
 
     if parts.data_map & bit != 0 {
         let pos = node::index(parts.data_map, bit);
-        let existing_key_eq = {
-            let e = store.get_entry(node::block_index(parts.data, pos));
-            e.route_hash == entry.route_hash && e.key == entry.key
+        let existing_idx = node::block_index(parts.data, pos);
+        let route_hash_matches = store.get_entry(existing_idx).route_hash == entry.route_hash;
+        store.tracer_mut().read_entry();
+        let existing_key_eq = route_hash_matches && {
+            store.tracer_mut().compare_key();
+            store.get_entry(existing_idx).key == entry.key
         };
-        {
-            let t = store.tracer_mut();
-            t.read_entry();
-            t.compare_key();
-        }
 
         if existing_key_eq {
             replace_inline_entry(store, layout, pos, entry)

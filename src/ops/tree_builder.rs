@@ -6,6 +6,7 @@ use std::collections::hash_map::Entry as HashMapEntry;
 use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
+use crate::ops::trace::TraceCounters;
 use crate::store::ChampStore;
 
 /// Entry with a precomputed route hash and `AdHash` contribution.
@@ -55,8 +56,12 @@ impl PreparedEntryIndex {
         entries: &[PreparedEntry<K, V>],
         route_hash: u64,
         key: &K,
+        tracer: &mut TraceCounters,
     ) -> Option<usize> {
-        let matches = |index: usize| entries[index].key.eq(key);
+        let mut matches = |index: usize| {
+            tracer.compare_key();
+            entries[index].key.eq(key)
+        };
         match self.by_route.get(&route_hash)? {
             RouteIndices::One(index) => matches(*index).then_some(*index),
             RouteIndices::Many(indices) => indices.iter().copied().find(|&index| matches(index)),

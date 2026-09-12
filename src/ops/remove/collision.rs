@@ -35,15 +35,15 @@ where
 
     let len = entries.len();
     for i in 0..len {
-        let found = {
-            let e = ctx.store.get_entry(node::block_index(entries, i));
-            e.key == *ctx.key
-        };
         {
             let t = ctx.store.tracer_mut();
             t.read_entry();
             t.compare_key();
         }
+        let found = {
+            let e = ctx.store.get_entry(node::block_index(entries, i));
+            e.key == *ctx.key
+        };
 
         if !found {
             continue;

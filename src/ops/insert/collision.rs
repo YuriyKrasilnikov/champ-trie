@@ -27,15 +27,15 @@ where
 
     // Search for existing key.
     for i in 0..len {
-        let key_eq = {
-            let e = store.get_entry(node::block_index(entries_block, i));
-            e.key == entry.key
-        };
         {
             let t = store.tracer_mut();
             t.read_entry();
             t.compare_key();
         }
+        let key_eq = {
+            let e = store.get_entry(node::block_index(entries_block, i));
+            e.key == entry.key
+        };
         if key_eq {
             store.tracer_mut().clone_value();
             let (old_contrib, old_val) = {
