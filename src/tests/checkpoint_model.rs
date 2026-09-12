@@ -193,8 +193,16 @@ fn run(seed: u64, steps: u64) {
             }
             _ => {
                 let count = usize::try_from(rng.below(7) + 2).expect("2..=8 fits usize");
-                let pairs: Vec<(u64, u64)> =
+                let mut pairs: Vec<(u64, u64)> =
                     (0..count).map(|_| (rng.below(256), rng.next())).collect();
+                if count >= 3 {
+                    // A batch of at least three pairs repeats its first key
+                    // as its last pair with a different value, so the last
+                    // value in the batch is the one that must survive.
+                    let last = count - 1;
+                    pairs[last].0 = pairs[0].0;
+                    pairs[last].1 = pairs[0].1 ^ (rng.next() | 1);
+                }
                 map.batch_extend(pairs.clone());
                 for (key, value) in pairs {
                     model.insert(key, value);
