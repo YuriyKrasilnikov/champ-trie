@@ -176,26 +176,153 @@ mod with_test_counters {
         counters.alloc_node();
     }
 
-    #[test]
-    fn hash_key_is_recorded_before_a_panicking_hash_runs() {
+    /// A key whose `Hash` panics on demand, driving every public write path
+    /// that hashes a key through the same witness: the trace event for that
+    /// hash must already be recorded when the panic unwinds through it.
+    mod hash_key_before_panic {
+        use super::*;
+        use crate::arena::ChampArena;
+        use crate::ops::bulk;
+        use crate::store::ChampStore;
         use crate::tests::refusal::panicked;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        #[derive(Clone, PartialEq, Eq)]
-        struct PanickingKey;
+        /// A key that hashes normally until armed, then panics on every
+        /// further `Hash` call.
+        #[derive(Clone)]
+        struct ArmedKey {
+            id: u32,
+            armed: Arc<AtomicBool>,
+        }
 
-        impl Hash for PanickingKey {
-            fn hash<H: Hasher>(&self, _state: &mut H) {
-                panic!("injected hash panic");
+        impl PartialEq for ArmedKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
             }
         }
 
-        let mut map: ChampMap<PanickingKey, u32> = ChampMap::new();
-        assert!(panicked(|| map.insert(PanickingKey, 10)));
-        assert_eq!(
-            map.tracer().hash_key,
-            1,
-            "the event is recorded before the panicking call it names"
-        );
-        assert_eq!(map.len(), 0, "the panic left the map unchanged");
+        impl Eq for ArmedKey {}
+
+        impl Hash for ArmedKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                assert!(!self.armed.load(Ordering::SeqCst), "injected hash panic");
+                self.id.hash(state);
+            }
+        }
+
+        impl ArmedKey {
+            fn new(id: u32) -> (Self, Arc<AtomicBool>) {
+                let armed = Arc::new(AtomicBool::new(false));
+                (
+                    Self {
+                        id,
+                        armed: Arc::clone(&armed),
+                    },
+                    armed,
+                )
+            }
+        }
+
+        #[test]
+        fn insert_records_the_event_before_the_panic() {
+            let (target, armed) = ArmedKey::new(1);
+            let mut map: ChampMap<ArmedKey, u32> = ChampMap::new();
+            let before = map.tracer().hash_key;
+            armed.store(true, Ordering::SeqCst);
+            assert!(panicked(|| map.insert(target, 10)));
+            assert_eq!(map.tracer().hash_key, before + 1);
+            assert_eq!(map.len(), 0, "the panic left the map unchanged");
+        }
+
+        #[test]
+        fn remove_records_the_event_before_the_panic() {
+            // `route_hash` runs for any present root, found or not.
+            let (present, _) = ArmedKey::new(2);
+            let (target, armed) = ArmedKey::new(3);
+            let mut map: ChampMap<ArmedKey, u32> = ChampMap::new();
+            map.insert(present.clone(), 20);
+            let before = map.tracer().hash_key;
+            armed.store(true, Ordering::SeqCst);
+            assert!(panicked(|| map.remove(&target)));
+            assert_eq!(map.tracer().hash_key, before + 1);
+            assert_eq!(map.len(), 1, "the panic left the map unchanged");
+            assert_eq!(map.get(&present), Some(&20), "the map is unchanged");
+        }
+
+        #[test]
+        fn batch_extend_on_an_empty_root_records_the_event_before_the_panic() {
+            // The direct-build prefix in `bulk::prepare_entries`.
+            let (target, armed) = ArmedKey::new(4);
+            let mut map: ChampMap<ArmedKey, u32> = ChampMap::new();
+            let before = map.tracer().hash_key;
+            armed.store(true, Ordering::SeqCst);
+            assert!(panicked(|| map.batch_extend([(target, 40)])));
+            assert_eq!(map.tracer().hash_key, before + 1);
+            assert_eq!(map.len(), 0, "the panic left the map unchanged");
+        }
+
+        #[test]
+        fn batch_extend_on_an_existing_root_records_the_event_before_the_panic() {
+            // The merge prefix in `batch::collect_batch`.
+            let (present, _) = ArmedKey::new(5);
+            let (target, armed) = ArmedKey::new(6);
+            let mut map: ChampMap<ArmedKey, u32> = ChampMap::new();
+            map.insert(present.clone(), 50);
+            let before = map.tracer().hash_key;
+            armed.store(true, Ordering::SeqCst);
+            assert!(panicked(|| map.batch_extend([(target, 60)])));
+            assert_eq!(map.tracer().hash_key, before + 1);
+            assert_eq!(map.len(), 1, "the panic left the map unchanged");
+            assert_eq!(map.get(&present), Some(&50), "the map is unchanged");
+        }
+
+        #[test]
+        fn extend_records_the_event_before_the_panic() {
+            // The panicking key sits first in a multi-item iterator, driving
+            // `extend`'s own dispatch into `batch_extend` rather than its
+            // single-item shortcut to `insert`.
+            let (target, armed) = ArmedKey::new(7);
+            let (other, _) = ArmedKey::new(8);
+            let mut map: ChampMap<ArmedKey, u32> = ChampMap::new();
+            let before = map.tracer().hash_key;
+            armed.store(true, Ordering::SeqCst);
+            assert!(panicked(|| map.extend([(target, 70), (other, 80)])));
+            assert_eq!(map.tracer().hash_key, before + 1);
+            assert_eq!(map.len(), 0, "the panic left the map unchanged");
+        }
+
+        #[test]
+        fn build_from_iter_records_the_event_before_the_panic() {
+            // The map `build_from_iter` would return lives only inside the
+            // constructor, so nothing survives a caught panic there to
+            // inspect. `bulk::build_root` is exactly what it calls, so
+            // driving it against an externally owned store witnesses the
+            // same event ordering without losing the counter to unwinding.
+            let (target, armed) = ArmedKey::new(9);
+            let mut store: ChampArena<ArmedKey, u32> = ChampArena::new();
+            let before = store.tracer().hash_key;
+            armed.store(true, Ordering::SeqCst);
+            assert!(panicked(|| bulk::build_root(&mut store, [(target, 90)])));
+            assert_eq!(store.tracer().hash_key, before + 1);
+            assert_eq!(
+                store.arena_len(),
+                (0, 0, 0),
+                "the panic left no allocation behind"
+            );
+        }
+
+        #[test]
+        fn extend_rebuild_whole_map_records_the_event_before_the_panic() {
+            // Input preparation hashes through the map's own storage before
+            // any replacement arena exists.
+            let (target, armed) = ArmedKey::new(10);
+            let mut map: ChampMap<ArmedKey, u32> = ChampMap::new();
+            let before = map.tracer().hash_key;
+            armed.store(true, Ordering::SeqCst);
+            assert!(panicked(|| map.extend_rebuild_whole_map([(target, 100)])));
+            assert_eq!(map.tracer().hash_key, before + 1);
+            assert_eq!(map.len(), 0, "the panic left the map unchanged");
+        }
     }
 }

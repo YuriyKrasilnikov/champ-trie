@@ -351,8 +351,8 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.store.assert_usable();
         let root = self.root?;
-        let route_hash = adhash::route_hash(key);
         self.store.tracer_mut().hash_key();
+        let route_hash = adhash::route_hash(key);
         self.store.begin_operation();
         let removed = rollback_allocations_on_unwind(&mut self.store, |store| {
             match remove_recursive(store, root, route_hash, key, 0) {
