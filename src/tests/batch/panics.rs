@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::adhash;
 use crate::arena::CommandKind;
-use crate::tests::refusal::{assert_every_operation_is_refused, refused};
+use crate::tests::refusal::{assert_every_operation_is_refused, panicked};
 
 /// `count` keys sharing one root fragment different from `avoid`.
 fn keys_for_another_root_fragment(count: usize, avoid: u64) -> Vec<ControlledHashKey> {
@@ -80,7 +80,7 @@ fn panic_in_commit_entry_write_refuses_the_map_at_the_first_command() {
     // (the overwrite) followed by a node command (this node's own record);
     // the entry counter panics on the very first command.
     map.tracer_mut().write_entry = u64::MAX;
-    assert!(refused(
+    assert!(panicked(
         || map.batch_extend([(1_u64, Spy(Arc::clone(&drops)))])
     ));
     map.tracer_mut().write_entry = 0;
@@ -119,7 +119,7 @@ fn panic_in_commit_node_write_refuses_the_map_at_the_last_command() {
     // The same two-command plan; the node counter panics on the second and
     // last command, after the entry has already been rewritten in place.
     map.tracer_mut().write_node = u64::MAX;
-    assert!(refused(
+    assert!(panicked(
         || map.batch_extend([(1_u64, Spy(Arc::clone(&drops)))])
     ));
     map.tracer_mut().write_node = 0;
@@ -178,7 +178,7 @@ fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
     // middle command.
     let child_c2_extra = key_for_root_fragment(f2, 1_000_000..1_100_000);
     map.tracer_mut().write_child = u64::MAX;
-    assert!(refused(|| map.batch_extend([
+    assert!(panicked(|| map.batch_extend([
         (child_c1[0].clone(), Spy(Arc::clone(&drops))),
         (child_c2_extra.clone(), Spy(Arc::clone(&drops))),
     ])));
@@ -237,7 +237,7 @@ fn applied_commands_are_cleared_between_write_windows() {
     // entry write shows the record was cleared rather than extended with
     // the first window's commands.
     map.tracer_mut().write_entry = u64::MAX;
-    assert!(refused(|| map.batch_extend([(2_u64, 21_u32)])));
+    assert!(panicked(|| map.batch_extend([(2_u64, 21_u32)])));
     map.tracer_mut().write_entry = 0;
 
     assert_eq!(
@@ -306,7 +306,7 @@ fn displace_four_and_panic_on_the_second_drop() -> (ChampMap<u32, CountedDrop>, 
             },
         )
     });
-    assert!(refused(|| map.batch_extend(overwrite)));
+    assert!(panicked(|| map.batch_extend(overwrite)));
     (map, drops)
 }
 

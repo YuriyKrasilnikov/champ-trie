@@ -8,7 +8,7 @@
 //! a known point of the protocol.
 
 use crate::ChampMap;
-use crate::tests::refusal::{assert_every_operation_is_refused, refused};
+use crate::tests::refusal::{assert_every_operation_is_refused, panicked, refused};
 
 #[test]
 fn a_panic_between_two_planned_writes_leaves_the_storage_unusable() {
@@ -20,7 +20,7 @@ fn a_panic_between_two_planned_writes_leaves_the_storage_unusable() {
     // Overwriting key 1 plans an entry write and then a node write; the
     // node counter panics after the entry has been replaced.
     map.tracer_mut().write_node = u64::MAX;
-    assert!(refused(|| map.insert(1, 20)));
+    assert!(panicked(|| map.insert(1, 20)));
     map.tracer_mut().write_node = 0;
 
     assert_every_operation_is_refused(&mut map, &1, &9, || 9, Some(empty));
@@ -43,7 +43,7 @@ fn an_internal_failure_before_the_truncation_leaves_the_rollback_unusable() {
     // The counter panics after the registry was pruned and the target
     // published, before any arena was truncated.
     map.tracer_mut().rollback_arena = u64::MAX;
-    assert!(refused(|| map.rollback(target.clone())));
+    assert!(panicked(|| map.rollback(target.clone())));
     map.tracer_mut().rollback_arena = 0;
 
     assert_every_operation_is_refused(&mut map, &1, &9, || 9, Some(target));
@@ -61,7 +61,7 @@ fn a_panic_after_the_commit_and_before_the_publication_leaves_the_storage_unusab
     // The root counter panics after the plan was applied and the root
     // stored, before the length was published.
     map.tracer_mut().update_root = u64::MAX;
-    assert!(refused(|| map.insert(2, 20)));
+    assert!(panicked(|| map.insert(2, 20)));
     map.tracer_mut().update_root = 0;
 
     assert_every_operation_is_refused(&mut map, &1, &9, || 9, None);
@@ -98,7 +98,7 @@ fn a_destructor_panic_after_the_window_closes_keeps_the_map_usable() {
     // the entries arena, after nodes and children were truncated and the
     // window closed.
     armed.store(true, Ordering::SeqCst);
-    assert!(refused(|| map.rollback(target.clone())));
+    assert!(panicked(|| map.rollback(target.clone())));
     armed.store(false, Ordering::SeqCst);
 
     assert_eq!(map.len(), 1);
@@ -152,7 +152,7 @@ fn no_user_destructor_runs_inside_an_open_window_on_an_internal_panic() {
     // entry, the displaced entry and the clone prepared for the caller must
     // all survive the unwinding inside the adapter.
     map.tracer_mut().write_entry = u64::MAX;
-    assert!(refused(|| map.insert(1, Spy(Arc::clone(&drops)))));
+    assert!(panicked(|| map.insert(1, Spy(Arc::clone(&drops)))));
     map.tracer_mut().write_entry = 0;
     assert_eq!(
         drops.load(Ordering::SeqCst),

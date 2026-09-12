@@ -6,9 +6,31 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::{ChampCheckpoint, ChampMap};
 
-/// Runs `operation` and reports whether it panicked.
-pub fn refused<T>(operation: impl FnOnce() -> T) -> bool {
+/// A stable fragment of the message a map's storage panics with once an
+/// internal failure has left it unusable, from `Storage::assert_usable`.
+const REFUSAL_FRAGMENT: &str = "storage is unusable";
+
+/// Runs `operation` and reports whether it panicked, regardless of payload.
+///
+/// For a panic that must specifically be a refusal, use [`refused`] instead.
+pub fn panicked<T>(operation: impl FnOnce() -> T) -> bool {
     catch_unwind(AssertUnwindSafe(operation)).is_err()
+}
+
+/// Runs `operation` and reports whether it panicked with the message a map's
+/// storage panics with once it has been left unusable, rather than with any
+/// other panic.
+pub fn refused<T>(operation: impl FnOnce() -> T) -> bool {
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(_) => false,
+        Err(payload) => {
+            let text: Option<&str> = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            text.is_some_and(|text| text.contains(REFUSAL_FRAGMENT))
+        }
+    }
 }
 
 /// Every read and write a map exposes, plus the checkpoint operations that

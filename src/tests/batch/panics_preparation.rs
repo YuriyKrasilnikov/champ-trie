@@ -5,7 +5,7 @@ use super::*;
 use crate::ArenaCounts;
 use crate::ChampCheckpoint;
 use crate::adhash;
-use crate::tests::refusal::refused;
+use crate::tests::refusal::panicked;
 
 /// Everything that must stay exactly as it was after a preparation failure.
 type Snapshot = (
@@ -105,7 +105,7 @@ fn panic_in_batch_iterator_leaves_the_map_untouched() {
             inner: vec![(3_u64, 30_u32), (4, 40)].into_iter(),
             remaining: 1,
         };
-        assert!(refused(|| map.batch_extend(iter)));
+        assert!(panicked(|| map.batch_extend(iter)));
 
         assert_eq!(snapshot(&map), before);
         assert_eq!(
@@ -185,7 +185,7 @@ fn panic_in_batch_duplicate_drop_leaves_the_map_untouched() {
             id: 11,
             panic_on_drop: false,
         };
-        assert!(refused(
+        assert!(panicked(
             || map.batch_extend([(2_u64, armed), (2, replacement)])
         ));
 
@@ -268,7 +268,7 @@ fn panic_in_clone_during_batch_merge_rolls_back_the_map() {
         map.get(&parent_inline)
             .expect("protected entry exists")
             .arm();
-        assert!(refused(
+        assert!(panicked(
             || map.batch_extend([(fresh, CloneProbeValue::disarmed(40))])
         ));
 
