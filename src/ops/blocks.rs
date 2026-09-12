@@ -194,3 +194,103 @@ pub fn replace_child<K, V, S: ChampStore<K, V>>(
         }
     }
 }
+
+/// Places every `(offset, entry)` change from `changes` — ascending,
+/// distinct offsets — into `block`, leaving every other offset as `block`
+/// already has it. Returns the block that holds the result after commit.
+///
+/// One contiguous block is allocated either entirely above the front or
+/// entirely below it, so the store's outcome for the first changed offset
+/// is its outcome for every other one too: patches every offset in place,
+/// with no allocation of its own, once the first succeeds; once the first
+/// instead names a fresh copy, builds the whole replacement in one pass —
+/// reading every untouched offset from `block` itself, never from a copy
+/// this same call only planned to write, whose displaced content a later
+/// read would otherwise still see.
+pub fn replace_entries<K, V, S, I>(
+    store: &mut S,
+    block: Block<Entry<K, V>>,
+    mut changes: I,
+) -> (Block<Entry<K, V>>, bool)
+where
+    K: Clone,
+    V: Clone,
+    S: ChampStore<K, V>,
+    I: Iterator<Item = (usize, Entry<K, V>)>,
+{
+    let Some((first, first_entry)) = changes.next() else {
+        return (block, false);
+    };
+    match store.patch_entry(node::block_index(block, first), first_entry) {
+        Ok(()) => {
+            for (at, entry) in changes {
+                assert!(
+                    store
+                        .patch_entry(node::block_index(block, at), entry)
+                        .is_ok(),
+                    "one contiguous block is uniformly above or below the front"
+                );
+            }
+            (block, true)
+        }
+        Err(first_entry) => {
+            store.tracer_mut().copy_entry_block();
+            let mut next = Some((first, first_entry));
+            let materialized: Vec<Entry<K, V>> = (0..block.len())
+                .map(|at| match next.take_if(|&mut (pos, _)| pos == at) {
+                    Some((_, entry)) => {
+                        next = changes.next();
+                        entry
+                    }
+                    None => clone_entry(store, node::block_index(block, at)),
+                })
+                .collect();
+            (store.alloc_entries(materialized), true)
+        }
+    }
+}
+
+/// Places every `(offset, child)` change from `changes` — ascending,
+/// distinct offsets — into `block`, leaving every other offset as `block`
+/// already has it. Returns the block that holds the result after commit.
+/// Same rule as [`replace_entries`], for the same reason.
+pub fn replace_children<K, V, S, I>(
+    store: &mut S,
+    block: Block<Idx<Node<K, V>>>,
+    mut changes: I,
+) -> (Block<Idx<Node<K, V>>>, bool)
+where
+    S: ChampStore<K, V>,
+    I: Iterator<Item = (usize, Idx<Node<K, V>>)>,
+{
+    let Some((first, first_child)) = changes.next() else {
+        return (block, false);
+    };
+    match store.patch_child(node::block_index(block, first), first_child) {
+        Ok(()) => {
+            for (at, child) in changes {
+                assert!(
+                    store
+                        .patch_child(node::block_index(block, at), child)
+                        .is_ok(),
+                    "one contiguous block is uniformly above or below the front"
+                );
+            }
+            (block, true)
+        }
+        Err(first_child) => {
+            store.tracer_mut().copy_child_block();
+            let mut next = Some((first, first_child));
+            let materialized: Vec<Idx<Node<K, V>>> = (0..block.len())
+                .map(|at| match next.take_if(|&mut (pos, _)| pos == at) {
+                    Some((_, child)) => {
+                        next = changes.next();
+                        child
+                    }
+                    None => *store.get_child(node::block_index(block, at)),
+                })
+                .collect();
+            (store.alloc_children(materialized), true)
+        }
+    }
+}

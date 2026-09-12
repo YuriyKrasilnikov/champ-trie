@@ -147,6 +147,17 @@ where
 
     let survivor = clone_entry(ctx.store, promotion.entry_idx);
 
+    // The dropped child's whole subtree — the survivor already cloned out
+    // of it included — is unreachable once `child_pos` leaves the children
+    // block below. Read while `parts.children` is still this operation's
+    // untouched content; the shrunk replacement does not reveal this by
+    // comparison, since a reused block's write is only planned, not yet
+    // applied.
+    let dropped_child = *ctx
+        .store
+        .get_child(node::block_index(parts.children, child_pos));
+    ctx.store.mark_dead_subtree(dropped_child);
+
     let data_insert_at = node::index(new_data_map, bit);
     let entries = entries_inserting(ctx.store, parts.data, data_insert_at, survivor);
     let children = children_removing(ctx.store, parts.children, child_pos);

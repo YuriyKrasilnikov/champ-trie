@@ -5,7 +5,7 @@ use std::hash::Hash;
 use safe_bump::{Block, Idx};
 
 use crate::node::{self, Entry, Node};
-use crate::ops::blocks::{clone_entry, replace_entry};
+use crate::ops::blocks::{clone_entry, replace_entries};
 use crate::store::ChampStore;
 
 use super::BatchMergeOutcome;
@@ -65,18 +65,14 @@ where
     }
 
     // A collision node only grows when the batch carries a key absent from
-    // it; whenever it stays the same length, every replaced position is
-    // patched in place instead of rebuilding the whole block.
+    // it; whenever it stays the same length, one `replace_entries` call
+    // places every replaced position instead of rebuilding the whole block.
     let (entries, changed) = if new_entries.is_empty() {
-        let mut block = old_entries;
-        let mut changed = false;
-        for (i, replacement) in replacements.into_iter().enumerate() {
-            if let Some(entry) = replacement {
-                block = replace_entry(store, block, i, entry);
-                changed = true;
-            }
-        }
-        (block, changed)
+        let changes = replacements
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, replacement)| replacement.map(|entry| (i, entry)));
+        replace_entries(store, old_entries, changes)
     } else {
         let mut merged = Vec::with_capacity(len + added);
         for (i, replacement) in replacements.into_iter().enumerate() {

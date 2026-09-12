@@ -20,6 +20,7 @@ mod refusal;
 mod registry;
 mod registry_schedule;
 mod remove_promotion;
+mod reuse;
 mod stress;
 mod sync;
 mod trace;

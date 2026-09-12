@@ -277,8 +277,6 @@ impl Registry {
     /// Whether any held, undiscarded checkpoint has a sequence number in
     /// `[first, last]`. O(log H): one range probe of the ordered set of
     /// held sequence numbers.
-    // Read once the allocation path consults it before reusing a dead block.
-    #[allow(dead_code)]
     pub fn held_in(&self, first: u64, last: u64) -> bool {
         self.locked(|slots| slots.held_seqs.range(first..=last).next().is_some())
     }
@@ -291,9 +289,6 @@ impl Registry {
     /// member is the answer. Cost is proportional to how many held
     /// checkpoints already have a saved length at or below `idx`: O(1) when
     /// the oldest one already exceeds it, O(H) when none does.
-    // Read once a death below the front records the window that protects
-    // it.
-    #[allow(dead_code)]
     pub fn oldest_held_with_lens_above(&self, arena: CheckpointArena, idx: usize) -> Option<u64> {
         self.locked(|slots| {
             let mut cursor = slots.head;
@@ -310,9 +305,6 @@ impl Registry {
 
     /// Sequence number of the newest held, undiscarded checkpoint, or
     /// `None` when none is held. O(1).
-    // Read once a death below the front records the window that protects
-    // it.
-    #[allow(dead_code)]
     pub fn newest_held_seq(&self) -> Option<u64> {
         self.locked(|slots| (slots.tail != NONE).then(|| slots.records[slots.tail].seq))
     }

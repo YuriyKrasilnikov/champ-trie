@@ -57,6 +57,13 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             "CHAMP node bitmaps and allocation blocks disagree"
         );
         self.tracer.alloc_node();
+        let registry = self.registry.get();
+        if let Some(idx) = self.reuse_nodes.try_reuse(1, &self.nodes, |first, last| {
+            registry.is_some_and(|r| r.held_in(first, last))
+        }) {
+            self.node_patches.push((idx, node));
+            return idx;
+        }
         self.nodes.alloc(node)
     }
 
@@ -65,11 +72,29 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn alloc_entries(&mut self, iter: impl IntoIterator<Item = Entry<K, V>>) -> Block<Entry<K, V>> {
-        let result = self.entries.alloc_block(iter);
-        if !result.is_empty() {
-            self.tracer.alloc_entry_block();
+        let values: Vec<Entry<K, V>> = iter.into_iter().collect();
+        let len = values.len();
+        if len == 0 {
+            return self.entries.alloc_block(values);
         }
-        result
+        self.tracer.alloc_entry_block();
+        let registry = self.registry.get();
+        if let Some(block) = self
+            .reuse_entries
+            .try_reuse(len, &self.entries, |first, last| {
+                registry.is_some_and(|r| r.held_in(first, last))
+            })
+        {
+            for (offset, entry) in values.into_iter().enumerate() {
+                let target = block
+                    .get(offset)
+                    .expect("a reused block covers exactly `len` slots");
+                self.entry_targets.push(target);
+                self.entry_buffer.push(entry);
+            }
+            return block;
+        }
+        self.entries.alloc_block(values)
     }
 
     fn get_entry(&self, idx: Idx<Entry<K, V>>) -> &Entry<K, V> {
@@ -80,11 +105,28 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         &mut self,
         iter: impl IntoIterator<Item = Idx<Node<K, V>>>,
     ) -> Block<Idx<Node<K, V>>> {
-        let result = self.children.alloc_block(iter);
-        if !result.is_empty() {
-            self.tracer.alloc_child_block();
+        let values: Vec<Idx<Node<K, V>>> = iter.into_iter().collect();
+        let len = values.len();
+        if len == 0 {
+            return self.children.alloc_block(values);
         }
-        result
+        self.tracer.alloc_child_block();
+        let registry = self.registry.get();
+        if let Some(block) = self
+            .reuse_children
+            .try_reuse(len, &self.children, |first, last| {
+                registry.is_some_and(|r| r.held_in(first, last))
+            })
+        {
+            for (offset, child) in values.into_iter().enumerate() {
+                let target = block
+                    .get(offset)
+                    .expect("a reused block covers exactly `len` slots");
+                self.child_patches.push((target, child));
+            }
+            return block;
+        }
+        self.children.alloc_block(values)
     }
 
     fn get_child(&self, idx: Idx<Idx<Node<K, V>>>) -> &Idx<Node<K, V>> {

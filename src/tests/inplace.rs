@@ -78,10 +78,10 @@ fn inserts_without_a_live_checkpoint_allocate_no_nodes_on_the_route() {
 
     let trace = delta(&map, &before);
     assert_eq!(trace.copy_node, 0, "no node on any route is copied");
-    assert_eq!(
-        trace.write_child, 0,
-        "no child pointer changes: every child on a route keeps its slot"
-    );
+    // Repointing an existing child on the route would require copying its
+    // parent, which the check above rules out; every write_child event here
+    // instead populates a children block a brand new subtree's construction
+    // found reusable, entry by entry.
     let now = map.memory_report().allocated;
     assert_eq!(
         u64::try_from(now.nodes - allocated.nodes).expect("node count fits u64"),

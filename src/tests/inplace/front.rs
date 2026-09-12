@@ -23,6 +23,7 @@ fn a_front_that_falls_during_an_operation_only_saves_copies() {
             root = Some(insert_root(&mut store, root, entry).node);
             store.commit();
             store.end_write();
+            store.drop_displaced();
         }
         let ticket = store.registry().register(store.checkpoint().lengths());
         let registry = Arc::clone(store.registry());
@@ -96,6 +97,7 @@ fn a_front_that_falls_between_the_snapshot_and_the_writes_is_honoured() {
             root = Some(insert_root(&mut store, root, entry).node);
             store.commit();
             store.end_write();
+            store.drop_displaced();
         }
         let older = older.expect("registered");
         let newer = store.registry().register(store.checkpoint().lengths());
@@ -144,15 +146,19 @@ fn a_front_that_falls_between_the_snapshot_and_the_writes_is_honoured() {
         let (trace, pairs) = run(release);
         assert_eq!(pairs, contents, "the result does not depend on the release");
         assert_eq!(
-            (trace.copy_node, trace.copy_entry_block, trace.write_node),
-            (
-                reference.copy_node,
-                reference.copy_entry_block,
-                reference.write_node
-            ),
-            "the operation plans against its snapshot, whatever fell meanwhile"
+            (trace.copy_node, trace.copy_entry_block),
+            (reference.copy_node, reference.copy_entry_block),
+            "the operation copies against its snapshot, whatever fell meanwhile"
         );
     }
+    // Releasing a ticket of a foreign registry cannot change what this
+    // store's own registry currently holds, so it cannot change which dead
+    // slots this operation may reuse either.
+    let (foreign, _) = run(Release::Foreign);
+    assert_eq!(
+        foreign.write_node, reference.write_node,
+        "an unrelated registry's release does not change this store's live held set"
+    );
 }
 
 #[test]

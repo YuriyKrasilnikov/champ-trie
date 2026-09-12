@@ -49,7 +49,11 @@ where
     let entries = match f1.cmp(&f2) {
         Ordering::Equal => {
             let child = create_subtree(store, e1, e2, node::next_shift(shift));
-            let child_adhash = store.get_node(child).adhash();
+            // The child holds exactly these two entries however deep the
+            // split went, so its `AdHash` is their sum regardless — reading
+            // it back would also see a reused slot's dead content before
+            // its planned write lands.
+            let child_adhash = c1.wrapping_add(c2);
             store.tracer_mut().read_entry();
             let data = store.alloc_entries([]);
             let children = store.alloc_children([child]);

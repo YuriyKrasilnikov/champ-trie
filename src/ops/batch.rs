@@ -8,7 +8,7 @@ use std::hash::Hash;
 use safe_bump::{Block, Idx};
 
 use crate::node::{self, Entry, Node};
-use crate::ops::blocks::{clone_entry, replace_child, replace_entry};
+use crate::ops::blocks::{clone_entry, replace_children, replace_entries};
 use crate::store::ChampStore;
 
 mod collision;
@@ -257,9 +257,10 @@ where
 /// previously unoccupied fragment or splits an inline entry into a child;
 /// whenever it stays the same, every slot named by `inline_entries` (drained
 /// in bitmap position order) is either the untouched entry at its position or
-/// the entry that overwrites it, so each replaced slot can be patched in
-/// place instead of rebuilding the whole block. Returns the block that holds
-/// the entries after commit and whether any slot in it actually changed.
+/// the entry that overwrites it, so every replaced slot is placed by one
+/// [`replace_entries`] call instead of rebuilding the whole block one slot at
+/// a time. Returns the block that holds the entries after commit and whether
+/// any slot in it actually changed.
 fn place_inline_entries<K, V, S>(
     store: &mut S,
     parts: InnerParts<K, V>,
@@ -272,15 +273,14 @@ where
     S: ChampStore<K, V>,
 {
     if data_map == parts.data_map {
-        let mut block = parts.data;
-        let mut changed = false;
-        for (pos, entry) in inline_entries.drain(..).enumerate() {
-            if let PendingInlineEntry::Owned(entry) = entry {
-                block = replace_entry(store, block, pos, entry);
-                changed = true;
-            }
-        }
-        (block, changed)
+        let changes = inline_entries
+            .drain(..)
+            .enumerate()
+            .filter_map(|(pos, entry)| match entry {
+                PendingInlineEntry::Owned(entry) => Some((pos, entry)),
+                PendingInlineEntry::Reuse(_) => None,
+            });
+        replace_entries(store, parts.data, changes)
     } else {
         store.tracer_mut().copy_entry_block();
         let materialized: Vec<_> = inline_entries
@@ -300,10 +300,10 @@ where
 /// previously unoccupied or purely inline fragment; whenever it stays the
 /// same, every pointer named by `children` (drained in bitmap position
 /// order) is either the untouched pointer at its position or the outcome of
-/// recursing into the existing child there, so each can be placed by
-/// patching that one pointer instead of rebuilding the whole block. Returns
-/// the block that holds the pointers after commit and whether any pointer in
-/// it actually changed.
+/// recursing into the existing child there, so every changed pointer is
+/// placed by one [`replace_children`] call instead of rebuilding the whole
+/// block one pointer at a time. Returns the block that holds the pointers
+/// after commit and whether any pointer in it actually changed.
 fn place_children<K, V, S>(
     store: &mut S,
     parts: InnerParts<K, V>,
@@ -314,16 +314,15 @@ where
     S: ChampStore<K, V>,
 {
     if node_map == parts.node_map {
-        let mut block = parts.children;
-        let mut changed = false;
-        for (pos, new_child) in children.drain(..).enumerate() {
-            let old_child = *store.get_child(node::block_index(parts.children, pos));
-            if new_child != old_child {
-                block = replace_child(store, block, pos, new_child);
-                changed = true;
-            }
-        }
-        (block, changed)
+        let changes: Vec<(usize, Idx<Node<K, V>>)> = children
+            .drain(..)
+            .enumerate()
+            .filter(|&(pos, new_child)| {
+                let old_child = *store.get_child(node::block_index(parts.children, pos));
+                new_child != old_child
+            })
+            .collect();
+        replace_children(store, parts.children, changes.into_iter())
     } else {
         store.tracer_mut().copy_child_block();
         (store.alloc_children(children.drain(..)), true)
