@@ -1,7 +1,7 @@
 //! The memory policy's retained-scratch ceiling: what a mutation keeps warm
 //! and what it releases.
 
-use crate::{ChampMap, MemoryPolicy};
+use crate::{ChampMap, ChampMapSync, MemoryPolicy};
 
 fn overwrite_batch(n: u64) -> Vec<(u64, u64)> {
     (0..n).map(|k| (k, k + 1)).collect()
@@ -84,6 +84,23 @@ fn set_memory_policy_takes_effect_on_the_next_mutation() {
 
     map.insert(1, 10);
     assert_eq!(scratch_bytes(&map), 0);
+}
+
+#[test]
+fn with_policy_through_the_sync_facade_is_observed_in_its_report() {
+    let mut map: ChampMapSync<u64, u64> =
+        ChampMapSync::with_policy(MemoryPolicy::new().with_retained_scratch_bytes(0));
+    assert_eq!(map.memory_policy().retained_scratch_bytes, 0);
+
+    let keys: Vec<(u64, u64)> = (0..1_000_u64).map(|k| (k, k)).collect();
+    map.extend(keys);
+    map.batch_extend(overwrite_batch(1_000));
+    assert_eq!(
+        map.memory_report().scratch.scratch_bytes(),
+        0,
+        "a zero-retention policy set through the sync facade's constructor \
+         frees scratch after every mutation, same as the primary facade"
+    );
 }
 
 #[test]
