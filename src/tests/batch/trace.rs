@@ -106,11 +106,9 @@ fn batch_overwrite_without_a_live_checkpoint_patches_every_entry_in_place() {
 #[test]
 fn typed_plan_retains_far_fewer_bytes_per_entry_than_one_tagged_union() {
     // Building 64 keys by single inserts and then overwriting all of them
-    // measured 11 264 bytes retained under the old plan, one `Vec` of a
-    // tagged union sized for its largest variant (a node record, 88 bytes
-    // on this build) regardless of what each command actually carried: 176
-    // bytes for every overwritten entry. The typed plan retains an order of
-    // magnitude less for the same two calls.
+    // exercises every one of the plan's four typed buffers — entry_targets,
+    // fingerprint_patches, node_patches and child_patches — each sized only
+    // for what it actually carries, never for the largest possible command.
     let base: Vec<(u32, u32)> = (0..64_u32).map(|key| (key, key)).collect();
     let batch: Vec<(u32, u32)> = (0..64_u32).map(|key| (key, key + 1)).collect();
     let mut map = naive_map(&base);
@@ -124,7 +122,7 @@ fn typed_plan_retains_far_fewer_bytes_per_entry_than_one_tagged_union() {
     let per_entry = plan_bytes / batch_len;
     assert!(
         per_entry < 60,
-        "typed plan should retain well under the old union's 176 B/entry, got {per_entry} B/entry"
+        "the typed plan retains at most 60 B per overwritten entry, got {per_entry} B/entry"
     );
 }
 
