@@ -178,6 +178,33 @@ fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
     assert_every_operation_is_refused(&mut map, &child_c1[0], &fresh, disposable_spy, Some(held));
 }
 
+#[test]
+fn applied_commands_are_cleared_between_write_windows() {
+    let mut map = ChampMap::build_from_iter([(1_u64, 10_u32), (2, 20)]);
+
+    // An uninjected in-place overwrite runs its window to completion and
+    // leaves the record of that window's commands behind.
+    map.batch_extend([(1_u64, 11_u32)]);
+    assert_eq!(
+        map.applied(),
+        &[CommandKind::Entry, CommandKind::Node][..],
+        "the first window's commands are recorded"
+    );
+
+    // A second window opens for another overwrite; injecting a panic on its
+    // entry write shows the record was cleared rather than extended with
+    // the first window's commands.
+    map.tracer_mut().write_entry = u64::MAX;
+    assert!(refused(|| map.batch_extend([(2_u64, 21_u32)])));
+    map.tracer_mut().write_entry = 0;
+
+    assert_eq!(
+        map.applied(),
+        &[CommandKind::Entry][..],
+        "the record holds only the current window's commands"
+    );
+}
+
 /// Value whose drop counts itself and panics on the call numbered
 /// `panic_at`, shared across every instance of one scenario.
 struct CountedDrop {
