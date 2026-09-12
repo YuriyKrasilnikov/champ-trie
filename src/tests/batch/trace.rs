@@ -225,6 +225,28 @@ fn batch_with_a_live_checkpoint_copies_each_touched_node_at_most_once() {
 }
 
 #[test]
+fn batch_with_inserts_above_the_front_copies_fewer_nodes_than_visited() {
+    let base = workload(1, 200, 127);
+    let extra = workload(3, 20, 127);
+    let batch = workload(2, 150, 127);
+    let mut map = naive_map(&base);
+    let _held = map.checkpoint();
+    for (key, value) in extra {
+        map.insert(key, value);
+    }
+
+    let before = *map.tracer();
+    map.batch_extend(batch);
+    let delta = map.tracer().subtract(&before);
+
+    assert!(delta.copy_node > 0, "the route below the front is copied");
+    assert!(
+        delta.copy_node < delta.visit_node,
+        "a node inserted above the front is visited but not copied"
+    );
+}
+
+#[test]
 fn batch_under_a_checkpoint_with_nodes_above_the_front_bounds_allocation() {
     fn total((nodes, entries, collisions): (usize, usize, usize)) -> usize {
         nodes + entries + collisions
