@@ -153,3 +153,54 @@ fn a_reused_block_s_old_content_is_not_dropped_while_its_write_window_is_open() 
         "dropping the unusable map runs every destructor it was still holding"
     );
 }
+
+/// A block that died while a checkpoint held its position is protected: no
+/// held checkpoint's saved length reaching that far means it cannot be a
+/// live checkpoint's own state, so a rollback to exactly that checkpoint
+/// resurrects it — the checkpoint's restored version never held the block
+/// dead in the first place.
+#[test]
+fn rolling_back_to_the_checkpoint_that_protected_a_death_resurrects_it() {
+    let mut map: ChampMap<u64, u64> = ChampMap::new();
+    map.insert(1, 10);
+    let target = map.checkpoint();
+    map.insert(1, 20);
+    assert!(
+        map.reusable().nodes > 0,
+        "the overwritten root is dead, protected by the held checkpoint"
+    );
+
+    map.rollback(target);
+
+    assert_eq!(
+        map.reusable(),
+        crate::ArenaCounts::default(),
+        "the death postdates the checkpoint it restores, so it is live again"
+    );
+    assert_eq!(map.get(&1), Some(&10));
+}
+
+/// A block that died before a checkpoint existed is not part of what that
+/// checkpoint restores either way: rolling back to it leaves the death
+/// exactly as reusable as it already was.
+#[test]
+fn rolling_back_to_a_checkpoint_taken_after_a_death_leaves_it_reusable() {
+    let mut map: ChampMap<u64, u64> = ChampMap::new();
+    map.insert(1, 10);
+    let outer = map.checkpoint();
+    map.insert(1, 20);
+    let target = map.checkpoint();
+    assert!(
+        map.reusable().nodes > 0,
+        "the root overwritten between the two checkpoints is dead"
+    );
+
+    map.rollback(target);
+
+    assert!(
+        map.reusable().nodes > 0,
+        "the death predates the checkpoint just restored, so it stays reusable"
+    );
+    assert_eq!(map.get(&1), Some(&20));
+    drop(outer);
+}
