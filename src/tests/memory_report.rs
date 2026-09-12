@@ -11,7 +11,7 @@ fn triple(counts: ArenaCounts) -> (usize, usize, usize) {
     (counts.nodes, counts.entries, counts.children)
 }
 
-fn assert_consistent(map: &ChampMap<u64, u64>, report: MemoryReport) {
+fn assert_consistent(map: &ChampMap<u64, u64>, report: &MemoryReport) {
     assert_eq!(triple(report.allocated), map.arena_len());
     assert_eq!(
         report.live.entries,
@@ -61,7 +61,11 @@ fn assert_consistent(map: &ChampMap<u64, u64>, report: MemoryReport) {
     assert_eq!(report.live_bytes(), report.live.bytes(report.slot_bytes));
     assert_eq!(
         report.capacity_bytes(),
-        report.capacity.bytes(report.slot_bytes) + report.scratch.scratch_bytes()
+        report.capacity.bytes(report.slot_bytes)
+            + report.scratch.scratch_bytes()
+            + report.dead_tracking_bytes.nodes
+            + report.dead_tracking_bytes.entries
+            + report.dead_tracking_bytes.children
     );
 }
 
@@ -104,7 +108,7 @@ fn an_empty_map_reports_nothing_allocated() {
     assert_eq!(report.live, ArenaCounts::default());
     assert_eq!(report.dead(), ArenaCounts::default());
     assert_eq!(report.allocated_bytes(), 0);
-    assert_consistent(&map, report);
+    assert_consistent(&map, &report);
 }
 
 #[test]
@@ -114,7 +118,7 @@ fn an_insert_loop_allocates_more_than_it_keeps_live() {
         map.insert(k.wrapping_mul(0x9E37_79B9_7F4A_7C15), k);
     }
     let report = map.memory_report();
-    assert_consistent(&map, report);
+    assert_consistent(&map, &report);
     assert!(
         report.dead().children > report.live.children,
         "repeated single inserts leave more dead child slots than live ones: {report:?}"
@@ -133,7 +137,7 @@ fn bulk_construction_leaves_no_dead_slots() {
         (0..2_000u64).map(|k| (k.wrapping_mul(0x9E37_79B9_7F4A_7C15), k)),
     );
     let report = map.memory_report();
-    assert_consistent(&map, report);
+    assert_consistent(&map, &report);
     assert_eq!(report.dead(), ArenaCounts::default());
     assert_eq!(report.reusable, ArenaCounts::default());
     assert_eq!(report.allocated_bytes(), report.live_bytes());
@@ -151,7 +155,7 @@ fn a_whole_map_rebuild_reclaims_dead_slots() {
     );
     map.extend_rebuild_whole_map(std::iter::empty());
     let report = map.memory_report();
-    assert_consistent(&map, report);
+    assert_consistent(&map, &report);
     assert_eq!(report.dead(), ArenaCounts::default());
     assert_eq!(report.reusable, ArenaCounts::default());
     assert_eq!(map.len(), 500);
@@ -171,7 +175,7 @@ fn rollback_returns_the_allocated_counts_to_the_checkpoint() {
     assert!(map.memory_report().allocated.nodes > at_checkpoint.allocated.nodes);
     map.rollback(cp);
     let report = map.memory_report();
-    assert_consistent(&map, report);
+    assert_consistent(&map, &report);
     assert_eq!(report.allocated, at_checkpoint.allocated);
     assert_eq!(report.live, at_checkpoint.live);
 }
@@ -186,7 +190,7 @@ fn removals_and_collisions_keep_the_live_counts_consistent() {
         map.remove(&k);
     }
     let report = map.memory_report();
-    assert_consistent(&map, report);
+    assert_consistent(&map, &report);
     assert_eq!(report.live.entries, 200);
 }
 

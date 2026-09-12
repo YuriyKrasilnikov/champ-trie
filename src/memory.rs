@@ -97,8 +97,12 @@ pub struct CheckpointCounts {
 /// slots the trie still references, and `reusable` counts the rest: every
 /// slot no longer referenced is tracked as available for the next
 /// allocation of its width the moment it stops being live, and stays
-/// tracked across a rollback that undoes a later reuse of it. `checkpoints`
-/// counts the records the map keeps for its checkpoint handles.
+/// tracked across a rollback that undoes a later reuse of it — unless
+/// tracking it would push an arena's own bookkeeping past
+/// `MemoryPolicy::dead_tracking_bytes`, in which case it is left allocated
+/// but untracked instead, and `reusable` undercounts `dead` by exactly
+/// those slots. `checkpoints` counts the records the map keeps for its
+/// checkpoint handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryReport {
     /// Slots allocated in each arena since construction or the last
@@ -110,7 +114,8 @@ pub struct MemoryReport {
     pub live: ArenaCounts,
     /// Slots no longer referenced by the live trie, tracked as available
     /// for the next allocation of their width, in each arena: equal to
-    /// `allocated` minus `live`.
+    /// `allocated` minus `live` except where the dead-tracking ceiling was
+    /// reached, where it is less.
     pub reusable: ArenaCounts,
     /// Bytes one slot of each arena occupies.
     pub slot_bytes: ArenaCounts,
@@ -118,11 +123,16 @@ pub struct MemoryReport {
     pub checkpoints: CheckpointCounts,
     /// Capacity of the scratch buffers the memory policy governs.
     pub scratch: ScratchCounts,
+    /// Bytes each arena's own dead-block and reuse bookkeeping occupies —
+    /// the dead deque, the free lists and the reuse journal — capped
+    /// independently per arena by `MemoryPolicy::dead_tracking_bytes`.
+    pub dead_tracking_bytes: ArenaCounts,
 }
 
 impl MemoryReport {
     /// Allocated slots the live trie no longer references, per arena: equal
-    /// to `reusable` in every arena, since every such slot is tracked.
+    /// to `reusable` in every arena, unless some arena's dead-tracking
+    /// ceiling was reached, in which case `reusable` is less there.
     #[must_use]
     pub const fn dead(self) -> ArenaCounts {
         self.allocated.saturating_sub(self.live)
@@ -141,9 +151,13 @@ impl MemoryReport {
     }
 
     /// Bytes reserved by the arenas' and the scratch buffers' backing
-    /// storage.
+    /// storage, plus the dead-block and reuse bookkeeping bytes.
     #[must_use]
     pub const fn capacity_bytes(self) -> usize {
-        self.capacity.bytes(self.slot_bytes) + self.scratch.scratch_bytes()
+        self.capacity.bytes(self.slot_bytes)
+            + self.scratch.scratch_bytes()
+            + self.dead_tracking_bytes.nodes
+            + self.dead_tracking_bytes.entries
+            + self.dead_tracking_bytes.children
     }
 }

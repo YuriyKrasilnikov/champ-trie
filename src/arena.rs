@@ -347,6 +347,19 @@ impl<K, V> ChampArena<K, V> {
             children: self.reuse_children.reusable_slots(&self.children),
         }
     }
+
+    /// Bytes each arena's own dead-block and reuse bookkeeping occupies:
+    /// the dead deque, the free lists and the reuse journal. Not slot
+    /// counts — these are the fields' own stack sizes times how many
+    /// entries each arena holds, capped independently by
+    /// [`MemoryPolicy::dead_tracking_bytes`].
+    pub(crate) fn dead_tracking_bytes(&self) -> ArenaCounts {
+        ArenaCounts {
+            nodes: self.reuse_nodes.tracking_bytes(),
+            entries: self.reuse_entries.tracking_bytes(),
+            children: self.reuse_children.tracking_bytes(),
+        }
+    }
 }
 
 impl<K, V> Default for ChampArena<K, V> {

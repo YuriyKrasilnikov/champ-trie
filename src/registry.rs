@@ -309,6 +309,18 @@ impl Registry {
         self.locked(|slots| (slots.tail != NONE).then(|| slots.records[slots.tail].seq))
     }
 
+    /// Sequence number of the oldest held, undiscarded checkpoint, or
+    /// `None` when none is held. O(1).
+    ///
+    /// No sequence number below this one names a checkpoint any future
+    /// rollback could ever target, since a rollback only targets a
+    /// currently held checkpoint: bookkeeping keyed to a sequence number at
+    /// or below this one — reuse journals in particular — can be discarded
+    /// once it falls behind it.
+    pub fn oldest_held_seq(&self) -> Option<u64> {
+        self.locked(|slots| (slots.head != NONE).then(|| slots.records[slots.head].seq))
+    }
+
     /// Number of record slots, free ones included.
     #[cfg(test)]
     pub fn slot_count(&self) -> usize {

@@ -86,23 +86,24 @@ struct Window {
     report: Option<MemoryReport>,
 }
 
-fn window(report: Option<MemoryReport>) -> Window {
+fn window(report: Option<&MemoryReport>) -> Window {
     Window {
         requested: REQUESTED.load(Ordering::Relaxed),
         live: LIVE.load(Ordering::Relaxed),
         peak_live: PEAK.load(Ordering::Relaxed),
         vm_hwm_kib: vm_hwm_kib(),
-        report,
+        report: report.copied(),
     }
 }
 
-fn report_json(r: MemoryReport) -> String {
+fn report_json(r: &MemoryReport) -> String {
     format!(
         "{{\"allocated\":[{},{},{}],\"live\":[{},{},{}],\"reusable\":[{},{},{}],\
          \"capacity\":[{},{},{}],\
          \"slot_bytes\":[{},{},{}],\"allocated_bytes\":{},\"live_bytes\":{},\
          \"capacity_bytes\":{},\"checkpoints_held\":{},\"checkpoint_records\":{},\
-         \"checkpoint_record_bytes\":{},\"scratch_bytes\":{}}}",
+         \"checkpoint_record_bytes\":{},\"scratch_bytes\":{},\
+         \"dead_tracking_bytes\":[{},{},{}]}}",
         r.allocated.nodes,
         r.allocated.entries,
         r.allocated.children,
@@ -125,11 +126,17 @@ fn report_json(r: MemoryReport) -> String {
         r.checkpoints.records,
         r.checkpoints.record_bytes,
         r.scratch.scratch_bytes(),
+        r.dead_tracking_bytes.nodes,
+        r.dead_tracking_bytes.entries,
+        r.dead_tracking_bytes.children,
     )
 }
 
 fn window_json(name: &str, w: &Window) -> String {
-    let report = w.report.map_or_else(|| "null".to_string(), report_json);
+    let report = w
+        .report
+        .as_ref()
+        .map_or_else(|| "null".to_string(), report_json);
     format!(
         "\"{name}\":{{\"requested_bytes\":{},\"live_bytes\":{},\"peak_live_bytes\":{},\"vm_hwm_kib\":{},\"map\":{report}}}",
         w.requested, w.live, w.peak_live, w.vm_hwm_kib
@@ -162,11 +169,11 @@ fn growth(count: u64) -> Windows {
     for key in keys(count) {
         map.insert(key, key);
     }
-    let built = window(Some(map.memory_report()));
+    let built = window(Some(&map.memory_report()));
     for key in keys(count) {
         map.insert(key, key + 1);
     }
-    let worked = window(Some(map.memory_report()));
+    let worked = window(Some(&map.memory_report()));
     drop(map);
     vec![
         ("built", built),
@@ -179,7 +186,7 @@ fn growth(count: u64) -> Windows {
 /// is reported twice.
 fn bulk(count: u64) -> Windows {
     let map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(count).map(|k| (k, k)));
-    let built = window(Some(map.memory_report()));
+    let built = window(Some(&map.memory_report()));
     drop(map);
     vec![
         ("built", built),
@@ -202,9 +209,9 @@ fn every_1000(count: u64, held: bool) -> Windows {
         }
         map.insert(key, key);
     }
-    let built = window(Some(map.memory_report()));
+    let built = window(Some(&map.memory_report()));
     drop(checkpoints);
-    let worked = window(Some(map.memory_report()));
+    let worked = window(Some(&map.memory_report()));
     drop(map);
     vec![
         ("built", built),
@@ -218,11 +225,11 @@ fn every_1000(count: u64, held: bool) -> Windows {
 fn checkpoints(count: u64) -> Windows {
     let map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(1_000_000).map(|k| (k, k)));
     let handles: Vec<ChampCheckpoint<u64, u64>> = keys(count).map(|_| map.checkpoint()).collect();
-    let held = window(Some(map.memory_report()));
+    let held = window(Some(&map.memory_report()));
     drop(handles);
     let one = map.checkpoint();
     let clones: Vec<ChampCheckpoint<u64, u64>> = keys(count).map(|_| one.clone()).collect();
-    let with_clones = window(Some(map.memory_report()));
+    let with_clones = window(Some(&map.memory_report()));
     drop(clones);
     drop(one);
     drop(map);
@@ -239,11 +246,11 @@ fn checkpoints(count: u64) -> Windows {
 fn overlap(count: u64, policy: MemoryPolicy) -> Windows {
     let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(count).map(|k| (k, k)));
     map.set_memory_policy(policy);
-    let built = window(Some(map.memory_report()));
+    let built = window(Some(&map.memory_report()));
     map.batch_extend(keys(count).map(|k| (k, k + 1)));
-    let overwritten = window(Some(map.memory_report()));
+    let overwritten = window(Some(&map.memory_report()));
     map.insert(count, 0);
-    let settled = window(Some(map.memory_report()));
+    let settled = window(Some(&map.memory_report()));
     drop(map);
     vec![
         ("built", built),

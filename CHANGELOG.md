@@ -96,6 +96,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs 13.3x without reuse; a checkpoint held for the whole build
   allocates the same either way, since nothing below it is ever free to
   reuse; measured on one host with `examples/memprobe.rs`.
+- Tracking a dead block protected by a held checkpoint, or a completed
+  reuse for a rollback to undo, costs bytes of its own; each arena's dead
+  deque, free lists and reuse journal are capped by
+  `MemoryPolicy::dead_tracking_bytes`, past which a death is left
+  allocated but untracked instead — the arena keeps the same slot either
+  way, only the bookkeeping for it is skipped. `MemoryReport` gains
+  `dead_tracking_bytes: ArenaCounts`, included in `capacity_bytes`. A
+  build of 1 000 000 single inserts holding every one of 1000 checkpoints
+  to the end peaks at 771 MiB resident under the eight-mebibyte default,
+  against 887 MiB with the cap disabled; a build releasing each
+  checkpoint before the next one peaks at 72 MiB either way, since a
+  journal entry is discarded as soon as no held checkpoint could still
+  need it, well before any cap is reached; measured on one host with
+  `examples/memprobe.rs`.
 
 ### Added
 
@@ -110,7 +124,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   visible in `MemoryReport.scratch`, and `0` frees every buffer after
   every operation. `ChampMap::with_policy`, `set_memory_policy` and
   `memory_policy` construct, set and read the policy; `ChampMapSync`
-  mirrors `with_policy`.
+  mirrors `with_policy`. `dead_tracking_bytes` and `with_dead_tracking_bytes`
+  govern the same ceiling for each arena's dead-block and reuse
+  bookkeeping, eight mebibytes by default.
 
 - `ChampMap::validate_checkpoint` reports whether a checkpoint would be
   accepted by a rollback, without changing the map.

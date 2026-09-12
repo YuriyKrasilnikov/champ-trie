@@ -83,13 +83,14 @@ fn settle_dying<H, I>(
     reuse: &mut ReuseState<H>,
     arena: CheckpointArena,
     registry: Option<&Registry>,
+    budget: usize,
 ) where
     H: Handle,
     I: IntoIterator<Item = H>,
 {
     for handle in dying {
         let idx = handle.probe().slot();
-        reuse.die(handle, protecting_window(registry, arena, idx));
+        reuse.die(handle, protecting_window(registry, arena, idx), budget);
     }
 }
 
@@ -215,6 +216,7 @@ impl<K, V> ChampArena<K, V> {
     /// at commit, after every write the plan carries has been applied.
     pub(super) fn commit_dying(&mut self) {
         let registry = self.registry.get().map(|registry| &**registry);
+        let budget = self.policy.dead_tracking_bytes;
         // Draining each container in place, rather than replacing it with a
         // fresh one, keeps its backing storage warm for the next operation:
         // `dying_nodes`'s capacity, and every width bucket `dying_entries`
@@ -225,6 +227,7 @@ impl<K, V> ChampArena<K, V> {
             &mut self.reuse_nodes,
             CheckpointArena::Nodes,
             registry,
+            budget,
         );
         settle_dying(
             self.dying_entries
@@ -233,6 +236,7 @@ impl<K, V> ChampArena<K, V> {
             &mut self.reuse_entries,
             CheckpointArena::Entries,
             registry,
+            budget,
         );
         settle_dying(
             self.dying_children
@@ -241,6 +245,7 @@ impl<K, V> ChampArena<K, V> {
             &mut self.reuse_children,
             CheckpointArena::Children,
             registry,
+            budget,
         );
         // Every within-plan reuse this operation made is now published:
         // reading it is ordinary, no longer a within-plan hazard.

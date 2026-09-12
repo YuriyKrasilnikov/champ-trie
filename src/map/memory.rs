@@ -92,6 +92,7 @@ impl<K, V> ChampMap<K, V> {
                 },
             ),
             scratch: self.store.scratch_counts(),
+            dead_tracking_bytes: self.store.dead_tracking_bytes(),
         }
     }
 }

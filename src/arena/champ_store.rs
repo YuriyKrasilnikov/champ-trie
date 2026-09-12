@@ -62,7 +62,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             return idx;
         }
         let registry = self.registry.get().map(|registry| &**registry);
-        if let Some(idx) = self.reuse_nodes.try_reuse(1, &self.nodes, registry) {
+        let budget = self.policy.dead_tracking_bytes;
+        if let Some(idx) = self.reuse_nodes.try_reuse(1, &self.nodes, registry, budget) {
             self.node_patches.push((idx, node));
             return idx;
         }
@@ -84,7 +85,9 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.tracer.alloc_entry_block();
         let block = self.take_plan_dying_entries(len).or_else(|| {
             let registry = self.registry.get().map(|registry| &**registry);
-            self.reuse_entries.try_reuse(len, &self.entries, registry)
+            let budget = self.policy.dead_tracking_bytes;
+            self.reuse_entries
+                .try_reuse(len, &self.entries, registry, budget)
         });
         if let Some(block) = block {
             for (offset, entry) in values.into_iter().enumerate() {
@@ -117,7 +120,9 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.tracer.alloc_child_block();
         let block = self.take_plan_dying_children(len).or_else(|| {
             let registry = self.registry.get().map(|registry| &**registry);
-            self.reuse_children.try_reuse(len, &self.children, registry)
+            let budget = self.policy.dead_tracking_bytes;
+            self.reuse_children
+                .try_reuse(len, &self.children, registry, budget)
         });
         if let Some(block) = block {
             for (offset, child) in values.into_iter().enumerate() {

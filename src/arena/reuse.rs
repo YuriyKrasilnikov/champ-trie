@@ -28,8 +28,20 @@
 //! had at its original death, unless that death itself postdates the
 //! rollback target — in which case the target's own version already held
 //! the handle live, and the ordinary live-trie count already reports it.
+//!
+//! Tracking a protected death or a reuse costs bytes of its own — the dead
+//! deque, the free lists and the journal are all bookkeeping, not live data
+//! — so each is capped by a byte budget (see [`die`] and
+//! [`try_reuse`](ReuseState::try_reuse)): past the cap, a protected death is
+//! not recorded and stays allocated but untracked, exactly as it would
+//! without this bookkeeping at all, and a reuse is not journaled, so a
+//! rollback that would have undone it instead leaves it allocated and
+//! untracked. Both are the same safe direction the model already allows for
+//! a truncated-away entry: `reusable` only ever undercounts `dead`, never
+//! overcounts it.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::mem::size_of;
 
 use safe_bump::{Arena, Block, Idx};
 
@@ -75,24 +87,35 @@ impl<T> Handle for Block<T> {
     }
 }
 
+/// Narrows a registry sequence number for storage in [`DeadBlock`] and
+/// [`ReuseRecord`].
+///
+/// Invariant: one storage epoch issues at most `u32::MAX` checkpoints.
+/// `Registry::register` counts every one with a `checked_add` on a `u64`
+/// counter, so a real epoch would exhaust memory issuing checkpoint records
+/// long before this bound could be reached.
+fn seq_to_u32(seq: u64) -> u32 {
+    u32::try_from(seq).expect("a storage epoch stays within u32::MAX checkpoints")
+}
+
 /// Sequence numbers naming the checkpoints held around a block's death: the
 /// oldest and newest one whose saved length reached its position, and the
 /// registry's next sequence number at that moment (see [`DeadBlock`]).
-type DeathWindow = (u64, u64, u64);
+type DeathWindow = (u32, u32, u32);
 
 /// A dead handle still possibly reachable from a held checkpoint's version.
 struct DeadBlock<H> {
     handle: H,
     /// Sequence number of the oldest held checkpoint, at the moment this
     /// block died, whose saved length exceeded the block's position.
-    first: u64,
+    first: u32,
     /// Sequence number of the newest held checkpoint at the same moment.
-    last: u64,
+    last: u32,
     /// The registry's next sequence number at the moment this block died:
     /// every checkpoint created afterward has a sequence number at or
     /// beyond this value, and every one held at the time of death has a
     /// smaller one.
-    death_seq: u64,
+    death_seq: u32,
 }
 
 /// One handle this state already handed back to an allocation, in the order
@@ -102,7 +125,7 @@ struct ReuseRecord<H> {
     /// This reuse's place in the registry's sequence: a rollback to a
     /// checkpoint created strictly before this value undoes the reuse — the
     /// restored version was taken before the reuse happened.
-    reuse_seq: u64,
+    reuse_seq: u32,
     /// The window that protected `handle` at its original death, when it
     /// came from the dead deque; `None` when it came from the free list,
     /// having died with no held checkpoint reaching its position — safe to
@@ -146,19 +169,40 @@ impl<H: Handle> ReuseState<H> {
         }
     }
 
+    /// Bytes this state's own bookkeeping occupies: the dead deque, the free
+    /// lists and the reuse journal, each counted at one entry's stack size
+    /// times how many are held (heap payloads inside `H` itself, if any,
+    /// belong to the arena, not to this count).
+    pub(super) fn tracking_bytes(&self) -> usize {
+        self.dead.len() * size_of::<DeadBlock<H>>()
+            + self.free.values().map(Vec::len).sum::<usize>() * size_of::<H>()
+            + self.reused.len() * size_of::<ReuseRecord<H>>()
+    }
+
     /// Records `handle` as dead, protected by the checkpoints in `window =
     /// (first, last, death_seq)` (see [`DeadBlock`]), or, when `window` is
     /// `None`, free at once: the handle's position was already at or beyond
     /// its arena's front, so no held checkpoint's saved length reaches it.
-    pub(super) fn die(&mut self, handle: H, window: Option<DeathWindow>) {
+    ///
+    /// A protected death is dropped instead — untracked, exactly as if
+    /// reuse did not exist for it — when recording it would push this
+    /// state's tracking bytes past `budget`; an unprotected one always goes
+    /// to the free list, uncapped, since free entries are cheap to hold and
+    /// self-limiting as allocations consume them.
+    pub(super) fn die(&mut self, handle: H, window: Option<(u64, u64, u64)>, budget: usize) {
         match window {
             None => self.push_free(handle),
-            Some((first, last, death_seq)) => self.dead.push_back(DeadBlock {
-                handle,
-                first,
-                last,
-                death_seq,
-            }),
+            Some((first, last, death_seq)) => {
+                if self.tracking_bytes() + size_of::<DeadBlock<H>>() > budget {
+                    return;
+                }
+                self.dead.push_back(DeadBlock {
+                    handle,
+                    first: seq_to_u32(first),
+                    last: seq_to_u32(last),
+                    death_seq: seq_to_u32(death_seq),
+                });
+            }
         }
     }
 
@@ -174,19 +218,20 @@ impl<H: Handle> ReuseState<H> {
     /// against `registry` — one no longer protected becomes free and, if its
     /// width matches, is returned directly instead of round-tripping through
     /// the free list; one still protected is rotated to the back for a later
-    /// attempt. A handle this call returns is journaled so a later rollback
-    /// can undo the reuse. Returns `None` when neither source has a usable
-    /// candidate, leaving the caller to allocate fresh.
+    /// attempt. A handle this call returns is journaled, within `budget`, so
+    /// a later rollback can undo the reuse. Returns `None` when neither
+    /// source has a usable candidate, leaving the caller to allocate fresh.
     pub(super) fn try_reuse(
         &mut self,
         width: usize,
         arena: &Arena<H::Item>,
         registry: Option<&Registry>,
+        budget: usize,
     ) -> Option<H> {
         if let Some(bucket) = self.free.get_mut(&width) {
             while let Some(handle) = bucket.pop() {
                 if arena.is_valid(handle.probe()) {
-                    self.record_reuse(handle, registry, None);
+                    self.record_reuse(handle, registry, None, budget);
                     return Some(handle);
                 }
             }
@@ -201,14 +246,19 @@ impl<H: Handle> ReuseState<H> {
                 // A rollback truncated this slot away; it is gone for good.
                 continue;
             }
-            let held = registry.is_some_and(|r| r.held_in(candidate.first, candidate.last));
+            let held = registry
+                .is_some_and(|r| r.held_in(u64::from(candidate.first), u64::from(candidate.last)));
             if held {
                 self.dead.push_back(candidate);
                 continue;
             }
             if found.is_none() && candidate.handle.width() == width {
-                let window = (candidate.first, candidate.last, candidate.death_seq);
-                self.record_reuse(candidate.handle, registry, Some(window));
+                let window = (
+                    u64::from(candidate.first),
+                    u64::from(candidate.last),
+                    u64::from(candidate.death_seq),
+                );
+                self.record_reuse(candidate.handle, registry, Some(window), budget);
                 found = Some(candidate.handle);
             } else {
                 self.push_free(candidate.handle);
@@ -220,19 +270,54 @@ impl<H: Handle> ReuseState<H> {
     /// Journals a completed reuse of `handle`, so a rollback to a checkpoint
     /// created before it can undo it. No registry means no checkpoint has
     /// ever been issued on this storage, so none ever could ask for this
-    /// reuse to be undone, and nothing is recorded.
+    /// reuse to be undone, and nothing is recorded. Recording is also
+    /// skipped, the same safe direction as [`die`](Self::die), when it would
+    /// push this state's tracking bytes past `budget`: a rollback that would
+    /// have undone this one reuse instead leaves the handle allocated and
+    /// untracked.
     fn record_reuse(
         &mut self,
         handle: H,
         registry: Option<&Registry>,
-        window: Option<DeathWindow>,
+        window: Option<(u64, u64, u64)>,
+        budget: usize,
     ) {
-        if let Some(registry) = registry {
-            self.reused.push_back(ReuseRecord {
-                handle,
-                reuse_seq: registry.next_seq(),
-                window,
-            });
+        let Some(registry) = registry else { return };
+        self.prune_reused(registry);
+        if self.tracking_bytes() + size_of::<ReuseRecord<H>>() > budget {
+            return;
+        }
+        let window = window.map(|(first, last, death_seq)| {
+            (seq_to_u32(first), seq_to_u32(last), seq_to_u32(death_seq))
+        });
+        self.reused.push_back(ReuseRecord {
+            handle,
+            reuse_seq: seq_to_u32(registry.next_seq()),
+            window,
+        });
+    }
+
+    /// Discards every journal entry no rollback could ever need again: one
+    /// with `reuse_seq` at or below the oldest checkpoint `registry` still
+    /// holds, or every entry when `registry` holds none. A rollback only
+    /// ever targets a currently held checkpoint, so nothing below that
+    /// bound is a reachable target from here on, and [`undo_reuses_after`]
+    /// would leave such an entry untouched anyway — pruning it early only
+    /// reclaims its bytes sooner.
+    ///
+    /// The journal is pushed in nondecreasing `reuse_seq` order and never
+    /// reordered, so the discarded entries are exactly a prefix: O(entries
+    /// pruned), and each entry is pruned at most once over its lifetime.
+    ///
+    /// [`undo_reuses_after`]: Self::undo_reuses_after
+    fn prune_reused(&mut self, registry: &Registry) {
+        let oldest_held = registry.oldest_held_seq().map(seq_to_u32);
+        while let Some(front) = self.reused.front() {
+            let prune = oldest_held.is_none_or(|oldest| front.reuse_seq <= oldest);
+            if !prune {
+                break;
+            }
+            self.reused.pop_front();
         }
     }
 
@@ -248,6 +333,7 @@ impl<H: Handle> ReuseState<H> {
     /// is not necessarily a suffix of the deque: this scans all of it
     /// rather than assuming one is.
     pub(super) fn discard_deaths_after(&mut self, target_seq: u64) {
+        let target_seq = seq_to_u32(target_seq);
         self.dead.retain(|dead| dead.death_seq <= target_seq);
     }
 
@@ -271,6 +357,7 @@ impl<H: Handle> ReuseState<H> {
     /// own root already reaches the handle, the ordinary live-trie count
     /// already reports it, and the entry is simply dropped.
     pub(super) fn undo_reuses_after(&mut self, target_seq: u64) {
+        let target_seq = seq_to_u32(target_seq);
         while let Some(record) = self.reused.back() {
             if record.reuse_seq <= target_seq {
                 break;
@@ -312,5 +399,25 @@ impl<H: Handle> ReuseState<H> {
             .map(|h| h.width())
             .sum();
         dead + free
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use std::mem::size_of;
+
+    use super::{DeadBlock, ReuseRecord};
+    use safe_bump::{Block, Idx};
+
+    /// Narrowing the protection window and the reuse sequence to `u32`
+    /// shrinks each `u64` field to `u32`, without adding padding beyond the
+    /// handle's own 8-byte alignment: `DeadBlock<Idx<_>>` is 40 bytes with
+    /// `u64` fields and 32 with `u32`; `DeadBlock<Block<_>>` is 48 and 40.
+    #[test]
+    fn narrowing_to_u32_compacts_dead_block_and_reuse_record() {
+        assert_eq!(size_of::<DeadBlock<Idx<()>>>(), 32);
+        assert_eq!(size_of::<DeadBlock<Block<()>>>(), 40);
+        assert_eq!(size_of::<ReuseRecord<Idx<()>>>(), 40);
+        assert_eq!(size_of::<ReuseRecord<Block<()>>>(), 48);
     }
 }

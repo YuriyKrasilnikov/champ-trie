@@ -325,14 +325,16 @@ cloned into the new block, and an overwritten value is returned as a clone.
   again. A checkpoint taken and released every 1000 inserts raises the
   peak to 72 MiB, since each release lets the blocks it alone protected be
   reused again; one held for the whole build instead forces every node
-  touched after it to stay copied and never reused, peaking far higher.
+  touched after it to stay copied and never reused, peaking at 771 MiB
+  under the default `MemoryPolicy::dead_tracking_bytes` ceiling on that
+  bookkeeping, or 887 MiB with the ceiling disabled.
   The arenas' reserved capacity is larger than their resident pages: the
   allocator holds 108 MiB for the million-insert map, of which 63 MiB are
   allocated slots. Build in bulk with `build_from_iter` or `batch_extend`;
   use checkpoint/rollback for speculative operations and
   `extend_rebuild_whole_map` for long-lived maps; `memory_report` shows the
-  allocated, live, reusable and dead slots of each arena and the
-  checkpoint records at any moment.
+  allocated, live, reusable and dead slots of each arena, the bytes their
+  bookkeeping occupies, and the checkpoint records at any moment.
 - **Scratch retention**: a batch's write plan, its entry buffer and its
   distinctness scratch stay warm between calls so a later mutation of
   similar shape need not reallocate them, but a call that leaves their
