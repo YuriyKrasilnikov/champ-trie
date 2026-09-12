@@ -233,6 +233,13 @@ fn applied_commands_are_cleared_between_write_windows() {
         "the first window's commands are recorded"
     );
 
+    // An identical, uninjected twin runs the second overwrite to completion,
+    // so its record is the full shape of the plan that overwrite builds.
+    let mut twin = ChampMap::build_from_iter([(1_u64, 10_u32), (2, 20)]);
+    twin.batch_extend([(1_u64, 11_u32)]);
+    twin.batch_extend([(2_u64, 21_u32)]);
+    let full_plan = twin.applied().to_vec();
+
     // A second window opens for another overwrite; injecting a panic on its
     // entry write shows the record was cleared rather than extended with
     // the first window's commands.
@@ -242,7 +249,7 @@ fn applied_commands_are_cleared_between_write_windows() {
 
     assert_eq!(
         map.applied(),
-        &[CommandKind::Entry][..],
+        &full_plan[..1],
         "the record holds only the current window's commands"
     );
 }
