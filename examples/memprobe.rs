@@ -10,6 +10,13 @@
 //! process's true peak, not an exact per-window reading of it — and can even
 //! come back lower than an earlier window's reading.
 //!
+//! `peak_live_bytes` is a per-window maximum: reading it resets the running
+//! maximum to the live bytes at that moment, so the *next* window's own
+//! `peak_live_bytes` covers only what happens between the two readings,
+//! never anything from an earlier window. `lifetime_peak_live_bytes` keeps
+//! the un-reset running maximum since the process started, for comparison
+//! against a reading taken this way.
+//!
 //! ```text
 //! cargo run --release --example memprobe -- growth 1000000
 //! cargo run --release --example memprobe -- every1000 1000000
@@ -27,7 +34,10 @@ struct Counting;
 
 static REQUESTED: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
+/// Running maximum of `LIVE` since the last time a window reading reset it.
 static PEAK: AtomicU64 = AtomicU64::new(0);
+/// Running maximum of `LIVE` since the process started; never reset.
+static LIFETIME_PEAK: AtomicU64 = AtomicU64::new(0);
 
 fn bytes(size: usize) -> u64 {
     u64::try_from(size).expect("allocation size fits u64")
@@ -36,6 +46,7 @@ fn bytes(size: usize) -> u64 {
 fn add_live(size: u64) {
     let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
     PEAK.fetch_max(live, Ordering::Relaxed);
+    LIFETIME_PEAK.fetch_max(live, Ordering::Relaxed);
 }
 
 #[global_allocator]
@@ -82,18 +93,27 @@ struct Window {
     requested: u64,
     live: u64,
     peak_live: u64,
+    lifetime_peak_live: u64,
     vm_hwm_kib: u64,
     report: Option<MemoryReport>,
 }
 
+/// Reads the current window and starts the next one: `peak_live` is this
+/// window's own maximum, and reading it resets the running maximum to the
+/// live bytes read here, so a later call's `peak_live` cannot include
+/// anything from before this point.
 fn window(report: Option<&MemoryReport>) -> Window {
-    Window {
+    let live = LIVE.load(Ordering::Relaxed);
+    let w = Window {
         requested: REQUESTED.load(Ordering::Relaxed),
-        live: LIVE.load(Ordering::Relaxed),
+        live,
         peak_live: PEAK.load(Ordering::Relaxed),
+        lifetime_peak_live: LIFETIME_PEAK.load(Ordering::Relaxed),
         vm_hwm_kib: vm_hwm_kib(),
         report: report.copied(),
-    }
+    };
+    PEAK.store(live, Ordering::Relaxed);
+    w
 }
 
 fn report_json(r: &MemoryReport) -> String {
@@ -138,8 +158,9 @@ fn window_json(name: &str, w: &Window) -> String {
         .as_ref()
         .map_or_else(|| "null".to_string(), report_json);
     format!(
-        "\"{name}\":{{\"requested_bytes\":{},\"live_bytes\":{},\"peak_live_bytes\":{},\"vm_hwm_kib\":{},\"map\":{report}}}",
-        w.requested, w.live, w.peak_live, w.vm_hwm_kib
+        "\"{name}\":{{\"requested_bytes\":{},\"live_bytes\":{},\"peak_live_bytes\":{},\
+         \"lifetime_peak_live_bytes\":{},\"vm_hwm_kib\":{},\"map\":{report}}}",
+        w.requested, w.live, w.peak_live, w.lifetime_peak_live, w.vm_hwm_kib
     )
 }
 
@@ -289,6 +310,6 @@ fn main() {
         sections.push_str(&window_json(name, window));
     }
     println!(
-        "{{\"format\":4,\"mode\":\"{mode}\",\"count\":{count},\"units\":\"bytes; slots; KiB\",{sections}}}",
+        "{{\"format\":5,\"mode\":\"{mode}\",\"count\":{count},\"units\":\"bytes; slots; KiB\",{sections}}}",
     );
 }
