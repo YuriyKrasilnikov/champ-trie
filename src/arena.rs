@@ -53,7 +53,16 @@ pub struct ChampArena<K, V> {
     parked: Option<V>,
     /// Whether the write window is open.
     window: WriteWindow,
+    /// Kinds of the commands applied so far in the write window currently
+    /// open, in application order; cleared when the window opens.
+    #[cfg(test)]
+    applied: Vec<CommandKind>,
 }
+
+#[cfg(test)]
+mod applied;
+#[cfg(test)]
+pub use applied::CommandKind;
 
 /// One planned write. Carries indices and at most one node record, so it is
 /// `Copy` and its size does not depend on `K` or `V`.
@@ -109,6 +118,8 @@ impl<K, V> ChampArena<K, V> {
             displaced: Vec::new(),
             parked: None,
             window: WriteWindow::Closed,
+            #[cfg(test)]
+            applied: Vec::new(),
         }
     }
 
@@ -163,6 +174,8 @@ impl<K, V> ChampArena<K, V> {
     pub fn begin_write(&mut self) {
         self.assert_usable();
         self.displaced.reserve(self.prepared.len());
+        #[cfg(test)]
+        self.applied.clear();
         self.window = WriteWindow::Open;
         self.tracer.enter_write();
     }
@@ -239,10 +252,14 @@ impl<K, V> ChampArena<K, V> {
         for command in &plan {
             match *command {
                 Command::Node { idx, node } => {
+                    #[cfg(test)]
+                    self.applied.push(CommandKind::Node);
                     self.tracer.write_node();
                     *self.nodes.get_mut(idx) = node;
                 }
                 Command::Child { idx, child } => {
+                    #[cfg(test)]
+                    self.applied.push(CommandKind::Child);
                     self.tracer.write_child();
                     *self.children.get_mut(idx) = child;
                 }
@@ -252,6 +269,8 @@ impl<K, V> ChampArena<K, V> {
                     // begin_write reserved room for it before the window
                     // opened, so the push below cannot allocate, and no
                     // user code runs in between.
+                    #[cfg(test)]
+                    self.applied.push(CommandKind::Entry);
                     let slot = self.entries.get_mut(idx);
                     self.tracer.write_entry();
                     assert!(

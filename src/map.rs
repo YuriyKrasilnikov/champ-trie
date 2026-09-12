@@ -2,6 +2,8 @@
 
 use crate::adhash;
 use crate::arena::ChampArena;
+#[cfg(test)]
+use crate::arena::CommandKind;
 use crate::iter::Iter;
 use crate::ops::batch;
 use crate::ops::bulk;
@@ -127,6 +129,13 @@ impl<K, V> ChampMap<K, V> {
     #[cfg(test)]
     pub(crate) const fn displaced_len(&self) -> usize {
         self.store.displaced_len()
+    }
+
+    /// Returns the kinds of commands applied so far in the write window this
+    /// map's storage currently has open, in application order.
+    #[cfg(test)]
+    pub(crate) fn applied(&self) -> &[CommandKind] {
+        self.store.applied()
     }
 }
 

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::ArenaCounts;
 use crate::adhash;
+use crate::arena::CommandKind;
 use crate::tests::refusal::{assert_every_operation_is_refused, refused};
 
 /// Everything that must stay exactly as it was after a preparation failure.
@@ -241,6 +242,11 @@ fn panic_in_commit_entry_write_refuses_the_map_at_the_first_command() {
     map.tracer_mut().write_entry = 0;
 
     assert_eq!(
+        map.applied(),
+        &[CommandKind::Entry][..],
+        "only the entry command that panicked was applied"
+    );
+    assert_eq!(
         drops.load(Ordering::SeqCst),
         0,
         "no user destructor ran while the write window was open"
@@ -264,6 +270,11 @@ fn panic_in_commit_node_write_refuses_the_map_at_the_last_command() {
     ));
     map.tracer_mut().write_node = 0;
 
+    assert_eq!(
+        map.applied(),
+        &[CommandKind::Entry, CommandKind::Node][..],
+        "the whole two-command plan was applied before the node write panicked"
+    );
     assert_eq!(
         drops.load(Ordering::SeqCst),
         0,
@@ -309,6 +320,11 @@ fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
     ])));
     map.tracer_mut().write_child = 0;
 
+    assert_eq!(
+        map.applied(),
+        &[CommandKind::Entry, CommandKind::Node, CommandKind::Child][..],
+        "the plan was applied up to and including the child write that panicked"
+    );
     assert_eq!(
         drops.load(Ordering::SeqCst),
         0,
