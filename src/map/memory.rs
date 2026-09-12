@@ -7,12 +7,34 @@ use safe_bump::Idx;
 use crate::memory::{ArenaCounts, CheckpointCounts, MemoryReport};
 use crate::node::{Entry, Node};
 use crate::ops::memory::live_counts;
+use crate::policy::MemoryPolicy;
 use crate::registry::Registry;
 use crate::store::ChampStore;
 
 use super::ChampMap;
 
 impl<K, V> ChampMap<K, V> {
+    /// Creates an empty map governed by `policy` instead of the default.
+    #[must_use]
+    pub const fn with_policy(policy: MemoryPolicy) -> Self {
+        let mut map = Self::new();
+        map.store.set_memory_policy(policy);
+        map
+    }
+
+    /// Returns the map's current memory policy.
+    #[must_use]
+    pub fn memory_policy(&self) -> MemoryPolicy {
+        self.store.assert_usable();
+        self.store.memory_policy()
+    }
+
+    /// Sets the map's memory policy.
+    pub fn set_memory_policy(&mut self, policy: MemoryPolicy) {
+        self.store.assert_usable();
+        self.store.set_memory_policy(policy);
+    }
+
     /// Returns the total number of allocated items in each arena:
     /// `(nodes, entries, children)`.
     ///

@@ -12,11 +12,13 @@
 
 use std::mem;
 
-use crate::node::Node;
+use safe_bump::Idx;
+
+use crate::node::{Entry, Node};
 
 #[cfg(test)]
 use super::CommandKind;
-use super::{ChampArena, assert_distinct_scratch};
+use super::{ChampArena, ChildPatch, FingerprintPatch, NodePatch, assert_distinct_scratch};
 
 impl<K, V> ChampArena<K, V> {
     /// Checks everything about the plan that can be checked before a write:
@@ -150,5 +152,30 @@ impl<K, V> ChampArena<K, V> {
         }
         self.child_patches = child_patches;
         self.child_patches.clear();
+    }
+
+    /// Total capacity, in bytes, of the plan's four typed buffers, the
+    /// entry buffer and the distinctness scratch.
+    pub(crate) const fn scratch_capacity_bytes(&self) -> usize {
+        self.entry_targets.capacity() * mem::size_of::<Idx<Entry<K, V>>>()
+            + self.fingerprint_patches.capacity() * mem::size_of::<FingerprintPatch<K, V>>()
+            + self.node_patches.capacity() * mem::size_of::<NodePatch<K, V>>()
+            + self.child_patches.capacity() * mem::size_of::<ChildPatch<K, V>>()
+            + self.entry_buffer.capacity() * mem::size_of::<Entry<K, V>>()
+            + self.distinct_scratch.capacity() * mem::size_of::<usize>()
+    }
+
+    /// Drops every scratch buffer's allocation when their combined capacity
+    /// exceeds the memory policy's retained-scratch ceiling, one full reset
+    /// rather than a partial shrink of each.
+    pub fn enforce_scratch_retention(&mut self) {
+        if self.scratch_capacity_bytes() > self.policy.retained_scratch_bytes {
+            self.entry_targets = Vec::new();
+            self.fingerprint_patches = Vec::new();
+            self.node_patches = Vec::new();
+            self.child_patches = Vec::new();
+            self.entry_buffer = Vec::new();
+            self.distinct_scratch = Vec::new();
+        }
     }
 }

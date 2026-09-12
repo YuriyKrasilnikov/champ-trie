@@ -7,6 +7,7 @@ use std::ops::{self, Deref, DerefMut};
 
 use crate::ChampMap;
 use crate::iter::Iter;
+use crate::policy::MemoryPolicy;
 
 /// A newtype over [`ChampMap`] with its own name, for a distinct concrete
 /// type.
@@ -44,6 +45,12 @@ impl<K, V> ChampMapSync<K, V> {
     #[must_use]
     pub const fn new() -> Self {
         Self(ChampMap::new())
+    }
+
+    /// Creates an empty map governed by `policy` instead of the default.
+    #[must_use]
+    pub const fn with_policy(policy: MemoryPolicy) -> Self {
+        Self(ChampMap::with_policy(policy))
     }
 }
 

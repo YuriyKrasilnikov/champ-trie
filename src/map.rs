@@ -196,6 +196,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             }
             self.store.end_write();
             self.store.drop_displaced();
+            self.store.enforce_scratch_retention();
             return;
         };
 
@@ -220,6 +221,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         }
         self.store.end_write();
         self.store.drop_displaced();
+        self.store.enforce_scratch_retention();
     }
 
     /// Extends the map by rebuilding all live entries into compact storage.
@@ -246,6 +248,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         // Build into independent storage. If user code or allocation panics,
         // the currently published map remains untouched.
         let mut replacement = ChampArena::new();
+        replacement.set_memory_policy(self.store.memory_policy());
         *replacement.tracer_mut() = *self.store.tracer();
         replacement.tracer_mut().rebuild_subtree();
         let outcome = bulk::build_prepared_root(&mut replacement, prepared);
@@ -298,6 +301,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         self.store.end_write();
         let old_value = self.store.unpark();
         self.store.drop_displaced();
+        self.store.enforce_scratch_retention();
         old_value
     }
 
@@ -352,6 +356,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         self.store.end_write();
         let removed_value = self.store.unpark();
         self.store.drop_displaced();
+        self.store.enforce_scratch_retention();
         removed_value
     }
 }

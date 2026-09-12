@@ -45,6 +45,7 @@ mod map;
 mod map_sync;
 mod memory;
 mod ops;
+mod policy;
 mod registry;
 
 #[cfg(test)]
@@ -54,6 +55,7 @@ pub use checkpoint_error::{ChampCheckpointError, CheckpointArena};
 pub use map::ChampMap;
 pub use map_sync::ChampMapSync;
 pub use memory::{ArenaCounts, CheckpointCounts, MemoryReport};
+pub use policy::MemoryPolicy;
 
 /// Saved map state for rollback.
 ///

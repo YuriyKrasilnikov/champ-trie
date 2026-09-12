@@ -19,6 +19,7 @@ use safe_bump::{Arena, Idx};
 use crate::ArenaCounts;
 use crate::node::{Entry, Node};
 use crate::ops::trace::TraceCounters;
+use crate::policy::MemoryPolicy;
 use crate::registry::Registry;
 use crate::store::StoreCheckpoint;
 
@@ -78,6 +79,9 @@ pub struct ChampArena<K, V> {
     parked: Option<V>,
     /// Whether the write window is open.
     window: WriteWindow,
+    /// Ceiling on how much scratch this storage keeps warm between
+    /// mutations.
+    policy: MemoryPolicy,
     /// Kinds of the commands applied so far in the write window currently
     /// open, in application order; cleared when the window opens.
     #[cfg(test)]
@@ -135,9 +139,21 @@ impl<K, V> ChampArena<K, V> {
             entry_buffer: Vec::new(),
             parked: None,
             window: WriteWindow::Closed,
+            policy: MemoryPolicy::new(),
             #[cfg(test)]
             applied: Vec::new(),
         }
+    }
+
+    /// Returns the current memory policy.
+    #[must_use]
+    pub const fn memory_policy(&self) -> MemoryPolicy {
+        self.policy
+    }
+
+    /// Sets the memory policy.
+    pub const fn set_memory_policy(&mut self, policy: MemoryPolicy) {
+        self.policy = policy;
     }
 
     /// Registry of the checkpoints issued on this storage, created on first
