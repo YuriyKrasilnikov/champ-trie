@@ -328,13 +328,12 @@ cloned into the new block, and an overwritten value is returned as a clone.
   speculative operations and `extend_rebuild_whole_map` for long-lived
   maps; `memory_report` shows the allocated, live and dead slots of each
   arena and the checkpoint records at any moment.
-- **Displaced values**: overwriting a key whose slot no live checkpoint
-  covers drops the previous key and value at the end of that `insert` or
-  `batch_extend` call (an `insert` caller receives a clone of the old
-  value), so an overwrite pays for
-  that destructor. Below a live checkpoint
-  the previous entry stays in the saved prefix until a rollback discards it,
-  a rebuild replaces it, or the map is dropped.
+- **Displaced values**: overwriting a key whose slot no live checkpoint covers
+  drops the previous key and value at the end of that `insert` or
+  `batch_extend` call (an `insert` caller receives a clone of the old value),
+  so an overwrite pays for that destructor. Below a live checkpoint the
+  previous entry stays in the saved prefix until a rollback discards it, a
+  rebuild replaces it, or the map is dropped.
 - **Hash collisions**: equal route hashes are handled correctly via collision
   nodes with linear search by `Eq`.
   A single 64-bit hash bucket holds up to `u32::MAX` colliding keys; every
