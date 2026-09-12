@@ -6,7 +6,6 @@ use safe_bump::{Block, Idx};
 
 use crate::node::{self, Entry, Node};
 use crate::ops::blocks::{clone_entry, replace_entry};
-use crate::ops::tree_builder::PreparedEntry;
 use crate::store::ChampStore;
 
 use super::BatchMergeOutcome;
@@ -18,7 +17,7 @@ pub fn merge_collision<K, V, S>(
     node_hash: u64,
     old_entries: Block<Entry<K, V>>,
     adhash: u64,
-    incoming: Vec<PreparedEntry<K, V>>,
+    incoming: Vec<Entry<K, V>>,
 ) -> BatchMergeOutcome<K, V>
 where
     K: Eq + Clone,
@@ -27,8 +26,8 @@ where
 {
     debug_assert!(incoming.iter().all(|entry| entry.route_hash == node_hash));
     let len = old_entries.len();
-    let mut pending: Vec<Option<PreparedEntry<K, V>>> = incoming.into_iter().map(Some).collect();
-    let mut replacements: Vec<Option<PreparedEntry<K, V>>> = (0..len).map(|_| None).collect();
+    let mut pending: Vec<Option<Entry<K, V>>> = incoming.into_iter().map(Some).collect();
+    let mut replacements: Vec<Option<Entry<K, V>>> = (0..len).map(|_| None).collect();
     let mut adhash_delta = 0_u64;
 
     for (i, replacement_slot) in replacements.iter_mut().enumerate() {
@@ -59,7 +58,7 @@ where
         }
     }
 
-    let new_entries: Vec<PreparedEntry<K, V>> = pending.into_iter().flatten().collect();
+    let new_entries: Vec<Entry<K, V>> = pending.into_iter().flatten().collect();
     let added = new_entries.len();
     for entry in &new_entries {
         adhash_delta = adhash_delta.wrapping_add(entry.contribution);
@@ -73,7 +72,7 @@ where
         let mut changed = false;
         for (i, replacement) in replacements.into_iter().enumerate() {
             if let Some(entry) = replacement {
-                block = replace_entry(store, block, i, entry.into_entry());
+                block = replace_entry(store, block, i, entry);
                 changed = true;
             }
         }
@@ -82,11 +81,11 @@ where
         let mut merged = Vec::with_capacity(len + added);
         for (i, replacement) in replacements.into_iter().enumerate() {
             match replacement {
-                Some(entry) => merged.push(entry.into_entry()),
+                Some(entry) => merged.push(entry),
                 None => merged.push(clone_entry(store, node::block_index(old_entries, i))),
             }
         }
-        merged.extend(new_entries.into_iter().map(PreparedEntry::into_entry));
+        merged.extend(new_entries);
         let _serialized_len =
             u32::try_from(merged.len()).expect("collision node length exceeds u32 capacity");
         store.tracer_mut().copy_entry_block();

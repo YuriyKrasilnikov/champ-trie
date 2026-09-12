@@ -9,7 +9,6 @@ use safe_bump::{Block, Idx};
 
 use crate::node::{self, Entry, Node};
 use crate::ops::blocks::{clone_entry, replace_child, replace_entry};
-use crate::ops::tree_builder::PreparedEntry;
 use crate::store::ChampStore;
 
 mod collision;
@@ -139,7 +138,7 @@ where
             entries: old_entries,
             adhash,
         } => {
-            let incoming: Vec<PreparedEntry<K, V>> = ctx.iter.by_ref().take(count).collect();
+            let incoming: Vec<Entry<K, V>> = ctx.iter.by_ref().take(count).collect();
             merge_collision(store, node_idx, route_hash, old_entries, adhash, incoming)
         }
     }

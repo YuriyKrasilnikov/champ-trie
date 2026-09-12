@@ -3,9 +3,8 @@
 use std::hash::Hash;
 
 use crate::adhash;
-use crate::node;
+use crate::node::{self, Entry};
 use crate::ops::trace::TraceCounters;
-use crate::ops::tree_builder::PreparedEntry;
 use crate::store::ChampStore;
 
 /// Hashes and duplicate-collapses a raw input batch against an existing
@@ -19,11 +18,13 @@ use crate::store::ChampStore;
 /// [`merge_node`](super::merge_node), which follows and does allocate, needs
 /// rollback-on-panic protection.
 ///
-/// The returned entries are sorted by [`node::trie_order_key`] and hold one
-/// entry per unique key: [`merge_node`](super::merge_node) both routes and
-/// dedup-compares by this order, so it never allocates a per-node index or
-/// bucket to do either.
-pub fn collect_batch<K, V, S, I>(store: &mut S, iter: I) -> Vec<PreparedEntry<K, V>>
+/// The returned entries are already the stored entry form and sorted by
+/// [`node::trie_order_key`], with one entry per unique key:
+/// [`merge_node`](super::merge_node) both routes and dedup-compares by this
+/// order, so it never allocates a per-node index or bucket to do either, and
+/// it moves each entry into place directly from this one vector instead of
+/// copying it into a second one first.
+pub fn collect_batch<K, V, S, I>(store: &mut S, iter: I) -> Vec<Entry<K, V>>
 where
     K: Hash + Eq + Clone,
     V: Hash + Clone,
@@ -31,7 +32,7 @@ where
     I: IntoIterator<Item = (K, V)>,
 {
     let iter = iter.into_iter();
-    let mut entries: Vec<PreparedEntry<K, V>> = Vec::with_capacity(iter.size_hint().0);
+    let mut entries: Vec<Entry<K, V>> = Vec::with_capacity(iter.size_hint().0);
 
     for (key, value) in iter {
         store.tracer_mut().hash_key();
@@ -40,7 +41,7 @@ where
         let value_fingerprint = adhash::value_fingerprint(&value);
         let contribution = adhash::entry_adhash(key_hashes.fingerprint, value_fingerprint);
         store.tracer_mut().create_entry();
-        entries.push(PreparedEntry {
+        entries.push(Entry {
             route_hash: key_hashes.route_hash,
             key,
             value,
@@ -69,10 +70,7 @@ where
 /// earlier one immediately, here, rather than deferring it: a panic from a
 /// superseded value's own `Drop` then surfaces during preparation, before
 /// any arena write.
-fn dedup_last_occurrence<K: Eq, V>(
-    entries: &mut Vec<PreparedEntry<K, V>>,
-    tracer: &mut TraceCounters,
-) {
+fn dedup_last_occurrence<K: Eq, V>(entries: &mut Vec<Entry<K, V>>, tracer: &mut TraceCounters) {
     let len = entries.len();
     let mut write = 0_usize;
     let mut run_start = 0_usize;

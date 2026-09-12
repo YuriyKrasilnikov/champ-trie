@@ -33,10 +33,15 @@ pub fn merge_empty_position<K, V, S>(
         merged.data_map = node::with_disjoint_bit(merged.data_map, bit);
         ctx.level_mut(shift)
             .inline_entries
-            .push(PendingInlineEntry::Owned(entry.into_entry()));
+            .push(PendingInlineEntry::Owned(entry));
     } else {
         store.tracer_mut().rebuild_subtree();
-        let bucket: Vec<PreparedEntry<K, V>> = ctx.iter.by_ref().take(count).collect();
+        let bucket: Vec<PreparedEntry<K, V>> = ctx
+            .iter
+            .by_ref()
+            .take(count)
+            .map(PreparedEntry::from_entry)
+            .collect();
         let child = tree_builder::build_prepared_node(store, bucket, node::next_shift(shift));
         merged.adhash_delta = merged.adhash_delta.wrapping_add(child.adhash);
         merged.added += count;
@@ -73,7 +78,12 @@ pub fn merge_inline_position<K, V, S>(
             .inline_entries
             .push(PendingInlineEntry::Owned(entry));
     } else {
-        let entries = inline.child_entries.expect("child entries");
+        let entries: Vec<PreparedEntry<K, V>> = inline
+            .child_entries
+            .expect("child entries")
+            .into_iter()
+            .map(PreparedEntry::from_entry)
+            .collect();
         store.tracer_mut().rebuild_subtree();
         let child = tree_builder::build_prepared_node(store, entries, node::next_shift(shift));
         debug_assert_eq!(
@@ -112,7 +122,7 @@ pub fn merge_child_position<K, V, S>(
 /// Outcome of merging a batch bucket against one existing inline entry.
 struct InlineMerge<K, V> {
     inline_entry: Option<Entry<K, V>>,
-    child_entries: Option<Vec<PreparedEntry<K, V>>>,
+    child_entries: Option<Vec<Entry<K, V>>>,
     added: usize,
     adhash_delta: u64,
 }
@@ -124,7 +134,7 @@ struct InlineMerge<K, V> {
 fn merge_inline_bucket<K, V, S>(
     store: &mut S,
     old_entry_idx: Idx<Entry<K, V>>,
-    iter: &mut std::vec::IntoIter<PreparedEntry<K, V>>,
+    iter: &mut std::vec::IntoIter<Entry<K, V>>,
     count: usize,
 ) -> InlineMerge<K, V>
 where
@@ -154,7 +164,7 @@ where
         let entry = overwrite.expect("non-empty bucket");
         return InlineMerge {
             adhash_delta: entry.contribution.wrapping_sub(old_contribution),
-            inline_entry: Some(entry.into_entry()),
+            inline_entry: Some(entry),
             child_entries: None,
             added: 0,
         };
@@ -165,7 +175,7 @@ where
         store.tracer_mut().clone_value();
         store.tracer_mut().create_entry();
         let old_entry = store.get_entry(old_entry_idx);
-        PreparedEntry {
+        Entry {
             route_hash: old_entry.route_hash,
             key: old_entry.key.clone(),
             value: old_entry.value.clone(),

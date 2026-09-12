@@ -122,6 +122,17 @@ impl<K, V> PreparedEntry<K, V> {
             contribution: self.contribution,
         }
     }
+
+    /// Builds a prepared entry from an already-stored entry.
+    #[must_use]
+    pub fn from_entry(entry: Entry<K, V>) -> Self {
+        Self {
+            route_hash: entry.route_hash,
+            key: entry.key,
+            value: entry.value,
+            contribution: entry.contribution,
+        }
+    }
 }
 
 /// Result of building a CHAMP subtree from prepared entries.

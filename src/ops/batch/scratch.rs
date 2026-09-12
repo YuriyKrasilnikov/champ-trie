@@ -2,8 +2,7 @@
 
 use safe_bump::Idx;
 
-use crate::node::{self, Node};
-use crate::ops::tree_builder::PreparedEntry;
+use crate::node::{self, Entry, Node};
 
 use super::PendingInlineEntry;
 
@@ -46,7 +45,7 @@ impl<K, V> MergeScratch<K, V> {
 /// not yet placed, and the per-depth fragment scratch every visited node
 /// reuses.
 pub struct MergeCtx<K, V> {
-    pub(super) iter: std::vec::IntoIter<PreparedEntry<K, V>>,
+    pub(super) iter: std::vec::IntoIter<Entry<K, V>>,
     scratch: MergeScratch<K, V>,
 }
 
@@ -54,7 +53,7 @@ impl<K, V> MergeCtx<K, V> {
     /// Starts a merge over entries already sorted by [`node::trie_order_key`]
     /// and deduplicated by key.
     #[must_use]
-    pub fn new(entries: Vec<PreparedEntry<K, V>>) -> Self {
+    pub fn new(entries: Vec<Entry<K, V>>) -> Self {
         Self {
             iter: entries.into_iter(),
             scratch: MergeScratch::new(),
