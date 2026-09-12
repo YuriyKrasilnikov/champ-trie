@@ -328,6 +328,17 @@ cloned into the new block, and an overwritten value is returned as a clone.
   speculative operations and `extend_rebuild_whole_map` for long-lived
   maps; `memory_report` shows the allocated, live and dead slots of each
   arena and the checkpoint records at any moment.
+- **Scratch retention**: a batch's write plan, its entry buffer and its
+  distinctness scratch stay warm between calls so a later mutation of
+  similar shape need not reallocate them, but a call that leaves their
+  combined capacity over `MemoryPolicy::retained_scratch_bytes` (one
+  mebibyte by default) drops every one of them instead. A 1 000 000-key
+  batch overwrite under the default policy leaves that scratch at zero and
+  the map's live bytes unchanged from before the batch; construct a map
+  with `ChampMap::with_policy` or call `set_memory_policy` to raise the
+  ceiling for a workload of consistently large batches, or lower it —
+  `retained_scratch_bytes = 0` frees the scratch after every call — for a
+  workload that mixes one large batch with many small ones.
 - **Displaced values**: overwriting a key whose slot no live checkpoint covers
   drops the previous key and value at the end of that `insert` or
   `batch_extend` call (an `insert` caller receives a clone of the old value),

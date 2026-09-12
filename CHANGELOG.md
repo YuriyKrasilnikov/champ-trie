@@ -54,8 +54,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rollback truncates the nodes arena, then the children arena, then the
   entries arena, so a panicking destructor of a discarded value finds the
   other two arenas already truncated.
+- A batch's write plan is typed by what each planned write actually
+  carries — an entry's target slot, a node's `AdHash`-only fingerprint
+  patch, a full node record, or a child pointer — instead of one tagged
+  union sized for its largest kind, and the entry buffer that holds
+  entries about to be placed doubles as the buffer for the entries a
+  commit displaces, swapped in place instead of copied through a separate
+  buffer. A 64-key full-overlap overwrite batch retains under 34 bytes per
+  entry in its plan and entry buffers against 176 bytes under the old
+  union. `batch_extend` reserves the entry buffer and the entry targets
+  once, from the deduplicated batch size, instead of growing them one
+  push at a time; a first 10 000-entry overwrite batch on a fresh map
+  allocates within 40 events of a repeat of the same batch. A 1 000 000-key
+  full-overlap overwrite batch peaks around 131 MiB above the map's own
+  footprint during the call, driven mostly by the batch's own
+  deduplication scratch rather than the plan or entry buffers, measured on
+  one host with `examples/memprobe.rs`.
+- **Breaking:** `MemoryReport` gains `scratch: ScratchCounts`: the
+  capacity and per-item byte size of each scratch buffer a map's memory
+  policy governs (the entry buffer, entry targets, node fingerprint
+  patches, node record patches, child patches, and the plan's
+  distinctness scratch); `capacity_bytes` now includes it.
 
 ### Added
+
+- `MemoryPolicy` controls how much of a map's scratch — its write plan's
+  typed buffers, its entry buffer, and its distinctness scratch — a
+  mutation or a rollback keeps warm for the next call; a call that leaves
+  the combined capacity over `retained_scratch_bytes` drops every one of
+  those buffers instead of keeping it warm, one mebibyte by default. A
+  1 000 000-key batch overwrite under the default policy leaves scratch at
+  zero and the process's live bytes unchanged from before the batch;
+  `retained_scratch_bytes = usize::MAX` keeps the batch's peak instead,
+  visible in `MemoryReport.scratch`, and `0` frees every buffer after
+  every operation. `ChampMap::with_policy`, `set_memory_policy` and
+  `memory_policy` construct, set and read the policy; `ChampMapSync`
+  mirrors `with_policy`.
 
 - `ChampMap::validate_checkpoint` reports whether a checkpoint would be
   accepted by a rollback, without changing the map.
