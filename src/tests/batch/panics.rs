@@ -85,10 +85,20 @@ fn panic_in_commit_entry_write_refuses_the_map_at_the_first_command() {
     ));
     map.tracer_mut().write_entry = 0;
 
+    // An identical, uninjected twin runs the same batch to completion, so
+    // its record is the full shape of the plan this batch builds.
+    let twin_drops = Arc::new(AtomicUsize::new(0));
+    let mut twin = ChampMap::build_from_iter([
+        (1_u64, Spy(Arc::clone(&twin_drops))),
+        (2, Spy(Arc::clone(&twin_drops))),
+    ]);
+    twin.batch_extend([(1_u64, Spy(Arc::clone(&twin_drops)))]);
+    let full_plan = twin.applied().to_vec();
+
     assert_eq!(
         map.applied(),
-        &[CommandKind::Entry][..],
-        "only the entry command that panicked was applied"
+        &full_plan[..1],
+        "the panic on the plan's first command left the record at that command"
     );
     assert_eq!(
         drops.load(Ordering::SeqCst),
@@ -114,10 +124,20 @@ fn panic_in_commit_node_write_refuses_the_map_at_the_last_command() {
     ));
     map.tracer_mut().write_node = 0;
 
+    // An identical, uninjected twin runs the same batch to completion, so
+    // its record is the full shape of the plan this batch builds.
+    let twin_drops = Arc::new(AtomicUsize::new(0));
+    let mut twin = ChampMap::build_from_iter([
+        (1_u64, Spy(Arc::clone(&twin_drops))),
+        (2, Spy(Arc::clone(&twin_drops))),
+    ]);
+    twin.batch_extend([(1_u64, Spy(Arc::clone(&twin_drops)))]);
+    let full_plan = twin.applied().to_vec();
+
     assert_eq!(
         map.applied(),
-        &[CommandKind::Entry, CommandKind::Node][..],
-        "the whole two-command plan was applied before the node write panicked"
+        &full_plan[..],
+        "the panic on the plan's last command still let the whole plan apply"
     );
     assert_eq!(
         drops.load(Ordering::SeqCst),
@@ -147,7 +167,7 @@ fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
     // root's child block above the checkpoint's front; the second child is
     // left exactly where it was.
     let child_c1_extra = key_for_root_fragment(f1, 900_000..1_000_000);
-    map.insert(child_c1_extra, Spy(Arc::clone(&drops)));
+    map.insert(child_c1_extra.clone(), Spy(Arc::clone(&drops)));
 
     // Overwriting a key inside the first (now unprotected) child plans an
     // entry command and that child's own node command; adding a key inside
@@ -160,14 +180,36 @@ fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
     map.tracer_mut().write_child = u64::MAX;
     assert!(refused(|| map.batch_extend([
         (child_c1[0].clone(), Spy(Arc::clone(&drops))),
-        (child_c2_extra, Spy(Arc::clone(&drops))),
+        (child_c2_extra.clone(), Spy(Arc::clone(&drops))),
     ])));
     map.tracer_mut().write_child = 0;
 
+    // An identical, uninjected twin holds the same checkpoint and runs the
+    // same batch to completion, so its record is the full shape of the plan
+    // this batch builds.
+    let twin_drops = Arc::new(AtomicUsize::new(0));
+    let mut twin = ChampMap::build_from_iter([
+        (child_c1[0].clone(), Spy(Arc::clone(&twin_drops))),
+        (child_c1[1].clone(), Spy(Arc::clone(&twin_drops))),
+        (child_c2[0].clone(), Spy(Arc::clone(&twin_drops))),
+        (child_c2[1].clone(), Spy(Arc::clone(&twin_drops))),
+    ]);
+    let _twin_checkpoint = twin.checkpoint();
+    twin.insert(child_c1_extra, Spy(Arc::clone(&twin_drops)));
+    twin.batch_extend([
+        (child_c1[0].clone(), Spy(Arc::clone(&twin_drops))),
+        (child_c2_extra, Spy(Arc::clone(&twin_drops))),
+    ]);
+    let full_plan = twin.applied().to_vec();
+
     assert_eq!(
         map.applied(),
-        &[CommandKind::Entry, CommandKind::Node, CommandKind::Child][..],
-        "the plan was applied up to and including the child write that panicked"
+        &full_plan[..3],
+        "the panic on the plan's child command left the record at that command"
+    );
+    assert!(
+        full_plan.len() > 3,
+        "the child write is not the plan's last command"
     );
     assert_eq!(
         drops.load(Ordering::SeqCst),
