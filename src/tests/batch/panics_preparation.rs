@@ -40,9 +40,10 @@ impl PreparationMode {
     const ALL: [Self; 2] = [Self::NoCheckpoint, Self::WithCheckpoint];
 }
 
-/// In [`PreparationMode::WithCheckpoint`], inserts `extra` and holds a
-/// checkpoint over the result, then asserts the front it pins is not the
-/// default one — the property a preparation failure must leave untouched.
+/// In [`PreparationMode::WithCheckpoint`], holds a checkpoint and then
+/// inserts `extra` while it stays live, so the front it pins is not the
+/// default one and sits strictly below the arena tip — the shape a
+/// preparation failure must leave untouched.
 fn checkpoint_for_mode<K, V>(
     map: &mut ChampMap<K, V>,
     mode: PreparationMode,
@@ -55,14 +56,21 @@ where
     match mode {
         PreparationMode::NoCheckpoint => None,
         PreparationMode::WithCheckpoint => {
+            let held = map.checkpoint();
             for (key, value) in extra {
                 map.insert(key, value);
             }
-            let held = map.checkpoint();
             assert_ne!(
                 map.checkpoint_front(),
                 ArenaCounts::default(),
                 "a checkpoint held over two inserts names a non-default front"
+            );
+            let front = map.checkpoint_front();
+            let (nodes, entries, children) = map.arena_len();
+            assert!(
+                front.nodes < nodes || front.entries < entries || front.children < children,
+                "the held checkpoint's front ({front:?}) must sit strictly below \
+                 the arena tip ({nodes}, {entries}, {children}) in at least one arena"
             );
             Some(held)
         }
