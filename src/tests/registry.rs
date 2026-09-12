@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use crate::registry::Registry;
 use crate::{ArenaCounts, ChampCheckpoint, ChampMap};
 
 fn allocated(map: &ChampMap<u64, u64>) -> ArenaCounts {
@@ -355,6 +356,69 @@ fn a_destructor_panic_during_rollback_leaves_registry_and_arenas_agreeing() {
     drop(later);
     assert!(!map.has_live_checkpoints());
     assert_eq!(map.checkpoint_front(), NONE);
+}
+
+#[test]
+#[should_panic(expected = "a new checkpoint saves at least the lengths of the newest held one")]
+fn register_panics_on_lengths_smaller_than_the_newest_held() {
+    let registry = Registry::new();
+    let held = ArenaCounts {
+        nodes: 5,
+        entries: 5,
+        children: 5,
+    };
+    let _ = registry.register(held);
+    let smaller = ArenaCounts {
+        nodes: 4,
+        entries: 5,
+        children: 5,
+    };
+    let _ = registry.register(smaller);
+}
+
+#[test]
+fn a_refused_registration_changes_nothing_observable() {
+    let registry = Registry::new();
+    let held = ArenaCounts {
+        nodes: 5,
+        entries: 5,
+        children: 5,
+    };
+    let _ = registry.register(held);
+
+    let before_counts = registry.counts();
+    let before_front = registry.front();
+    let before_slot_count = registry.slot_count();
+    let before_slot_capacity = registry.slot_capacity();
+
+    let smaller = ArenaCounts {
+        nodes: 4,
+        entries: 5,
+        children: 5,
+    };
+    let refused = catch_unwind(AssertUnwindSafe(|| registry.register(smaller)));
+    assert!(refused.is_err(), "a smaller length must be refused");
+
+    assert_eq!(
+        registry.counts(),
+        before_counts,
+        "a refused registration must not change held/record counts"
+    );
+    assert_eq!(
+        registry.front(),
+        before_front,
+        "a refused registration must not move the front"
+    );
+    assert_eq!(
+        registry.slot_count(),
+        before_slot_count,
+        "a refused registration must not add a record slot"
+    );
+    assert_eq!(
+        registry.slot_capacity(),
+        before_slot_capacity,
+        "a refused registration must not grow record storage"
+    );
 }
 
 #[test]
