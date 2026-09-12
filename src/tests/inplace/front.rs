@@ -181,6 +181,41 @@ fn a_planned_write_that_repeats_an_arena_slot_is_rejected() {
 
 #[test]
 #[should_panic(expected = "distinct")]
+fn a_planned_write_that_repeats_a_full_node_record_slot_is_rejected() {
+    let mut store: ChampArena<u64, u64> = ChampArena::new();
+    let entry = prepare_entry(&mut store, 1_u64, 1_u64);
+    store.begin_operation();
+    let outcome = insert_root(&mut store, None, entry);
+    store.commit();
+    store.end_write();
+    let idx = outcome.node;
+
+    // Two records both shaped differently from what is stored at `idx`
+    // (empty bitmaps against the root's one inline entry) land in
+    // `node_patches`, not the `AdHash`-only `fingerprint_patches`, so this
+    // exercises that buffer's own distinctness scan.
+    store.begin_operation();
+    let first = Node::Inner {
+        data_map: 0,
+        node_map: 0,
+        data: store.alloc_entries([]),
+        children: store.alloc_children([]),
+        adhash: 0,
+    };
+    let second = Node::Inner {
+        data_map: 0,
+        node_map: 0,
+        data: store.alloc_entries([]),
+        children: store.alloc_children([]),
+        adhash: 1,
+    };
+    let _ = store.patch_node(idx, first);
+    let _ = store.patch_node(idx, second);
+    store.commit();
+}
+
+#[test]
+#[should_panic(expected = "distinct")]
 fn a_planned_write_that_repeats_a_child_slot_is_rejected() {
     let mut store: ChampArena<u64, u64> = ChampArena::new();
     let mut root = None;
