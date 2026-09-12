@@ -42,6 +42,10 @@ impl<K, V> ChampMap<K, V> {
     /// saved prefix would still validate. This reports outstanding handles,
     /// not whether a specific checkpoint would currently roll back
     /// successfully.
+    ///
+    /// Answers even after an interrupted write leaves the map refusing every
+    /// other operation, so a caller can still tell whether a handle to it
+    /// remains outstanding.
     #[must_use]
     pub fn has_live_checkpoints(&self) -> bool {
         self.store

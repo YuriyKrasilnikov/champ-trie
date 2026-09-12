@@ -37,8 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fingerprint leaves the storage unusable, and every later operation that
   reads or changes it — lookups, the indexing operator, iteration,
   `Extend::extend`, the memory report, checkpoints, rollbacks, rebuilds
-  and mutations — panics instead of touching it. The same holds for a
-  rollback interrupted before the entries arena is truncated.
+  and mutations — panics instead of touching it. Two diagnostics keep
+  answering regardless: `arena_len` still reports the three arenas' slot
+  counts, and `has_live_checkpoints` still reports whether a checkpoint
+  handle is outstanding, so a caller can inspect a map that refuses
+  everything else. The same holds for a rollback interrupted before the
+  entries arena is truncated.
 - `checkpoint` registers its handle with the map and is O(1) amortized: the
   registry keeps one record per checkpoint in creation order; the newest
   held, undiscarded one bounds the slots mutations may write in place, a

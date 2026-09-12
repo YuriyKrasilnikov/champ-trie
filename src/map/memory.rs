@@ -19,6 +19,9 @@ impl<K, V> ChampMap<K, V> {
     /// Includes dead COW copies — reflects true memory footprint. The same
     /// counts, together with live and capacity counts, are available from
     /// [`memory_report`](Self::memory_report).
+    ///
+    /// Answers even after an interrupted write leaves the map refusing every
+    /// other operation, so a caller can still measure the storage it holds.
     #[must_use]
     pub fn arena_len(&self) -> (usize, usize, usize) {
         self.store.arena_len()
