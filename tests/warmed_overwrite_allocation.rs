@@ -28,6 +28,12 @@ unsafe impl GlobalAlloc for CountingAllocator {
         // SAFETY: forwarded unchanged.
         unsafe { System.dealloc(pointer, layout) };
     }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: forwarded unchanged.
+        unsafe { System.realloc(pointer, layout, new_size) }
+    }
 }
 
 #[global_allocator]

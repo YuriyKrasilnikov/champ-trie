@@ -124,8 +124,8 @@ fn typed_plan_retains_few_bytes_per_overwritten_entry() {
         + scratch.child_patches.bytes();
     let per_entry = plan_bytes / batch_len;
     assert!(
-        per_entry < 60,
-        "the typed plan retains at most 60 B per overwritten entry, got {per_entry} B/entry"
+        per_entry <= 40,
+        "the typed plan retains at most 40 B per overwritten entry, got {per_entry} B/entry"
     );
 }
 
