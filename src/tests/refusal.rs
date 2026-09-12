@@ -1,12 +1,16 @@
 //! Whether every entry point a map exposes refuses once its storage has been
-//! left unusable by an internal failure.
+//! left unusable by an internal failure — checked once for the map and once
+//! for its compatibility facade, so a fault in either one's own trait
+//! implementations cannot go unnoticed.
 
 use std::cell::Cell;
+use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
+use std::ops;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::{ChampCheckpoint, ChampMap};
+use crate::{ChampCheckpoint, ChampMap, ChampMapSync};
 
 /// A stable fragment of the message a map's storage panics with once an
 /// internal failure has left it unusable, from `Storage::assert_usable`.
@@ -73,6 +77,35 @@ impl<K, V> Iterator for ExtendProbeIter<'_, K, V> {
     }
 }
 
+/// Exposes the [`ChampMap`] underneath a facade, so one assertion can drive
+/// every operation the facade only delegates through the same map calls,
+/// while the facade's own trait implementations stay reachable directly on
+/// `Self` for the caller to exercise separately.
+pub(in crate::tests) trait AsChampMap<K, V> {
+    fn as_champ_map(&self) -> &ChampMap<K, V>;
+    fn as_champ_map_mut(&mut self) -> &mut ChampMap<K, V>;
+}
+
+impl<K, V> AsChampMap<K, V> for ChampMap<K, V> {
+    fn as_champ_map(&self) -> &Self {
+        self
+    }
+
+    fn as_champ_map_mut(&mut self) -> &mut Self {
+        self
+    }
+}
+
+impl<K, V> AsChampMap<K, V> for ChampMapSync<K, V> {
+    fn as_champ_map(&self) -> &ChampMap<K, V> {
+        self
+    }
+
+    fn as_champ_map_mut(&mut self) -> &mut ChampMap<K, V> {
+        self
+    }
+}
+
 /// Every read and write a map exposes, plus the checkpoint operations that
 /// only apply when a checkpoint of it exists, must refuse once its storage
 /// has been left unusable. Two diagnostics are the deliberate exception:
@@ -80,51 +113,80 @@ impl<K, V> Iterator for ExtendProbeIter<'_, K, V> {
 /// since a caller needs them to inspect one that refuses everything else;
 /// this asserts they do.
 ///
+/// Generic over [`ChampMap`] and its compatibility facade [`ChampMapSync`]
+/// alike: every call goes through `map` itself, so a facade's own `Debug`,
+/// `Index`, `IntoIterator` and `Extend` implementations are exercised
+/// directly rather than through the map underneath.
+///
 /// `probe` names an argument for calls that only need some key; `fresh` is
 /// cloned into the writes, which build their value from `make_value`.
 /// `checkpoint`, when given, is consumed by the checkpoint operations this
 /// also asserts refuse.
-pub fn assert_every_operation_is_refused<K, V>(
-    map: &mut ChampMap<K, V>,
-    probe: &K,
-    fresh: &K,
+pub fn assert_every_operation_is_refused<'k, M, K, V>(
+    map: &mut M,
+    probe: &'k K,
+    fresh: &'k K,
     mut make_value: impl FnMut() -> V,
     checkpoint: Option<ChampCheckpoint<K, V>>,
 ) where
+    M: AsChampMap<K, V> + fmt::Debug + Extend<(K, V)> + ops::Index<&'k K, Output = V>,
+    for<'a> &'a M: IntoIterator<Item = (&'a K, &'a V)>,
     K: Hash + Eq + Clone,
     V: Hash + Clone,
 {
-    assert!(refused(|| map.len()), "len must be refused");
-    assert!(refused(|| map.is_empty()), "is_empty must be refused");
-    assert!(refused(|| map.adhash()), "adhash must be refused");
-    assert!(refused(|| format!("{map:?}")), "Debug must be refused");
-    assert!(refused(|| map.get(probe)), "get must be refused");
+    assert!(refused(|| map.as_champ_map().len()), "len must be refused");
     assert!(
-        refused(|| map.contains_key(probe)),
+        refused(|| map.as_champ_map().is_empty()),
+        "is_empty must be refused"
+    );
+    assert!(
+        refused(|| map.as_champ_map().adhash()),
+        "adhash must be refused"
+    );
+    assert!(refused(|| format!("{map:?}")), "Debug must be refused");
+    assert!(
+        refused(|| map.as_champ_map().get(probe)),
+        "get must be refused"
+    );
+    assert!(
+        refused(|| map.as_champ_map().contains_key(probe)),
         "contains_key must be refused"
     );
-    assert!(refused(|| map.iter().count()), "iter must be refused");
+    assert!(
+        refused(|| map.as_champ_map().iter().count()),
+        "iter must be refused"
+    );
     assert!(
         refused(|| (&*map).into_iter().count()),
         "IntoIterator for a shared reference must be refused"
     );
     assert!(refused(|| &map[probe]), "Index must be refused");
     assert!(
-        refused(|| map.memory_report()),
+        refused(|| map.as_champ_map().memory_report()),
         "memory_report must be refused"
     );
-    assert!(refused(|| map.checkpoint()), "checkpoint must be refused");
     assert!(
-        refused(|| map.insert(fresh.clone(), make_value())),
+        refused(|| map.as_champ_map().checkpoint()),
+        "checkpoint must be refused"
+    );
+    assert!(
+        refused(|| map.as_champ_map_mut().insert(fresh.clone(), make_value())),
         "insert must be refused"
     );
-    assert!(refused(|| map.remove(probe)), "remove must be refused");
     assert!(
-        refused(|| map.batch_extend([(fresh.clone(), make_value())])),
+        refused(|| map.as_champ_map_mut().remove(probe)),
+        "remove must be refused"
+    );
+    assert!(
+        refused(|| map
+            .as_champ_map_mut()
+            .batch_extend([(fresh.clone(), make_value())])),
         "batch_extend must be refused"
     );
     assert!(
-        refused(|| map.extend_rebuild_whole_map([(fresh.clone(), make_value())])),
+        refused(|| map
+            .as_champ_map_mut()
+            .extend_rebuild_whole_map([(fresh.clone(), make_value())])),
         "rebuild must be refused"
     );
     assert!(
@@ -152,24 +214,24 @@ pub fn assert_every_operation_is_refused<K, V>(
     );
     if let Some(cp) = checkpoint {
         assert!(
-            refused(|| map.validate_checkpoint(&cp)),
+            refused(|| map.as_champ_map().validate_checkpoint(&cp)),
             "validation must be refused"
         );
         assert!(
-            refused(|| map.rollback(cp.clone())),
+            refused(|| map.as_champ_map_mut().rollback(cp.clone())),
             "rollback must be refused"
         );
         assert!(
-            refused(|| map.try_rollback(cp)),
+            refused(|| map.as_champ_map_mut().try_rollback(cp)),
             "try_rollback must be refused"
         );
     }
     assert!(
-        !panicked(|| map.arena_len()),
+        !panicked(|| map.as_champ_map().arena_len()),
         "arena_len must keep answering on an unusable map"
     );
     assert!(
-        !panicked(|| map.has_live_checkpoints()),
+        !panicked(|| map.as_champ_map().has_live_checkpoints()),
         "has_live_checkpoints must keep answering on an unusable map"
     );
 }

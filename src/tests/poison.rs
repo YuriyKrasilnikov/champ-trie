@@ -7,8 +7,8 @@
 //! counter set to `u64::MAX` panics on its next event, and each event sits at
 //! a known point of the protocol.
 
-use crate::ChampMap;
 use crate::tests::refusal::{assert_every_operation_is_refused, panicked, refused};
+use crate::{ChampMap, ChampMapSync};
 
 #[test]
 fn a_panic_between_two_planned_writes_leaves_the_storage_unusable() {
@@ -19,6 +19,28 @@ fn a_panic_between_two_planned_writes_leaves_the_storage_unusable() {
 
     // Overwriting key 1 plans an entry write and then a node write; the
     // node counter panics after the entry has been replaced.
+    map.tracer_mut().write_node = u64::MAX;
+    assert!(panicked(|| map.insert(1, 20)));
+    map.tracer_mut().write_node = 0;
+
+    assert_every_operation_is_refused(&mut map, &1, &9, || 9, Some(empty));
+    assert_eq!(
+        map.arena_len(),
+        lens,
+        "a refused operation touches no arena"
+    );
+    let _ = map.has_live_checkpoints();
+}
+
+#[test]
+fn a_panic_between_two_planned_writes_leaves_the_sync_facade_unusable() {
+    let mut map: ChampMapSync<u64, u64> = ChampMapSync::new();
+    let empty = map.checkpoint();
+    map.insert(1_u64, 10_u64);
+    let lens = map.arena_len();
+
+    // The same injection as the primary facade: the node counter panics
+    // after the entry has been replaced.
     map.tracer_mut().write_node = u64::MAX;
     assert!(panicked(|| map.insert(1, 20)));
     map.tracer_mut().write_node = 0;
