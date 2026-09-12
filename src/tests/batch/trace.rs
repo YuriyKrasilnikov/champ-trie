@@ -185,35 +185,59 @@ fn batch_overwrite_without_a_live_checkpoint_writes_every_node_in_place() {
     );
 }
 
-/// Slack, in arena slots, a seed's entries arena may still cost above the
-/// insert loop: the free list matches a dying block to a later allocation
-/// by exact width, and an insert loop's many small, incremental entry
-/// blocks happen to leave behind a free pool shaped for exactly the widths
-/// a later small insert asks for, while one batch pass asks for a handful
-/// of larger entry blocks up front that the same pool does not supply.
-/// Nodes and child blocks never cost more than the insert loop for any
-/// seed; only these named seeds' entries arena does, by exactly this much.
-fn entries_granularity_slack(seed: u64) -> usize {
-    match seed {
-        36 => 4,
-        63 => 14,
-        64 => 9,
-        66 => 1,
-        67 => 5,
-        96 => 12,
-        99 => 6,
-        129 => 7,
-        158 => 8,
-        _ => 0,
-    }
+/// How many more entry slots a batch may cost above the insert loop over
+/// the same items: reused blocks are matched by exact width, and an insert
+/// loop's many small, incremental entry blocks happen to leave behind a
+/// free pool shaped for exactly the widths a later small insert asks for,
+/// while one batch pass asks for a handful of larger entry blocks up front
+/// for a freshly built subtree, which that pool does not supply. Node and
+/// child slots carry no such margin: a batch never costs more of either
+/// than the insert loop, on any of the 200 seeds below. Pre-registered from
+/// the largest margin observed across those seeds (16), plus one.
+const ENTRY_SLACK: usize = 17;
+
+/// Checks the batch-versus-insert bound of [`ENTRY_SLACK`]'s own doc
+/// comment against one seed's measured deltas, `(nodes, entries,
+/// children)` in both.
+fn assert_batch_within_insert_loop(
+    seed: u64,
+    batched: (usize, usize, usize),
+    inserted: (usize, usize, usize),
+) {
+    let (batched_nodes, batched_entries, batched_children) = batched;
+    let (inserted_nodes, inserted_entries, inserted_children) = inserted;
+    assert!(
+        batched_nodes <= inserted_nodes,
+        "seed {seed}: batch_extend allocated more node slots than the insert \
+         loop ({batched_nodes} against {inserted_nodes})"
+    );
+    assert!(
+        batched_children <= inserted_children,
+        "seed {seed}: batch_extend allocated more child slots than the \
+         insert loop ({batched_children} against {inserted_children})"
+    );
+    assert!(
+        batched_entries <= inserted_entries + ENTRY_SLACK,
+        "seed {seed}: batch_extend allocated more entry slots than the \
+         insert loop plus a margin of {ENTRY_SLACK} ({batched_entries} \
+         against {inserted_entries})"
+    );
+}
+
+/// Element-wise `after - before`, one arena's slot count per element.
+fn arena_delta(
+    before: (usize, usize, usize),
+    after: (usize, usize, usize),
+) -> (usize, usize, usize) {
+    (
+        before.0.abs_diff(after.0),
+        before.1.abs_diff(after.1),
+        before.2.abs_diff(after.2),
+    )
 }
 
 #[test]
 fn batch_without_a_live_checkpoint_allocates_no_more_than_an_insert_loop() {
-    fn total((nodes, entries, collisions): (usize, usize, usize)) -> usize {
-        nodes + entries + collisions
-    }
-
     let mut collision_nodes = 0_u64;
     let mut entry_patches = 0_u64;
     for seed in 0_u64..200 {
@@ -224,27 +248,23 @@ fn batch_without_a_live_checkpoint_allocates_no_more_than_an_insert_loop() {
             127,
         );
 
-        let batched_before = total(naive_map(&base).arena_len());
+        let batched_before = naive_map(&base).arena_len();
         let mut batched = naive_map(&base);
         let trace_before = *batched.tracer();
         batched.batch_extend(batch.clone());
         let trace_delta = batched.tracer().subtract(&trace_before);
         collision_nodes += trace_delta.create_collision_node;
         entry_patches += trace_delta.write_entry;
-        let batched_delta = total(batched.arena_len()) - batched_before;
+        let batched_delta = arena_delta(batched_before, batched.arena_len());
 
         let mut inserted = naive_map(&base);
-        let inserted_before = total(inserted.arena_len());
+        let inserted_before = inserted.arena_len();
         for (key, value) in batch {
             inserted.insert(key, value);
         }
-        let inserted_delta = total(inserted.arena_len()) - inserted_before;
+        let inserted_delta = arena_delta(inserted_before, inserted.arena_len());
 
-        assert!(
-            batched_delta <= inserted_delta + entries_granularity_slack(seed),
-            "seed {seed}: batch_extend allocated far more than the insert loop \
-             ({batched_delta} against {inserted_delta})"
-        );
+        assert_batch_within_insert_loop(seed, batched_delta, inserted_delta);
     }
     assert!(
         collision_nodes > 0,
@@ -296,25 +316,8 @@ fn batch_with_inserts_above_the_front_copies_fewer_nodes_than_visited() {
     );
 }
 
-/// Same reasoning as [`entries_granularity_slack`], measured for this
-/// test's own workload shape (a checkpoint held across part of the base).
-fn checkpointed_entries_granularity_slack(seed: u64) -> usize {
-    match seed {
-        63 => 15,
-        64 | 158 => 10,
-        66 => 2,
-        99 => 3,
-        129 => 7,
-        _ => 0,
-    }
-}
-
 #[test]
 fn batch_under_a_checkpoint_with_nodes_above_the_front_bounds_allocation() {
-    fn total((nodes, entries, collisions): (usize, usize, usize)) -> usize {
-        nodes + entries + collisions
-    }
-
     let mut collision_nodes = 0_u64;
     let mut child_patches = 0_u64;
     let mut entry_patches = 0_u64;
@@ -339,11 +342,11 @@ fn batch_under_a_checkpoint_with_nodes_above_the_front_bounds_allocation() {
         for (key, value) in extra.clone() {
             batched.insert(key, value);
         }
-        let batched_before = total(batched.arena_len());
+        let batched_before = batched.arena_len();
         let trace_before = *batched.tracer();
         batched.batch_extend(batch.clone());
         let trace_delta = batched.tracer().subtract(&trace_before);
-        let batched_delta = total(batched.arena_len()) - batched_before;
+        let batched_delta = arena_delta(batched_before, batched.arena_len());
 
         assert!(
             trace_delta.copy_node <= trace_delta.visit_node,
@@ -358,17 +361,13 @@ fn batch_under_a_checkpoint_with_nodes_above_the_front_bounds_allocation() {
         for (key, value) in extra {
             inserted.insert(key, value);
         }
-        let inserted_before = total(inserted.arena_len());
+        let inserted_before = inserted.arena_len();
         for (key, value) in batch {
             inserted.insert(key, value);
         }
-        let inserted_delta = total(inserted.arena_len()) - inserted_before;
+        let inserted_delta = arena_delta(inserted_before, inserted.arena_len());
 
-        assert!(
-            batched_delta <= inserted_delta + checkpointed_entries_granularity_slack(seed),
-            "seed {seed}: batch_extend allocated far more than the insert loop \
-             ({batched_delta} against {inserted_delta})"
-        );
+        assert_batch_within_insert_loop(seed, batched_delta, inserted_delta);
     }
     assert!(
         collision_nodes > 0,

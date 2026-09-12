@@ -125,8 +125,10 @@ batch merge for two or more items. Duplicate keys and full-hash collisions are
 supported on every path; the last value for a duplicate key wins. The batch
 merge rewrites the nodes and entries it touches in place when no live
 checkpoint covers them and copies each touched node once when one does, so
-a batch never allocates more arena slots than inserting its items one by
-one.
+a batch never allocates more node or child slots than inserting its items
+one by one, and at most a few entry slots more — reused blocks are matched
+by exact width, and a batch's own handful of larger fresh blocks does not
+always fit the free pool an insert loop's many smaller ones left behind.
 
 ```rust
 use champ_trie::ChampMap;
