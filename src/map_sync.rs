@@ -9,11 +9,12 @@ use crate::iter::Iter;
 
 /// Compatibility facade over [`ChampMap`].
 ///
-/// This transparent newtype preserves the historical `ChampMapSync<K, V>`
-/// type identity for downstream trait coherence. All instance operations
-/// dereference to one [`ChampMap`] implementation and one arena backend; the
-/// facade adds no storage, algorithm, synchronization primitive, or mutation
-/// semantics of its own.
+/// This transparent newtype gives `ChampMapSync<K, V>` its own name, distinct
+/// from [`ChampMap`], for code that needs a concrete type to reference in
+/// signatures, fields or trait impls. All instance operations dereference to
+/// one [`ChampMap`] implementation and one arena backend; the facade adds no
+/// storage, algorithm, synchronization primitive, or mutation semantics of
+/// its own.
 ///
 /// Both types are `Send` and `Sync` automatically when `K` and `V` carry the
 /// corresponding auto-traits. Mutation still requires `&mut self`; there is no
