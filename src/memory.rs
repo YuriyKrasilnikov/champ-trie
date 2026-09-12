@@ -94,10 +94,11 @@ pub struct CheckpointCounts {
 /// Arena slots are allocated at the end and reclaimed by a rollback, a
 /// whole-map rebuild, or reuse by a later allocation of matching width.
 /// `allocated` counts every slot ever handed out this way, `live` counts the
-/// slots the trie still references, and `reusable` counts the slots already
-/// offered back to that reuse; a slot that is neither is memory only a
-/// rebuild reclaims. `checkpoints` counts the records the map keeps for its
-/// checkpoint handles.
+/// slots the trie still references, and `reusable` counts the rest: every
+/// slot no longer referenced is tracked as available for the next
+/// allocation of its width the moment it stops being live, and stays
+/// tracked across a rollback that undoes a later reuse of it. `checkpoints`
+/// counts the records the map keeps for its checkpoint handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryReport {
     /// Slots allocated in each arena since construction or the last
@@ -107,8 +108,9 @@ pub struct MemoryReport {
     pub capacity: ArenaCounts,
     /// Slots the live trie references.
     pub live: ArenaCounts,
-    /// Slots no longer referenced by the live trie and already tracked as
-    /// available for the next allocation of their width, in each arena.
+    /// Slots no longer referenced by the live trie, tracked as available
+    /// for the next allocation of their width, in each arena: equal to
+    /// `allocated` minus `live`.
     pub reusable: ArenaCounts,
     /// Bytes one slot of each arena occupies.
     pub slot_bytes: ArenaCounts,
@@ -119,9 +121,8 @@ pub struct MemoryReport {
 }
 
 impl MemoryReport {
-    /// Allocated slots the live trie no longer references, per arena. At
-    /// least as large as `reusable` in every arena; the two differ only when
-    /// a slot's tracking did not survive a rollback undoing its reuse.
+    /// Allocated slots the live trie no longer references, per arena: equal
+    /// to `reusable` in every arena, since every such slot is tracked.
     #[must_use]
     pub const fn dead(self) -> ArenaCounts {
         self.allocated.saturating_sub(self.live)

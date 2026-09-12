@@ -57,10 +57,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             "CHAMP node bitmaps and allocation blocks disagree"
         );
         self.tracer.alloc_node();
-        let registry = self.registry.get();
-        if let Some(idx) = self.reuse_nodes.try_reuse(1, &self.nodes, |first, last| {
-            registry.is_some_and(|r| r.held_in(first, last))
-        }) {
+        let registry = self.registry.get().map(|registry| &**registry);
+        if let Some(idx) = self.reuse_nodes.try_reuse(1, &self.nodes, registry) {
             self.node_patches.push((idx, node));
             return idx;
         }
@@ -78,13 +76,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             return self.entries.alloc_block(values);
         }
         self.tracer.alloc_entry_block();
-        let registry = self.registry.get();
-        if let Some(block) = self
-            .reuse_entries
-            .try_reuse(len, &self.entries, |first, last| {
-                registry.is_some_and(|r| r.held_in(first, last))
-            })
-        {
+        let registry = self.registry.get().map(|registry| &**registry);
+        if let Some(block) = self.reuse_entries.try_reuse(len, &self.entries, registry) {
             for (offset, entry) in values.into_iter().enumerate() {
                 let target = block
                     .get(offset)
@@ -111,13 +104,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             return self.children.alloc_block(values);
         }
         self.tracer.alloc_child_block();
-        let registry = self.registry.get();
-        if let Some(block) = self
-            .reuse_children
-            .try_reuse(len, &self.children, |first, last| {
-                registry.is_some_and(|r| r.held_in(first, last))
-            })
-        {
+        let registry = self.registry.get().map(|registry| &**registry);
+        if let Some(block) = self.reuse_children.try_reuse(len, &self.children, registry) {
             for (offset, child) in values.into_iter().enumerate() {
                 let target = block
                     .get(offset)

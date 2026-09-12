@@ -33,9 +33,9 @@ fn assert_consistent(map: &ChampMap<u64, u64>, report: MemoryReport) {
     assert!(report.allocated.nodes <= report.capacity.nodes);
     assert!(report.allocated.entries <= report.capacity.entries);
     assert!(report.allocated.children <= report.capacity.children);
-    assert!(report.reusable.nodes <= report.dead().nodes);
-    assert!(report.reusable.entries <= report.dead().entries);
-    assert!(report.reusable.children <= report.dead().children);
+    assert_eq!(report.reusable.nodes, report.dead().nodes);
+    assert_eq!(report.reusable.entries, report.dead().entries);
+    assert_eq!(report.reusable.children, report.dead().children);
     assert_eq!(
         triple(report.dead()),
         (

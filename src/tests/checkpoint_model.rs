@@ -107,25 +107,24 @@ fn check_agreement(
     assert_eq!(report.live.entries, map.len());
     let (nodes, entries, children) = map.arena_len();
     let reusable = report.reusable;
-    // reusable never overstates what is dead: a slot this map would offer
-    // to `try_reuse` is never one the live trie still reaches. Equality can
-    // fail in one direction only — a slot reused while some held checkpoint
-    // neither protected it nor was ever going to reach it is not restored
-    // to tracking by a later rollback to exactly that checkpoint, since
-    // rollback does not replay reachability, only registry and arena
-    // length; such a slot stays allocated and untracked rather than
-    // reusable, which costs memory but never correctness.
-    assert!(
-        nodes - reusable.nodes >= report.live.nodes,
-        "reusable must not overstate dead nodes"
+    // Every allocated slot is either live or reusable: a slot the live trie
+    // no longer reaches is tracked as dead or free the moment it dies, and
+    // a rollback that undoes a reuse of one restores that tracking exactly
+    // as it was at the reused block's original death.
+    assert_eq!(
+        nodes - reusable.nodes,
+        report.live.nodes,
+        "allocated minus reusable must equal live nodes"
     );
-    assert!(
-        entries - reusable.entries >= report.live.entries,
-        "reusable must not overstate dead entries"
+    assert_eq!(
+        entries - reusable.entries,
+        report.live.entries,
+        "allocated minus reusable must equal live entries"
     );
-    assert!(
-        children - reusable.children >= report.live.children,
-        "reusable must not overstate dead children"
+    assert_eq!(
+        children - reusable.children,
+        report.live.children,
+        "allocated minus reusable must equal live children"
     );
     assert_eq!(
         map.tracer().user_code_in_write,

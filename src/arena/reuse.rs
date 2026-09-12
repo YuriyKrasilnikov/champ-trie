@@ -1,5 +1,7 @@
-//! Free lists and the dead-block deque: which arena slots a mutation left
-//! unreferenced, and when one becomes safe to write again.
+//! Free lists, the dead-block deque, and the journal of blocks already
+//! reused: which arena slots a mutation left unreferenced, when one becomes
+//! safe to write again, and how a rollback undoes a reuse that happened
+//! after the checkpoint it restores.
 //!
 //! A block below its arena's checkpoint front cannot be reclaimed by
 //! truncation the way a rollback reclaims the suffix above the front: some
@@ -14,17 +16,24 @@
 //! A handle at or above its arena's front when it dies needs none of this:
 //! no held checkpoint's saved length reaches that far, so it is free the
 //! moment it dies.
+//!
+//! Reusing a dead or free handle writes new content into a slot some older,
+//! still-held checkpoint's saved length may reach. Rolling back to a
+//! checkpoint created before that reuse must undo it — the restored version
+//! never asked for the new content — so every reuse is journaled in the
+//! order it happened, and [`undo_reuses_after`](ReuseState::undo_reuses_after)
+//! replays that journal backward: a handle that was free before its reuse
+//! goes back to the free list unconditionally, since nothing ever protected
+//! it; one that came from the dead deque returns there with the window it
+//! had at its original death, unless that death itself postdates the
+//! rollback target — in which case the target's own version already held
+//! the handle live, and the ordinary live-trie count already reports it.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use safe_bump::{Arena, Block, Idx};
 
-use crate::CheckpointArena;
-use crate::node::{self, Entry, Node};
 use crate::registry::Registry;
-use crate::store::ChampStore;
-
-use super::ChampArena;
 
 /// A capability naming one already-allocated slot ([`Idx`]) or a contiguous
 /// run of them (a [`Block`]).
@@ -66,6 +75,11 @@ impl<T> Handle for Block<T> {
     }
 }
 
+/// Sequence numbers naming the checkpoints held around a block's death: the
+/// oldest and newest one whose saved length reached its position, and the
+/// registry's next sequence number at that moment (see [`DeadBlock`]).
+type DeathWindow = (u64, u64, u64);
+
 /// A dead handle still possibly reachable from a held checkpoint's version.
 struct DeadBlock<H> {
     handle: H,
@@ -81,6 +95,21 @@ struct DeadBlock<H> {
     death_seq: u64,
 }
 
+/// One handle this state already handed back to an allocation, in the order
+/// the reuse happened.
+struct ReuseRecord<H> {
+    handle: H,
+    /// This reuse's place in the registry's sequence: a rollback to a
+    /// checkpoint created strictly before this value undoes the reuse — the
+    /// restored version was taken before the reuse happened.
+    reuse_seq: u64,
+    /// The window that protected `handle` at its original death, when it
+    /// came from the dead deque; `None` when it came from the free list,
+    /// having died with no held checkpoint reaching its position — safe to
+    /// free again unconditionally once its reuse is undone.
+    window: Option<DeathWindow>,
+}
+
 /// Per-arena bookkeeping of handles no longer reachable from the live trie.
 pub(super) struct ReuseState<H> {
     /// Handles possibly still protected by a held checkpoint, oldest death
@@ -89,6 +118,10 @@ pub(super) struct ReuseState<H> {
     /// Handles free for immediate reuse, grouped by width, most recently
     /// freed last.
     free: BTreeMap<usize, Vec<H>>,
+    /// Handles this state has already handed back to an allocation, oldest
+    /// first: [`try_reuse`] always appends, so a rollback undoes the newest
+    /// ones first by popping from the back.
+    reused: VecDeque<ReuseRecord<H>>,
 }
 
 /// Candidates [`try_reuse`](ReuseState::try_reuse) inspects at the head of
@@ -109,6 +142,7 @@ impl<H: Handle> ReuseState<H> {
         Self {
             dead: VecDeque::new(),
             free: BTreeMap::new(),
+            reused: VecDeque::new(),
         }
     }
 
@@ -116,7 +150,7 @@ impl<H: Handle> ReuseState<H> {
     /// (first, last, death_seq)` (see [`DeadBlock`]), or, when `window` is
     /// `None`, free at once: the handle's position was already at or beyond
     /// its arena's front, so no held checkpoint's saved length reaches it.
-    pub(super) fn die(&mut self, handle: H, window: Option<(u64, u64, u64)>) {
+    pub(super) fn die(&mut self, handle: H, window: Option<DeathWindow>) {
         match window {
             None => self.push_free(handle),
             Some((first, last, death_seq)) => self.dead.push_back(DeadBlock {
@@ -137,20 +171,22 @@ impl<H: Handle> ReuseState<H> {
     /// truncated it away since it was freed (a stale one is discarded and
     /// the next tried); then up to [`DEAD_INSPECTION_BUDGET`] candidates at
     /// the head of the dead deque, each validated the same way and checked
-    /// against `held_in` — one no longer protected becomes free and, if its
+    /// against `registry` — one no longer protected becomes free and, if its
     /// width matches, is returned directly instead of round-tripping through
     /// the free list; one still protected is rotated to the back for a later
-    /// attempt. Returns `None` when neither source has a usable candidate,
-    /// leaving the caller to allocate fresh.
+    /// attempt. A handle this call returns is journaled so a later rollback
+    /// can undo the reuse. Returns `None` when neither source has a usable
+    /// candidate, leaving the caller to allocate fresh.
     pub(super) fn try_reuse(
         &mut self,
         width: usize,
         arena: &Arena<H::Item>,
-        held_in: impl Fn(u64, u64) -> bool,
+        registry: Option<&Registry>,
     ) -> Option<H> {
         if let Some(bucket) = self.free.get_mut(&width) {
             while let Some(handle) = bucket.pop() {
                 if arena.is_valid(handle.probe()) {
+                    self.record_reuse(handle, registry, None);
                     return Some(handle);
                 }
             }
@@ -165,17 +201,39 @@ impl<H: Handle> ReuseState<H> {
                 // A rollback truncated this slot away; it is gone for good.
                 continue;
             }
-            if held_in(candidate.first, candidate.last) {
+            let held = registry.is_some_and(|r| r.held_in(candidate.first, candidate.last));
+            if held {
                 self.dead.push_back(candidate);
                 continue;
             }
             if found.is_none() && candidate.handle.width() == width {
+                let window = (candidate.first, candidate.last, candidate.death_seq);
+                self.record_reuse(candidate.handle, registry, Some(window));
                 found = Some(candidate.handle);
             } else {
                 self.push_free(candidate.handle);
             }
         }
         found
+    }
+
+    /// Journals a completed reuse of `handle`, so a rollback to a checkpoint
+    /// created before it can undo it. No registry means no checkpoint has
+    /// ever been issued on this storage, so none ever could ask for this
+    /// reuse to be undone, and nothing is recorded.
+    fn record_reuse(
+        &mut self,
+        handle: H,
+        registry: Option<&Registry>,
+        window: Option<DeathWindow>,
+    ) {
+        if let Some(registry) = registry {
+            self.reused.push_back(ReuseRecord {
+                handle,
+                reuse_seq: registry.next_seq(),
+                window,
+            });
+        }
     }
 
     /// Discards every dead entry whose death postdates `target_seq`: it
@@ -191,6 +249,46 @@ impl<H: Handle> ReuseState<H> {
     /// rather than assuming one is.
     pub(super) fn discard_deaths_after(&mut self, target_seq: u64) {
         self.dead.retain(|dead| dead.death_seq <= target_seq);
+    }
+
+    /// Undoes every reuse this state journaled after `target_seq`: a
+    /// rollback to that checkpoint discards every mutation made since, and a
+    /// reuse is exactly that — a slot's new content, once part of the live
+    /// trie, is no longer reachable from the restored root.
+    ///
+    /// Popped from the back, newest first, and [`try_reuse`] only ever
+    /// appends with a nondecreasing `reuse_seq`, so the walk stops at the
+    /// first entry this rollback does not need to undo: O(reuses since
+    /// `target_seq`), not the journal's full length.
+    ///
+    /// A handle that was free before its reuse (no window) goes back to the
+    /// free list unconditionally — nothing ever protected it, so nothing
+    /// protects it now either. One that came from the dead deque returns
+    /// there with its original window when its original death predates
+    /// `target_seq` — the restored version never held it live, so the
+    /// checkpoints that protected it then may still need it now. When that
+    /// original death postdates `target_seq` instead, the restored version's
+    /// own root already reaches the handle, the ordinary live-trie count
+    /// already reports it, and the entry is simply dropped.
+    pub(super) fn undo_reuses_after(&mut self, target_seq: u64) {
+        while let Some(record) = self.reused.back() {
+            if record.reuse_seq <= target_seq {
+                break;
+            }
+            let record = self.reused.pop_back().expect("the peek above found one");
+            match record.window {
+                None => self.push_free(record.handle),
+                Some((first, last, death_seq)) if death_seq <= target_seq => {
+                    self.dead.push_back(DeadBlock {
+                        handle: record.handle,
+                        first,
+                        last,
+                        death_seq,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
     }
 
     /// Total slots held dead or free that are still part of `arena`: a
@@ -214,154 +312,5 @@ impl<H: Handle> ReuseState<H> {
             .map(|h| h.width())
             .sum();
         dead + free
-    }
-}
-
-/// A node's own entry block and, for an inner node, its child block.
-type NodeBlocks<K, V> = (Block<Entry<K, V>>, Option<Block<Idx<Node<K, V>>>>);
-
-/// A node's entry block and, for an inner node, its child block. A
-/// collision node's own entries stand in for the inner "data" field: both
-/// are the node's one block of entries.
-const fn node_blocks<K, V>(node: &Node<K, V>) -> NodeBlocks<K, V> {
-    match *node {
-        Node::Inner { data, children, .. } => (data, Some(children)),
-        Node::Collision { entries, .. } => (entries, None),
-    }
-}
-
-/// Projects `lens` onto the one field naming `arena`.
-const fn arena_lens(lens: crate::ArenaCounts, arena: CheckpointArena) -> usize {
-    match arena {
-        CheckpointArena::Nodes => lens.nodes,
-        CheckpointArena::Entries => lens.entries,
-        CheckpointArena::Children => lens.children,
-    }
-}
-
-/// Moves every handle in `dying` into `reuse`'s dead deque or free list:
-/// free at once when no *currently* held checkpoint protects its position,
-/// otherwise dead at the registry's current next sequence number.
-///
-/// The registry's live front, not the running operation's own front
-/// snapshot, decides this: a checkpoint held when the operation began may
-/// have been released by the time its plan commits, and a position only
-/// that checkpoint protected is free the moment the death is recorded, not
-/// merely eligible once the release is next observed.
-fn settle_dying<H: Handle>(
-    dying: &mut Vec<H>,
-    reuse: &mut ReuseState<H>,
-    arena: CheckpointArena,
-    registry: Option<&Registry>,
-) {
-    for handle in dying.drain(..) {
-        let idx = handle.probe().slot();
-        let window = registry.and_then(|registry| {
-            if idx >= arena_lens(registry.front(), arena) {
-                return None;
-            }
-            let first = registry
-                .oldest_held_with_lens_above(arena, idx)
-                .expect("a position below the live front is protected by some held checkpoint");
-            let last = registry
-                .newest_held_seq()
-                .expect("a position below the live front implies at least one held checkpoint");
-            Some((first, last, registry.next_seq()))
-        });
-        reuse.die(handle, window);
-    }
-}
-
-impl<K, V> ChampArena<K, V> {
-    /// Marks every node and block of the subtree rooted at `root` dead: used
-    /// by a removal that drops a child from a shrinking children block, and
-    /// by the map facade when a removal collapses or empties the tree
-    /// without ever patching the old root. `root` must still hold the
-    /// content this operation has not yet touched — reading a block a
-    /// reused allocation has only *planned* to overwrite would see its
-    /// stale, dead content, not the pending write.
-    pub(super) fn mark_subtree_dead(&mut self, root: Idx<Node<K, V>>) {
-        self.dying_nodes.push(root);
-        self.tracer.retain_dead_node();
-        let (data, children) = node_blocks(self.get_node(root));
-        if !data.is_empty() {
-            self.dying_entries.push(data);
-            self.tracer.retain_dead_entry();
-        }
-        let Some(children) = children else { return };
-        if children.is_empty() {
-            return;
-        }
-        self.dying_children.push(children);
-        self.tracer.retain_dead_child();
-        for offset in 0..children.len() {
-            let child = *self.get_child(node::block_index(children, offset));
-            self.mark_subtree_dead(child);
-        }
-    }
-
-    /// Compares the node record about to be overwritten at `idx` with its
-    /// replacement `new` and records the entries or children block `old`
-    /// references, when `new` references a different one, as dying. Called
-    /// before either branch of [`patch_node`](crate::store::ChampStore::patch_node)
-    /// commits to a plan, while `idx`'s current content is still `old`.
-    ///
-    /// This compares block *identity* (stamp, start, length), never a
-    /// block's content: a reused block's write is only planned here, not
-    /// yet applied, so reading it back would see stale, dead content. A
-    /// child dropped by a shrinking children block is not visible this way
-    /// either, and is instead marked by the caller that already knows,
-    /// without reading any block, which child it is dropping — see
-    /// [`mark_subtree_dead`](Self::mark_subtree_dead).
-    pub(super) fn record_block_deaths(&mut self, old: &Node<K, V>, new: &Node<K, V>) {
-        let (old_data, old_children) = node_blocks(old);
-        let (new_data, new_children) = node_blocks(new);
-
-        if old_data != new_data && !old_data.is_empty() {
-            self.dying_entries.push(old_data);
-            self.tracer.retain_dead_entry();
-        }
-
-        let (Some(old_children), Some(new_children)) = (old_children, new_children) else {
-            return;
-        };
-        if old_children != new_children && !old_children.is_empty() {
-            self.dying_children.push(old_children);
-            self.tracer.retain_dead_child();
-        }
-    }
-
-    /// Discards, in every arena, the dead entries whose death postdates
-    /// `target_seq`: a rollback to that checkpoint's sequence number
-    /// resurrects the blocks that died after it and were never reused.
-    pub fn discard_dead_after_rollback(&mut self, target_seq: u64) {
-        self.reuse_nodes.discard_deaths_after(target_seq);
-        self.reuse_entries.discard_deaths_after(target_seq);
-        self.reuse_children.discard_deaths_after(target_seq);
-    }
-
-    /// Moves every handle the running operation's plan found unreachable
-    /// into its arena's dead deque or free list. Called once per operation,
-    /// at commit, after every write the plan carries has been applied.
-    pub(super) fn commit_dying(&mut self) {
-        let registry = self.registry.get().map(|registry| &**registry);
-        settle_dying(
-            &mut self.dying_nodes,
-            &mut self.reuse_nodes,
-            CheckpointArena::Nodes,
-            registry,
-        );
-        settle_dying(
-            &mut self.dying_entries,
-            &mut self.reuse_entries,
-            CheckpointArena::Entries,
-            registry,
-        );
-        settle_dying(
-            &mut self.dying_children,
-            &mut self.reuse_children,
-            CheckpointArena::Children,
-            registry,
-        );
     }
 }

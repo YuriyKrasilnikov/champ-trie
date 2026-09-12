@@ -154,6 +154,25 @@ fn a_reused_block_s_old_content_is_not_dropped_while_its_write_window_is_open() 
     );
 }
 
+/// Asserts `allocated - reusable == live` in every arena of `map`: every
+/// slot the live trie no longer reaches is tracked, none is both counted as
+/// live and offered back for reuse.
+fn assert_strict_identity<K, V>(map: &ChampMap<K, V>) {
+    let report = map.memory_report();
+    let (nodes, entries, children) = map.arena_len();
+    assert_eq!(nodes - report.reusable.nodes, report.live.nodes, "nodes");
+    assert_eq!(
+        entries - report.reusable.entries,
+        report.live.entries,
+        "entries"
+    );
+    assert_eq!(
+        children - report.reusable.children,
+        report.live.children,
+        "children"
+    );
+}
+
 /// A block that died while a checkpoint held its position is protected: no
 /// held checkpoint's saved length reaching that far means it cannot be a
 /// live checkpoint's own state, so a rollback to exactly that checkpoint
@@ -169,6 +188,7 @@ fn rolling_back_to_the_checkpoint_that_protected_a_death_resurrects_it() {
         map.reusable().nodes > 0,
         "the overwritten root is dead, protected by the held checkpoint"
     );
+    assert_strict_identity(&map);
 
     map.rollback(target);
 
@@ -178,6 +198,7 @@ fn rolling_back_to_the_checkpoint_that_protected_a_death_resurrects_it() {
         "the death postdates the checkpoint it restores, so it is live again"
     );
     assert_eq!(map.get(&1), Some(&10));
+    assert_strict_identity(&map);
 }
 
 /// A block that died before a checkpoint existed is not part of what that
@@ -194,6 +215,7 @@ fn rolling_back_to_a_checkpoint_taken_after_a_death_leaves_it_reusable() {
         map.reusable().nodes > 0,
         "the root overwritten between the two checkpoints is dead"
     );
+    assert_strict_identity(&map);
 
     map.rollback(target);
 
@@ -202,5 +224,41 @@ fn rolling_back_to_a_checkpoint_taken_after_a_death_leaves_it_reusable() {
         "the death predates the checkpoint just restored, so it stays reusable"
     );
     assert_eq!(map.get(&1), Some(&20));
+    assert_strict_identity(&map);
     drop(outer);
+}
+
+/// A block that died free, before any checkpoint existed, is safe to reuse
+/// regardless of any checkpoint created afterward — no checkpoint taken
+/// after its death ever held it live. When such a reuse is then undone by a
+/// rollback to a checkpoint taken before the reuse, the block must return to
+/// `reusable`: the checkpoint's own version predates both the reuse and,
+/// with it in place, the block's original death would otherwise sit
+/// allocated and untracked.
+#[test]
+fn a_reuse_of_a_pre_checkpoint_free_block_is_undone_by_a_rollback_past_it() {
+    let (key1, key2, key3) = keys_for_reuse_scenario();
+    let mut map: ChampMap<ForcedKey, u64> = ChampMap::new();
+    map.insert(key1.clone(), 1);
+    map.insert(key2, 2);
+    assert!(
+        map.reusable().entries >= 1,
+        "key1's one-entry data block is free once key2 forks it into a child"
+    );
+
+    let target = map.checkpoint();
+    map.insert(key3, 3);
+    assert_eq!(
+        map.get(&key1),
+        Some(&1),
+        "key1 is still reachable through the child the fork created"
+    );
+
+    map.rollback(target);
+
+    assert!(
+        map.reusable().entries >= 1,
+        "the block reused after the checkpoint is reusable again once that reuse is undone"
+    );
+    assert_strict_identity(&map);
 }

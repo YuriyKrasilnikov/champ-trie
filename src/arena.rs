@@ -26,6 +26,7 @@ use crate::store::StoreCheckpoint;
 use reuse::ReuseState;
 
 mod champ_store;
+mod dying;
 mod plan;
 mod reuse;
 
