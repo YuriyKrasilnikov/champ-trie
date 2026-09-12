@@ -3,7 +3,7 @@
 //! without running a single user destructor.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 use crate::adhash;
@@ -369,4 +369,119 @@ fn dropping_the_map_drops_the_rest_of_an_interrupted_cleanup() {
         "dropping the map drops what an interrupted cleanup left behind, \
          plus the four values it published"
     );
+}
+
+/// Value whose drop panics on the call numbered `drop_panic_at` (shared,
+/// counting every instance) and whose clone panics while `clone_panics` is
+/// armed.
+struct PreparationBomb {
+    drops: Arc<AtomicUsize>,
+    drop_panic_at: Arc<AtomicUsize>,
+    clone_panics: Arc<AtomicBool>,
+}
+
+impl Clone for PreparationBomb {
+    fn clone(&self) -> Self {
+        assert!(
+            !self.clone_panics.load(Ordering::SeqCst),
+            "injected preparation clone panic"
+        );
+        Self {
+            drops: Arc::clone(&self.drops),
+            drop_panic_at: Arc::clone(&self.drop_panic_at),
+            clone_panics: Arc::clone(&self.clone_panics),
+        }
+    }
+}
+
+impl std::hash::Hash for PreparationBomb {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
+impl Drop for PreparationBomb {
+    fn drop(&mut self) {
+        let call = self.drops.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_ne!(
+            call,
+            self.drop_panic_at.load(Ordering::SeqCst),
+            "injected displaced-entry drop panic"
+        );
+    }
+}
+
+#[test]
+fn a_preparation_panic_leaves_an_interrupted_cleanup_untouched() {
+    let (key_a, key_b) = find_same_prefix_pair();
+    let key_c = key_with_other_root_fragment(&key_a);
+
+    // `drops` counts only the values ever stored at `key_a` and `key_c`, so
+    // the buffer this test interrupts is the only thing it tracks; a value
+    // freshly built for the failing `insert` below, never handed to the
+    // arena, is expected to drop normally when that call unwinds and is
+    // tracked separately so it cannot be mistaken for the buffer surviving.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let drop_panic_at = Arc::new(AtomicUsize::new(usize::MAX));
+    let clone_panics = Arc::new(AtomicBool::new(false));
+    let value = || PreparationBomb {
+        drops: Arc::clone(&drops),
+        drop_panic_at: Arc::clone(&drop_panic_at),
+        clone_panics: Arc::clone(&clone_panics),
+    };
+    let fresh_drops = Arc::new(AtomicUsize::new(0));
+    let fresh_value = || PreparationBomb {
+        drops: Arc::clone(&fresh_drops),
+        drop_panic_at: Arc::new(AtomicUsize::new(usize::MAX)),
+        clone_panics: Arc::new(AtomicBool::new(false)),
+    };
+
+    let mut map = ChampMap::build_from_iter([(key_a.clone(), value()), (key_c.clone(), value())]);
+
+    // Overwriting both keys in one batch displaces both old values; the
+    // first one popped from the buffer panics, leaving the second stuck —
+    // the interrupted cleanup this test's later panic must leave untouched.
+    drop_panic_at.store(1, Ordering::SeqCst);
+    assert!(panicked(|| map.batch_extend([
+        (key_a.clone(), value()),
+        (key_c.clone(), value())
+    ])));
+    drop_panic_at.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(
+        map.displaced_len(),
+        1,
+        "the second displaced value stays buffered"
+    );
+    let stuck_drops = drops.load(Ordering::SeqCst);
+
+    // Inserting a key sharing key_a's root fragment but not its full hash
+    // splits key_a's inline entry into a subtree, cloning key_a's current
+    // value before any write — well before the buffer above is touched.
+    clone_panics.store(true, Ordering::SeqCst);
+    assert!(panicked(|| map.insert(key_b.clone(), fresh_value())));
+    clone_panics.store(false, Ordering::SeqCst);
+
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        stuck_drops,
+        "no destructor ran on the interrupted cleanup's own values while \
+         the failed preparation unwound"
+    );
+    assert_eq!(
+        fresh_drops.load(Ordering::SeqCst),
+        1,
+        "the value never handed to the arena drops normally on unwind"
+    );
+    assert_eq!(
+        map.displaced_len(),
+        1,
+        "the interrupted cleanup's buffer is untouched by the failed preparation"
+    );
+
+    // A following successful operation drains the leftover buffer before
+    // dropping what it displaces itself.
+    map.insert(key_b, fresh_value());
+    assert!(
+        drops.load(Ordering::SeqCst) > stuck_drops,
+        "the successful insert continued the interrupted cleanup"
+    );
+    assert_eq!(map.displaced_len(), 0);
 }
