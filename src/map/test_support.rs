@@ -33,6 +33,11 @@ impl<K, V> ChampMap<K, V> {
     pub(crate) fn applied(&self) -> &[CommandKind] {
         self.store.applied()
     }
+
+    /// Returns the bytes retained by the plan's four typed buffers.
+    pub(crate) const fn plan_capacity_bytes(&self) -> usize {
+        self.store.plan_capacity_bytes()
+    }
 }
 
 impl<K: Hash + Eq, V> ChampMap<K, V> {

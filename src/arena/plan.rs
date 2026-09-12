@@ -1,0 +1,161 @@
+//! Checking and applying the write plan.
+//!
+//! A plan is typed by what each write actually carries instead of one
+//! tagged union sized for the largest kind: entry writes name only a slot,
+//! since the value to place already waits in [`ChampArena`]'s prepared
+//! queue; node writes that would only change the `AdHash` field carry that
+//! field alone; every other node write carries the whole record; child
+//! writes carry one pointer. [`commit`](ChampArena::commit) applies the four
+//! kinds in this fixed order — entries, `AdHash`-only node patches, full
+//! node patches, child pointers — recording which kind produced each write
+//! in [`CommandKind`] for the test suite alone.
+
+use std::mem;
+
+use crate::node::Node;
+
+#[cfg(test)]
+use super::CommandKind;
+use super::{ChampArena, assert_distinct_scratch};
+
+impl<K, V> ChampArena<K, V> {
+    /// Checks everything about the plan that can be checked before a write:
+    /// every index is live, every node record is well formed, and every
+    /// entry command has its prepared entry. A failure here is an internal
+    /// error found before the window opens, so it leaves the storage intact.
+    ///
+    /// Distinctness is checked by one reused buffer, sorted and scanned for
+    /// adjacent duplicates, one arena at a time: the node arena's scan
+    /// covers the `AdHash`-only and full-record patches together, since both
+    /// write into it, then the child and entry arenas get their own scan.
+    pub(super) fn check_plan(&mut self) {
+        for &idx in &self.entry_targets {
+            assert!(
+                self.entries.is_valid(idx),
+                "a planned entry write names a stale slot"
+            );
+        }
+        assert!(
+            self.entry_targets.len() <= self.prepared.len(),
+            "every entry command has a prepared entry"
+        );
+
+        for &(idx, _) in &self.fingerprint_patches {
+            assert!(
+                self.nodes.is_valid(idx),
+                "a planned node write names a stale slot"
+            );
+        }
+        for &(idx, node) in &self.node_patches {
+            assert!(
+                self.nodes.is_valid(idx),
+                "a planned node write names a stale slot"
+            );
+            assert!(
+                node.layout_is_valid(),
+                "CHAMP node bitmaps and allocation blocks disagree"
+            );
+        }
+        for &(idx, _) in &self.child_patches {
+            assert!(
+                self.children.is_valid(idx),
+                "a planned child write names a stale slot"
+            );
+        }
+
+        for &(idx, _) in &self.fingerprint_patches {
+            self.distinct_scratch.push(idx.slot());
+        }
+        for &(idx, _) in &self.node_patches {
+            self.distinct_scratch.push(idx.slot());
+        }
+        assert_distinct_scratch(
+            &mut self.distinct_scratch,
+            "planned node writes must name distinct slots",
+        );
+
+        for &(idx, _) in &self.child_patches {
+            self.distinct_scratch.push(idx.slot());
+        }
+        assert_distinct_scratch(
+            &mut self.distinct_scratch,
+            "planned child writes must name distinct slots",
+        );
+
+        for &idx in &self.entry_targets {
+            self.distinct_scratch.push(idx.slot());
+        }
+        assert_distinct_scratch(
+            &mut self.distinct_scratch,
+            "planned entry writes must name distinct slots",
+        );
+    }
+
+    /// Opens the write window and applies every planned write, entries
+    /// first, then `AdHash`-only node patches, then full node patches, then
+    /// child pointers. Runs no user code: the only values it moves are the
+    /// ones the plan already owns. Everything that can be checked about the
+    /// plan is checked before the window opens.
+    pub fn commit(&mut self) {
+        self.check_plan();
+        self.begin_write();
+
+        let entry_targets = mem::take(&mut self.entry_targets);
+        for &idx in &entry_targets {
+            // No operation between the entry leaving its queue and the
+            // displaced entry entering the buffer can fail: begin_write
+            // reserved room for it before the window opened, so the push
+            // below cannot allocate, and no user code runs in between.
+            #[cfg(test)]
+            self.applied.push(CommandKind::Entry);
+            let slot = self.entries.get_mut(idx);
+            self.tracer.write_entry();
+            assert!(
+                self.displaced.len() < self.displaced.capacity(),
+                "room for the displaced entry was reserved before the window opened"
+            );
+            let entry = self
+                .prepared
+                .pop_front()
+                .expect("every entry command has its prepared entry");
+            let displaced = mem::replace(slot, entry);
+            self.displaced.push(displaced);
+        }
+        self.entry_targets = entry_targets;
+        self.entry_targets.clear();
+
+        let fingerprint_patches = mem::take(&mut self.fingerprint_patches);
+        for &(idx, fingerprint) in &fingerprint_patches {
+            #[cfg(test)]
+            self.applied.push(CommandKind::Fingerprint);
+            self.tracer.write_node();
+            match self.nodes.get_mut(idx) {
+                Node::Inner { adhash, .. } | Node::Collision { adhash, .. } => {
+                    *adhash = fingerprint;
+                }
+            }
+        }
+        self.fingerprint_patches = fingerprint_patches;
+        self.fingerprint_patches.clear();
+
+        let node_patches = mem::take(&mut self.node_patches);
+        for &(idx, node) in &node_patches {
+            #[cfg(test)]
+            self.applied.push(CommandKind::Node);
+            self.tracer.write_node();
+            *self.nodes.get_mut(idx) = node;
+        }
+        self.node_patches = node_patches;
+        self.node_patches.clear();
+
+        let child_patches = mem::take(&mut self.child_patches);
+        for &(idx, child) in &child_patches {
+            #[cfg(test)]
+            self.applied.push(CommandKind::Child);
+            self.tracer.write_child();
+            *self.children.get_mut(idx) = child;
+        }
+        self.child_patches = child_patches;
+        self.child_patches.clear();
+    }
+}

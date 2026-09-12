@@ -7,7 +7,48 @@ use crate::ops::trace::TraceCounters;
 use crate::store::{ChampStore, StoreCheckpoint};
 use crate::{ChampCheckpointError, CheckpointArena};
 
-use super::{ChampArena, Command};
+use super::ChampArena;
+
+/// Whether writing `new` over `old` would change only the `AdHash` field:
+/// same bitmaps, same entry block, same child block.
+fn same_shape<K, V>(old: &Node<K, V>, new: &Node<K, V>) -> bool {
+    match (old, new) {
+        (
+            Node::Inner {
+                data_map: old_data_map,
+                node_map: old_node_map,
+                data: old_data,
+                children: old_children,
+                ..
+            },
+            Node::Inner {
+                data_map: new_data_map,
+                node_map: new_node_map,
+                data: new_data,
+                children: new_children,
+                ..
+            },
+        ) => {
+            old_data_map == new_data_map
+                && old_node_map == new_node_map
+                && old_data == new_data
+                && old_children == new_children
+        }
+        (
+            Node::Collision {
+                route_hash: old_route_hash,
+                entries: old_entries,
+                ..
+            },
+            Node::Collision {
+                route_hash: new_route_hash,
+                entries: new_entries,
+                ..
+            },
+        ) => old_route_hash == new_route_hash && old_entries == new_entries,
+        _ => false,
+    }
+}
 
 impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     fn alloc_node(&mut self, node: Node<K, V>) -> Idx<Node<K, V>> {
@@ -52,7 +93,12 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
 
     fn patch_node(&mut self, idx: Idx<Node<K, V>>, node: Node<K, V>) -> Idx<Node<K, V>> {
         if idx.slot() >= self.front.nodes {
-            self.plan.push(Command::Node { idx, node });
+            let old = *self.nodes.get(idx);
+            if same_shape(&old, &node) {
+                self.fingerprint_patches.push((idx, node.adhash()));
+            } else {
+                self.node_patches.push((idx, node));
+            }
             idx
         } else {
             self.tracer.copy_node();
@@ -66,7 +112,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         child: Idx<Node<K, V>>,
     ) -> Result<(), Idx<Node<K, V>>> {
         if idx.slot() >= self.front.children {
-            self.plan.push(Command::Child { idx, child });
+            self.child_patches.push((idx, child));
             Ok(())
         } else {
             Err(child)
@@ -79,7 +125,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         entry: Entry<K, V>,
     ) -> Result<(), Entry<K, V>> {
         if idx.slot() >= self.front.entries {
-            self.plan.push(Command::Entry { idx });
+            self.entry_targets.push(idx);
             self.prepared.push_back(entry);
             Ok(())
         } else {
@@ -88,7 +134,10 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn discard_plan(&mut self) {
-        self.plan.clear();
+        self.entry_targets.clear();
+        self.fingerprint_patches.clear();
+        self.node_patches.clear();
+        self.child_patches.clear();
         self.prepared.clear();
     }
 

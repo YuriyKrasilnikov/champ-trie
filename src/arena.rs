@@ -13,7 +13,6 @@
 //! operation on this storage is refused.
 
 use std::collections::VecDeque;
-use std::mem;
 use std::sync::{Arc, OnceLock};
 
 use safe_bump::{Arena, Idx};
@@ -25,6 +24,14 @@ use crate::registry::Registry;
 use crate::store::StoreCheckpoint;
 
 mod champ_store;
+mod plan;
+
+/// One planned `AdHash`-only node patch: target slot and new fingerprint.
+type FingerprintPatch<K, V> = (Idx<Node<K, V>>, u64);
+/// One planned full node-record write: target slot and replacement record.
+type NodePatch<K, V> = (Idx<Node<K, V>>, Node<K, V>);
+/// One planned child-pointer write: target slot and replacement pointer.
+type ChildPatch<K, V> = (Idx<Idx<Node<K, V>>>, Idx<Node<K, V>>);
 
 /// Storage backend using three [`Arena`]s.
 pub struct ChampArena<K, V> {
@@ -41,12 +48,19 @@ pub struct ChampArena<K, V> {
     /// Front the running operation plans against: slots at or beyond it in
     /// each arena belong to no live checkpoint and may be written in place.
     front: ArenaCounts,
-    /// Writes planned by the running operation, applied by
-    /// [`commit`](Self::commit) in this order. A command carries indices
-    /// and a node record only, so its size does not depend on `K` or `V`.
-    plan: Vec<Command<K, V>>,
-    /// Reused scratch buffer for [`check_plan`](Self::check_plan)'s
-    /// distinctness scan: filled with one command kind's slots, sorted,
+    /// Targets of planned entry writes, in the order of the prepared
+    /// entries: applying entry command `i` replaces the entry named here
+    /// with the prepared entry at position `i`.
+    entry_targets: Vec<Idx<Entry<K, V>>>,
+    /// Planned node writes whose record would differ from the one already
+    /// stored only in the `AdHash` field.
+    fingerprint_patches: Vec<FingerprintPatch<K, V>>,
+    /// Planned node writes that replace the whole record.
+    node_patches: Vec<NodePatch<K, V>>,
+    /// Planned child-pointer writes.
+    child_patches: Vec<ChildPatch<K, V>>,
+    /// Reused scratch buffer for [`check_plan`](ChampArena::check_plan)'s
+    /// distinctness scan: filled with one arena's touched slots, sorted,
     /// checked for adjacent duplicates and cleared, so a plan of
     /// already-touched slots checks without allocating. Capacity is bounded
     /// by the plan length and never shrunk.
@@ -71,29 +85,6 @@ pub struct ChampArena<K, V> {
 mod applied;
 #[cfg(test)]
 pub use applied::CommandKind;
-
-/// One planned write. Carries indices and at most one node record, so it is
-/// `Copy` and its size does not depend on `K` or `V`.
-enum Command<K, V> {
-    Node {
-        idx: Idx<Node<K, V>>,
-        node: Node<K, V>,
-    },
-    Child {
-        idx: Idx<Idx<Node<K, V>>>,
-        child: Idx<Node<K, V>>,
-    },
-    /// Replaces the entry at `idx` with the next prepared entry.
-    Entry { idx: Idx<Entry<K, V>> },
-}
-
-impl<K, V> Clone for Command<K, V> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<K, V> Copy for Command<K, V> {}
 
 /// State of the write window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -133,7 +124,10 @@ impl<K, V> ChampArena<K, V> {
             tracer: TraceCounters::new(),
             registry: OnceLock::new(),
             front: NO_FRONT,
-            plan: Vec::new(),
+            entry_targets: Vec::new(),
+            fingerprint_patches: Vec::new(),
+            node_patches: Vec::new(),
+            child_patches: Vec::new(),
             distinct_scratch: Vec::new(),
             prepared: VecDeque::new(),
             displaced: Vec::new(),
@@ -180,7 +174,11 @@ impl<K, V> ChampArena<K, V> {
     pub fn begin_operation(&mut self) {
         self.assert_usable();
         assert!(
-            self.plan.is_empty() && self.prepared.is_empty(),
+            self.entry_targets.is_empty()
+                && self.fingerprint_patches.is_empty()
+                && self.node_patches.is_empty()
+                && self.child_patches.is_empty()
+                && self.prepared.is_empty(),
             "an operation left planned writes behind"
         );
         self.front = self
@@ -205,131 +203,6 @@ impl<K, V> ChampArena<K, V> {
     pub const fn end_write(&mut self) {
         self.window = WriteWindow::Closed;
         self.tracer.leave_write();
-    }
-
-    /// Checks everything about the plan that can be checked before a write:
-    /// every index is live, every node record is well formed, and every
-    /// entry command has its prepared entry. A failure here is an internal
-    /// error found before the window opens, so it leaves the storage intact.
-    ///
-    /// Distinctness of each command kind's slots is checked by one reused
-    /// buffer sorted and scanned for adjacent duplicates, one command kind at
-    /// a time, instead of a fresh hash set per kind: a plan that names only
-    /// slots the buffer has already grown to hold checks without allocating.
-    fn check_plan(&mut self) {
-        let mut entries = 0;
-        for command in &self.plan {
-            match *command {
-                Command::Node { idx, node } => {
-                    assert!(
-                        self.nodes.is_valid(idx),
-                        "a planned node write names a stale slot"
-                    );
-                    assert!(
-                        node.layout_is_valid(),
-                        "CHAMP node bitmaps and allocation blocks disagree"
-                    );
-                }
-                Command::Child { idx, .. } => {
-                    assert!(
-                        self.children.is_valid(idx),
-                        "a planned child write names a stale slot"
-                    );
-                }
-                Command::Entry { idx } => {
-                    assert!(
-                        self.entries.is_valid(idx),
-                        "a planned entry write names a stale slot"
-                    );
-                    entries += 1;
-                }
-            }
-        }
-        assert_eq!(
-            entries,
-            self.prepared.len(),
-            "every entry command has exactly one prepared entry"
-        );
-
-        for command in &self.plan {
-            if let Command::Node { idx, .. } = *command {
-                self.distinct_scratch.push(idx.slot());
-            }
-        }
-        assert_distinct_scratch(
-            &mut self.distinct_scratch,
-            "planned node writes must name distinct slots",
-        );
-
-        for command in &self.plan {
-            if let Command::Child { idx, .. } = *command {
-                self.distinct_scratch.push(idx.slot());
-            }
-        }
-        assert_distinct_scratch(
-            &mut self.distinct_scratch,
-            "planned child writes must name distinct slots",
-        );
-
-        for command in &self.plan {
-            if let Command::Entry { idx } = *command {
-                self.distinct_scratch.push(idx.slot());
-            }
-        }
-        assert_distinct_scratch(
-            &mut self.distinct_scratch,
-            "planned entry writes must name distinct slots",
-        );
-    }
-
-    /// Opens the write window and applies every planned write. Runs no user
-    /// code: the only values it moves are the ones the plan already owns.
-    /// Everything that can be checked about the plan is checked before the
-    /// window opens.
-    pub fn commit(&mut self) {
-        self.check_plan();
-        self.begin_write();
-        let plan = mem::take(&mut self.plan);
-        for command in &plan {
-            match *command {
-                Command::Node { idx, node } => {
-                    #[cfg(test)]
-                    self.applied.push(CommandKind::Node);
-                    self.tracer.write_node();
-                    *self.nodes.get_mut(idx) = node;
-                }
-                Command::Child { idx, child } => {
-                    #[cfg(test)]
-                    self.applied.push(CommandKind::Child);
-                    self.tracer.write_child();
-                    *self.children.get_mut(idx) = child;
-                }
-                Command::Entry { idx } => {
-                    // No operation between the entry leaving its queue and
-                    // the displaced entry entering the buffer can fail:
-                    // begin_write reserved room for it before the window
-                    // opened, so the push below cannot allocate, and no
-                    // user code runs in between.
-                    #[cfg(test)]
-                    self.applied.push(CommandKind::Entry);
-                    let slot = self.entries.get_mut(idx);
-                    self.tracer.write_entry();
-                    assert!(
-                        self.displaced.len() < self.displaced.capacity(),
-                        "room for the displaced entry was reserved before the window opened"
-                    );
-                    let entry = self
-                        .prepared
-                        .pop_front()
-                        .expect("every entry command has its prepared entry");
-                    let displaced = mem::replace(slot, entry);
-                    self.displaced.push(displaced);
-                }
-            }
-        }
-        // The plan keeps its capacity for the next operation.
-        self.plan = plan;
-        self.plan.clear();
     }
 
     /// Truncates the nodes and children arenas to `cp`. Neither holds a key
@@ -390,6 +263,15 @@ impl<K, V> ChampArena<K, V> {
     #[cfg(test)]
     pub const fn front(&self) -> ArenaCounts {
         self.front
+    }
+
+    /// Bytes retained by the plan's four typed buffers' backing storage.
+    #[cfg(test)]
+    pub const fn plan_capacity_bytes(&self) -> usize {
+        self.entry_targets.capacity() * std::mem::size_of::<Idx<Entry<K, V>>>()
+            + self.fingerprint_patches.capacity() * std::mem::size_of::<FingerprintPatch<K, V>>()
+            + self.node_patches.capacity() * std::mem::size_of::<NodePatch<K, V>>()
+            + self.child_patches.capacity() * std::mem::size_of::<ChildPatch<K, V>>()
     }
 }
 

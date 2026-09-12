@@ -77,8 +77,9 @@ fn panic_in_commit_entry_write_refuses_the_map_at_the_first_command() {
     ]);
 
     // Overwriting one of two inline keys plans exactly an entry command
-    // (the overwrite) followed by a node command (this node's own record);
-    // the entry counter panics on the very first command.
+    // (the overwrite) followed by a fingerprint patch for this node's own
+    // record, unchanged but for its `AdHash`; the entry counter panics on
+    // the very first command.
     map.tracer_mut().write_entry = u64::MAX;
     assert!(panicked(
         || map.batch_extend([(1_u64, Spy(Arc::clone(&drops)))])
@@ -116,8 +117,9 @@ fn panic_in_commit_node_write_refuses_the_map_at_the_last_command() {
         (2, Spy(Arc::clone(&drops))),
     ]);
 
-    // The same two-command plan; the node counter panics on the second and
-    // last command, after the entry has already been rewritten in place.
+    // The same two-command plan; the node counter panics on the fingerprint
+    // patch, the second and last command, after the entry has already been
+    // rewritten in place.
     map.tracer_mut().write_node = u64::MAX;
     assert!(panicked(
         || map.batch_extend([(1_u64, Spy(Arc::clone(&drops)))])
@@ -148,7 +150,7 @@ fn panic_in_commit_node_write_refuses_the_map_at_the_last_command() {
 }
 
 #[test]
-fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
+fn panic_in_commit_node_write_refuses_the_map_at_a_middle_command() {
     let child_c1 = keys_for_root_fragment(2);
     let f1 = adhash::route_hash(&child_c1[0]) & 0x1F;
     let child_c2 = keys_for_another_root_fragment(2, f1);
@@ -170,19 +172,21 @@ fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
     map.insert(child_c1_extra.clone(), Spy(Arc::clone(&drops)));
 
     // Overwriting a key inside the first (now unprotected) child plans an
-    // entry command and that child's own node command; adding a key inside
-    // the second (still protected) child copies it immediately and plans a
-    // child command repointing the root at its new slot, followed by the
-    // root's own node command. The plan is exactly
-    // [entry, node, child, node]: the child counter panics on the third,
-    // middle command.
+    // entry command and a fingerprint patch for that child's own record,
+    // unchanged but for its `AdHash`; adding a key inside the second (still
+    // protected) child copies it immediately and plans a child command
+    // repointing the root's (now unprotected) child slot, leaving the
+    // root's own record changed only in its `AdHash` too. The plan is
+    // exactly [entry, fingerprint, fingerprint, child]: the node counter
+    // panics on the first of the two fingerprint patches, neither the
+    // plan's first command nor its last.
     let child_c2_extra = key_for_root_fragment(f2, 1_000_000..1_100_000);
-    map.tracer_mut().write_child = u64::MAX;
+    map.tracer_mut().write_node = u64::MAX;
     assert!(panicked(|| map.batch_extend([
         (child_c1[0].clone(), Spy(Arc::clone(&drops))),
         (child_c2_extra.clone(), Spy(Arc::clone(&drops))),
     ])));
-    map.tracer_mut().write_child = 0;
+    map.tracer_mut().write_node = 0;
 
     // An identical, uninjected twin holds the same checkpoint and runs the
     // same batch to completion, so its record is the full shape of the plan
@@ -204,12 +208,12 @@ fn panic_in_commit_child_write_refuses_the_map_at_a_middle_command() {
 
     assert_eq!(
         map.applied(),
-        &full_plan[..3],
-        "the panic on the plan's child command left the record at that command"
+        &full_plan[..2],
+        "the panic on the first fingerprint patch left the record at that command"
     );
     assert!(
-        full_plan.len() > 3,
-        "the child write is not the plan's last command"
+        full_plan.len() > 2,
+        "the injected command is neither the plan's first nor its last"
     );
     assert_eq!(
         drops.load(Ordering::SeqCst),
@@ -229,7 +233,7 @@ fn applied_commands_are_cleared_between_write_windows() {
     map.batch_extend([(1_u64, 11_u32)]);
     assert_eq!(
         map.applied(),
-        &[CommandKind::Entry, CommandKind::Node][..],
+        &[CommandKind::Entry, CommandKind::Fingerprint][..],
         "the first window's commands are recorded"
     );
 
