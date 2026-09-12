@@ -161,6 +161,10 @@ impl Registry {
     /// record joins the list as its newest member.
     pub fn register(&self, lens: ArenaCounts) -> Ticket {
         self.locked(|slots| {
+            assert!(
+                slots.tail_lens().at_most(lens),
+                "a new checkpoint saves at least the lengths of the newest held one"
+            );
             let seq = slots.next_seq;
             slots.next_seq = seq
                 .checked_add(1)
@@ -181,10 +185,6 @@ impl Registry {
                 slots.records.len() - 1
             };
             slots.held += 1;
-            assert!(
-                slots.tail_lens().at_most(lens),
-                "a new checkpoint saves at least the lengths of the newest held one"
-            );
             slots.link_tail(slot);
             self.front.store(lens);
             Ticket { slot, seq }
