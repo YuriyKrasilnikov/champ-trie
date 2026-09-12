@@ -126,7 +126,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     ) -> Result<(), Entry<K, V>> {
         if idx.slot() >= self.front.entries {
             self.entry_targets.push(idx);
-            self.prepared.push_back(entry);
+            self.entry_buffer.push(entry);
             Ok(())
         } else {
             Err(entry)
@@ -134,11 +134,16 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn discard_plan(&mut self) {
+        // The entry buffer's tail, one per `entry_targets` slot, holds this
+        // operation's own prepared entries; truncating to its length before
+        // that tail drops them and leaves any entry an earlier commit
+        // displaced, still waiting on `drop_displaced`, in place.
+        let kept = self.entry_buffer.len() - self.entry_targets.len();
+        self.entry_buffer.truncate(kept);
         self.entry_targets.clear();
         self.fingerprint_patches.clear();
         self.node_patches.clear();
         self.child_patches.clear();
-        self.prepared.clear();
     }
 
     fn checkpoint(&self) -> StoreCheckpoint<K, V> {

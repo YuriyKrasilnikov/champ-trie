@@ -2,13 +2,13 @@
 //!
 //! A plan is typed by what each write actually carries instead of one
 //! tagged union sized for the largest kind: entry writes name only a slot,
-//! since the value to place already waits in [`ChampArena`]'s prepared
-//! queue; node writes that would only change the `AdHash` field carry that
-//! field alone; every other node write carries the whole record; child
-//! writes carry one pointer. [`commit`](ChampArena::commit) applies the four
-//! kinds in this fixed order — entries, `AdHash`-only node patches, full
-//! node patches, child pointers — recording which kind produced each write
-//! in [`CommandKind`] for the test suite alone.
+//! since the value to place already waits in [`ChampArena`]'s entry buffer;
+//! node writes that would only change the `AdHash` field carry that field
+//! alone; every other node write carries the whole record; child writes
+//! carry one pointer. [`commit`](ChampArena::commit) applies the four kinds
+//! in this fixed order — entries, `AdHash`-only node patches, full node
+//! patches, child pointers — recording which kind produced each write in
+//! [`CommandKind`] for the test suite alone.
 
 use std::mem;
 
@@ -36,7 +36,7 @@ impl<K, V> ChampArena<K, V> {
             );
         }
         assert!(
-            self.entry_targets.len() <= self.prepared.len(),
+            self.entry_targets.len() <= self.entry_buffer.len(),
             "every entry command has a prepared entry"
         );
 
@@ -100,26 +100,19 @@ impl<K, V> ChampArena<K, V> {
         self.check_plan();
         self.begin_write();
 
+        // The entry buffer's tail, one per target in the same order, holds
+        // this operation's prepared entries; swapping each into its target
+        // slot is infallible and leaves no user value in a local while the
+        // window is open, turning that same tail into the displaced values
+        // `drop_displaced` will later find.
         let entry_targets = mem::take(&mut self.entry_targets);
-        for &idx in &entry_targets {
-            // No operation between the entry leaving its queue and the
-            // displaced entry entering the buffer can fail: begin_write
-            // reserved room for it before the window opened, so the push
-            // below cannot allocate, and no user code runs in between.
+        let base = self.entry_buffer.len() - entry_targets.len();
+        for (i, &idx) in entry_targets.iter().enumerate() {
+            let slot = self.entries.get_mut(idx);
             #[cfg(test)]
             self.applied.push(CommandKind::Entry);
-            let slot = self.entries.get_mut(idx);
             self.tracer.write_entry();
-            assert!(
-                self.displaced.len() < self.displaced.capacity(),
-                "room for the displaced entry was reserved before the window opened"
-            );
-            let entry = self
-                .prepared
-                .pop_front()
-                .expect("every entry command has its prepared entry");
-            let displaced = mem::replace(slot, entry);
-            self.displaced.push(displaced);
+            mem::swap(slot, &mut self.entry_buffer[base + i]);
         }
         self.entry_targets = entry_targets;
         self.entry_targets.clear();

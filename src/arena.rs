@@ -12,7 +12,6 @@
 //! the storage half written, so the window stays open and every later
 //! operation on this storage is refused.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use safe_bump::{Arena, Idx};
@@ -65,10 +64,14 @@ pub struct ChampArena<K, V> {
     /// already-touched slots checks without allocating. Capacity is bounded
     /// by the plan length and never shrunk.
     distinct_scratch: Vec<usize>,
-    /// Entries the planned writes place, in the order of their commands.
-    prepared: VecDeque<Entry<K, V>>,
-    /// Entries replaced in place, awaiting their drop after publication.
-    displaced: Vec<Entry<K, V>>,
+    /// The entry buffer, in two segments: entries an earlier commit
+    /// displaced and [`drop_displaced`](Self::drop_displaced) has not yet
+    /// reached, followed by one entry per `entry_targets` slot for the
+    /// running operation. Before its commit, that second segment holds the
+    /// entries the operation will place; the commit swaps each into its
+    /// target slot, turning the same segment into the entries that slot
+    /// held before, awaiting their own drop.
+    entry_buffer: Vec<Entry<K, V>>,
     /// A value prepared for the caller, kept here across the write window so
     /// that an internal failure inside it cannot drop the value while
     /// unwinding.
@@ -129,8 +132,7 @@ impl<K, V> ChampArena<K, V> {
             node_patches: Vec::new(),
             child_patches: Vec::new(),
             distinct_scratch: Vec::new(),
-            prepared: VecDeque::new(),
-            displaced: Vec::new(),
+            entry_buffer: Vec::new(),
             parked: None,
             window: WriteWindow::Closed,
             #[cfg(test)]
@@ -177,8 +179,7 @@ impl<K, V> ChampArena<K, V> {
             self.entry_targets.is_empty()
                 && self.fingerprint_patches.is_empty()
                 && self.node_patches.is_empty()
-                && self.child_patches.is_empty()
-                && self.prepared.is_empty(),
+                && self.child_patches.is_empty(),
             "an operation left planned writes behind"
         );
         self.front = self
@@ -187,12 +188,9 @@ impl<K, V> ChampArena<K, V> {
             .map_or(NO_FRONT, |registry| registry.front());
     }
 
-    /// Opens the write window. Room for the entries the plan will displace
-    /// is reserved here, before the first write, so that no allocation
-    /// happens inside the window.
+    /// Opens the write window.
     pub fn begin_write(&mut self) {
         self.assert_usable();
-        self.displaced.reserve(self.prepared.len());
         #[cfg(test)]
         self.applied.clear();
         self.window = WriteWindow::Open;
@@ -248,7 +246,7 @@ impl<K, V> ChampArena<K, V> {
     /// Drops the entries displaced by committed writes, one at a time. A
     /// destructor that panics leaves the rest in place for the next call.
     pub fn drop_displaced(&mut self) {
-        while let Some(entry) = self.displaced.pop() {
+        while let Some(entry) = self.entry_buffer.pop() {
             drop(entry);
         }
     }
@@ -256,7 +254,7 @@ impl<K, V> ChampArena<K, V> {
     /// Number of displaced entries not yet dropped.
     #[cfg(test)]
     pub const fn displaced_len(&self) -> usize {
-        self.displaced.len()
+        self.entry_buffer.len()
     }
 
     /// Front snapshot of the running or last operation.
