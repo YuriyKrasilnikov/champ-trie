@@ -6,7 +6,9 @@ use safe_bump::Idx;
 
 use crate::adhash;
 use crate::node::Node;
-use crate::ops::tree_builder::{PreparedEntry, PreparedEntryIndex, build_prepared_node};
+use crate::ops::tree_builder::{
+    BuildScratch, PreparedEntry, PreparedEntryIndex, build_prepared_node,
+};
 use crate::store::ChampStore;
 
 /// Deduplicated and validated input ready for CHAMP subtree construction.
@@ -120,7 +122,8 @@ where
         };
     }
 
-    let root = build_prepared_node(store, prepared.entries, 0);
+    let mut scratch = BuildScratch::new();
+    let root = build_prepared_node(store, prepared.entries, 0, &mut scratch);
     debug_assert_eq!(root.adhash, prepared.adhash);
     BulkBuildOutcome {
         root: Some(root.node),

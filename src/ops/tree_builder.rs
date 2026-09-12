@@ -143,58 +143,135 @@ pub struct NodeBuildOutcome<K, V> {
     pub adhash: u64,
 }
 
+/// One trie depth's reusable inline-entry and child buffers, shared by every
+/// node [`build_prepared_node`] builds at that depth.
+struct LevelBuildScratch<K, V> {
+    inline_entries: Vec<Entry<K, V>>,
+    children: Vec<Idx<Node<K, V>>>,
+}
+
+/// Per-depth [`LevelBuildScratch`] pool for one or more calls to
+/// [`build_prepared_node`].
+///
+/// A depth-first build finishes at most one node per depth at a time, so the
+/// whole construction needs one buffer pair per trie level rather than a
+/// fresh pair for every node it visits — the same reasoning as batch
+/// merging's own per-depth scratch. Reuse it across every subtree a single
+/// caller builds, rather than constructing a fresh one per call, when that
+/// caller itself runs many times over one operation.
+pub struct BuildScratch<K, V> {
+    levels: Vec<LevelBuildScratch<K, V>>,
+}
+
+impl<K, V> BuildScratch<K, V> {
+    /// Returns a scratch pool sized for every live trie depth, each level's
+    /// buffers pre-sized to 32, the most an inner node's bitmap can ever
+    /// hold, so neither buffer ever regrows.
+    #[must_use]
+    pub fn new() -> Self {
+        let levels = node::MAX_SHIFT / node::BITS_PER_LEVEL + 1;
+        let levels = usize::try_from(levels).expect("trie depth count fits usize");
+        Self {
+            levels: (0..levels)
+                .map(|_| LevelBuildScratch {
+                    inline_entries: Vec::with_capacity(32),
+                    children: Vec::with_capacity(32),
+                })
+                .collect(),
+        }
+    }
+
+    fn level_mut(&mut self, shift: u32) -> &mut LevelBuildScratch<K, V> {
+        let index = usize::try_from(shift / node::BITS_PER_LEVEL).expect("trie depth fits usize");
+        &mut self.levels[index]
+    }
+}
+
+impl<K, V> Default for BuildScratch<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Builds a CHAMP subtree directly from non-empty prepared entries.
 ///
-/// The construction uses recursive stable 32-way partitioning by CHAMP hash
-/// fragments, matching bitmap compact order.
+/// Sorts `entries` by [`node::trie_order_key`] once, then partitions the
+/// sorted slice into ranges by CHAMP hash fragment as it recurses — the same
+/// technique batch merging uses on its own already-sorted input — so the
+/// build touches `scratch`'s per-depth buffers instead of allocating a fresh
+/// set of 32 fragment buckets at every node.
 pub fn build_prepared_node<K, V, S>(
     store: &mut S,
-    entries: Vec<PreparedEntry<K, V>>,
+    mut entries: Vec<PreparedEntry<K, V>>,
     shift: u32,
+    scratch: &mut BuildScratch<K, V>,
 ) -> NodeBuildOutcome<K, V>
 where
     S: ChampStore<K, V>,
 {
     debug_assert!(!entries.is_empty());
-    if shift > node::MAX_SHIFT {
-        return build_prepared_collision_node(store, entries);
-    }
+    entries.sort_unstable_by_key(|entry| node::trie_order_key(entry.route_hash));
+    let count = entries.len();
+    let mut iter = entries.into_iter();
+    build_range(store, &mut iter, count, shift, scratch)
+}
 
-    let mut buckets: [Vec<PreparedEntry<K, V>>; 32] = std::array::from_fn(|_| Vec::new());
-    for entry in entries {
-        let frag = usize::try_from(node::fragment(entry.route_hash, shift))
-            .expect("a 5-bit trie fragment is at most 31 and fits usize");
-        buckets[frag].push(entry);
+/// Builds one subtree from `count` entries at the front of `iter`, already
+/// sorted by [`node::trie_order_key`], consuming exactly that many before
+/// returning.
+fn build_range<K, V, S>(
+    store: &mut S,
+    iter: &mut std::vec::IntoIter<PreparedEntry<K, V>>,
+    count: usize,
+    shift: u32,
+    scratch: &mut BuildScratch<K, V>,
+) -> NodeBuildOutcome<K, V>
+where
+    S: ChampStore<K, V>,
+{
+    debug_assert!(count > 0);
+    if shift > node::MAX_SHIFT {
+        let entries: Vec<PreparedEntry<K, V>> = iter.by_ref().take(count).collect();
+        return build_prepared_collision_node(store, entries);
     }
 
     let mut data_map = 0_u32;
     let mut node_map = 0_u32;
-    let mut inline_entries = Vec::new();
-    let mut children = Vec::new();
     let mut adhash = 0_u64;
+    let mut remaining = count;
 
-    for (frag, mut bucket) in buckets.into_iter().enumerate() {
-        if bucket.is_empty() {
-            continue;
-        }
-
-        let frag = u32::try_from(frag).expect("fragment bucket index <= 31");
+    // The front `remaining` entries of `iter` are sorted by fragment at this
+    // shift (a prefix of `trie_order_key`), so one linear scan, bounded to
+    // this call's own share, finds each fragment's bucket length without a
+    // per-fragment collection.
+    while remaining > 0 {
+        let frag = node::fragment(iter.as_slice()[0].route_hash, shift);
+        let bucket_count = iter.as_slice()[..remaining]
+            .iter()
+            .take_while(|entry| node::fragment(entry.route_hash, shift) == frag)
+            .count();
+        remaining -= bucket_count;
         let bit = node::mask(frag);
-        if bucket.len() == 1 {
-            let entry = bucket.pop().expect("single bucket entry");
+
+        if bucket_count == 1 {
+            let entry = iter
+                .next()
+                .expect("bucket count matches remaining entries")
+                .into_entry();
             data_map = node::with_disjoint_bit(data_map, bit);
             adhash = adhash.wrapping_add(entry.contribution);
-            inline_entries.push(entry.into_entry());
+            scratch.level_mut(shift).inline_entries.push(entry);
         } else {
-            let child = build_prepared_node(store, bucket, node::next_shift(shift));
+            let child = build_range(store, iter, bucket_count, node::next_shift(shift), scratch);
             node_map = node::with_disjoint_bit(node_map, bit);
             adhash = adhash.wrapping_add(child.adhash);
-            children.push(child.node);
+            scratch.level_mut(shift).children.push(child.node);
         }
     }
 
-    let data = store.alloc_entries(inline_entries);
-    let children = store.alloc_children(children);
+    let level = scratch.level_mut(shift);
+    let data = store.alloc_entries(level.inline_entries.drain(..));
+    let children = store.alloc_children(level.children.drain(..));
     store.tracer_mut().create_inner_node();
     debug_assert!(
         data_map & node_map == 0,

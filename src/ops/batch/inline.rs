@@ -42,7 +42,12 @@ pub fn merge_empty_position<K, V, S>(
             .take(count)
             .map(PreparedEntry::from_entry)
             .collect();
-        let child = tree_builder::build_prepared_node(store, bucket, node::next_shift(shift));
+        let child = tree_builder::build_prepared_node(
+            store,
+            bucket,
+            node::next_shift(shift),
+            ctx.build_scratch_mut(),
+        );
         merged.adhash_delta = merged.adhash_delta.wrapping_add(child.adhash);
         merged.added += count;
         merged.node_map = node::with_disjoint_bit(merged.node_map, bit);
@@ -85,7 +90,12 @@ pub fn merge_inline_position<K, V, S>(
             .map(PreparedEntry::from_entry)
             .collect();
         store.tracer_mut().rebuild_subtree();
-        let child = tree_builder::build_prepared_node(store, entries, node::next_shift(shift));
+        let child = tree_builder::build_prepared_node(
+            store,
+            entries,
+            node::next_shift(shift),
+            ctx.build_scratch_mut(),
+        );
         debug_assert_eq!(
             child.adhash.wrapping_sub(old_contribution),
             inline.adhash_delta

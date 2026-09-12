@@ -3,6 +3,7 @@
 use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
+use crate::ops::tree_builder::BuildScratch;
 
 use super::PendingInlineEntry;
 
@@ -42,11 +43,12 @@ impl<K, V> MergeScratch<K, V> {
 }
 
 /// One batch merge's shared, mutable state: the sorted, deduplicated entries
-/// not yet placed, and the per-depth fragment scratch every visited node
-/// reuses.
+/// not yet placed, the per-depth fragment scratch every visited node reuses,
+/// and the scratch a freshly built subtree's own construction reuses.
 pub struct MergeCtx<K, V> {
     pub(super) iter: std::vec::IntoIter<Entry<K, V>>,
     scratch: MergeScratch<K, V>,
+    build_scratch: BuildScratch<K, V>,
 }
 
 impl<K, V> MergeCtx<K, V> {
@@ -57,11 +59,18 @@ impl<K, V> MergeCtx<K, V> {
         Self {
             iter: entries.into_iter(),
             scratch: MergeScratch::new(),
+            build_scratch: BuildScratch::new(),
         }
     }
 
     /// Returns this depth's reusable [`LevelScratch`].
     pub(super) fn level_mut(&mut self, shift: u32) -> &mut LevelScratch<K, V> {
         self.scratch.level_mut(shift)
+    }
+
+    /// Returns the scratch a freshly built subtree's own construction
+    /// reuses, shared across every subtree this merge builds.
+    pub(super) const fn build_scratch_mut(&mut self) -> &mut BuildScratch<K, V> {
+        &mut self.build_scratch
     }
 }
