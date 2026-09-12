@@ -66,16 +66,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   patch, a full node record, or a child pointer — and the entry buffer
   that holds entries about to be placed doubles as the buffer for the
   entries a commit displaces, swapped in place instead of copied through a
-  separate buffer. A 64-key full-overlap overwrite batch retains under 34
-  bytes per entry in its plan and entry buffers. `batch_extend` reserves
-  the entry buffer and the entry targets
-  once, from the deduplicated batch size, instead of growing them one
-  push at a time; a first 10 000-entry overwrite batch on a fresh map
-  allocates within 40 events of a repeat of the same batch. A 1 000 000-key
-  full-overlap overwrite batch peaks around 131 MiB above the map's own
-  footprint during the call, driven mostly by the batch's own
-  deduplication scratch rather than the plan or entry buffers, measured on
-  one host with `examples/memprobe.rs`.
+  separate buffer. A 64-key full-overlap overwrite batch retains under 40
+  bytes per entry across its four plan buffers alone (entry targets, node
+  fingerprint patches, node records, child pointers), or under 60 bytes
+  together with the entry buffer. `batch_extend` reserves the entry buffer
+  and the entry targets once, from the deduplicated batch size, instead
+  of growing them one push at a time; a first 10 000-entry overwrite
+  batch on a fresh map allocates within 40 events of a repeat of the same
+  batch. A 1 000 000-key full-overlap overwrite batch peaks around 88 MiB
+  above the map's own footprint during the call — this call's own peak,
+  not a running maximum carried over from an earlier one — driven mostly
+  by the entry buffer, the plan's entry targets and node fingerprint
+  patches, and the batch's own prepared entries held until the merge
+  finishes; measured on one host with `examples/memprobe.rs`.
 - **Breaking:** `MemoryReport` gains `scratch: ScratchCounts`: the
   capacity and per-item byte size of each scratch buffer a map's memory
   policy governs (the entry buffer, entry targets, node fingerprint
