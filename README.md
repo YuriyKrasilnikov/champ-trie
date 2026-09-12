@@ -272,10 +272,11 @@ their structural canonicality is modulo collision-entry permutation.
 | `insert` | O(d + c) | route rewritten in place above the checkpoint front, copied below it; collision-bucket scan |
 | `remove` | O(d + c) | route rewritten in place above the checkpoint front, copied below it; inlining; collision-bucket scan |
 | `adhash` | O(1) | incrementally maintained |
-| `checkpoint` | O(1) amortized | saves three arena cursors and fixed map metadata, appends one registry record |
-| `rollback` | O(q + k) | q = checkpoints the rollback discards, k = items truncated; validation and registry work do not depend on how many checkpoints were ever taken |
+| `checkpoint` | O(log H) | saves three arena cursors and fixed map metadata, appends one registry record and one entry to its ordered set of held sequence numbers; H = checkpoints currently held |
+| checkpoint handle drop | O(log H) | releases the registry record; removes its sequence number from the ordered set when the record leaves the held list |
+| `rollback` | O(q + k + log H) | q = checkpoints the rollback discards, k = items truncated, one ordered-set split removes the discarded checkpoints' sequence numbers at once; validation and registry work do not otherwise depend on how many checkpoints were ever taken |
 | `validate_checkpoint` | O(1) | checks the three saved arena cursors and the registry record, mutates nothing |
-| `try_rollback` | O(q + k) | validated rollback; a rejected checkpoint is returned as an error |
+| `try_rollback` | O(q + k + log H) | validated rollback; a rejected checkpoint is returned as an error |
 | `memory_report` | O(n) | walks the live trie; allocated and capacity counts are O(1) |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |

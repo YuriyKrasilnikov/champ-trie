@@ -43,14 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handle is outstanding, so a caller can inspect a map that refuses
   everything else. The same holds for a rollback interrupted before the
   entries arena is truncated.
-- `checkpoint` registers its handle with the map and is O(1) amortized: the
-  registry keeps one record per checkpoint in creation order; the newest
-  held, undiscarded one bounds the slots mutations may write in place, a
-  rollback discards only the records beyond its target, and releasing a
-  handle touches one record. `rollback` is O(q + k) for q discarded
-  checkpoints and k truncated items. The registry gives its storage back
-  once the last handle is gone. A checkpoint still holds no key or value
-  and may outlive borrowed keys or values of its map, as in 0.3.0.
+- `checkpoint` registers its handle with the map and releasing one is
+  O(log H) in the checkpoints currently held: the registry keeps one record
+  per checkpoint in creation order, plus an ordered set of the held ones'
+  sequence numbers; the newest held, undiscarded record bounds the slots
+  mutations may write in place. `rollback` is O(q + k + log H) for q
+  discarded checkpoints, k truncated items, and one split of the ordered
+  set. The registry gives its storage back once the last handle is gone. A
+  checkpoint still holds no key or value and may outlive borrowed keys or
+  values of its map, as in 0.3.0.
 - A rollback truncates the nodes arena, then the children arena, then the
   entries arena, so a panicking destructor of a discarded value finds the
   other two arenas already truncated.

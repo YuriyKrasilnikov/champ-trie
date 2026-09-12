@@ -17,10 +17,16 @@
 //! The front is therefore the tail of the list, a release unlinks one
 //! record, and a rollback walks only the records it discards.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use crate::ArenaCounts;
+use crate::checkpoint_error::CheckpointArena;
+
+mod handle;
+
+pub use handle::Registration;
 
 /// Checkpoints issued in one storage epoch of a map.
 ///
@@ -41,63 +47,11 @@ pub struct Ticket {
     seq: u64,
 }
 
-/// One counted handle on a registered checkpoint. Cloning counts one more
-/// handle, dropping releases one; the record is freed with the last handle.
-///
-/// The type has no type parameters, so a checkpoint that embeds it acquires
-/// no drop-check obligation on its key and value types: the checkpoint may
-/// outlive the borrowed keys or values of its map.
-pub struct Registration {
-    registry: Arc<Registry>,
-    ticket: Ticket,
-}
-
-impl Registration {
-    /// Registers a checkpoint that saved `lens` in `registry`.
-    pub fn new(registry: &Arc<Registry>, lens: ArenaCounts) -> Self {
-        Self {
-            registry: Arc::clone(registry),
-            ticket: registry.register(lens),
-        }
-    }
-
-    /// The registration's position in its registry.
+impl Ticket {
+    /// The sequence number this ticket names.
     #[cfg(test)]
-    pub const fn ticket(&self) -> Ticket {
-        self.ticket
-    }
-
-    /// Sequence number this checkpoint was registered with.
-    pub const fn seq(&self) -> u64 {
-        self.ticket.seq
-    }
-
-    /// Whether this registration belongs to `registry` and is still held
-    /// there and not discarded.
-    pub fn is_held_by(&self, registry: &Arc<Registry>) -> bool {
-        Arc::ptr_eq(registry, &self.registry) && self.registry.holds(self.ticket)
-    }
-
-    /// Discards every checkpoint of the registry that saved a longer prefix
-    /// than this one in some arena.
-    pub fn prune_beyond(&self) {
-        self.registry.prune(self.ticket);
-    }
-}
-
-impl Clone for Registration {
-    fn clone(&self) -> Self {
-        self.registry.retain(self.ticket);
-        Self {
-            registry: Arc::clone(&self.registry),
-            ticket: self.ticket,
-        }
-    }
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        self.registry.release(self.ticket);
+    pub const fn seq(self) -> u64 {
+        self.seq
     }
 }
 
@@ -117,6 +71,9 @@ struct Slots {
     /// Oldest and newest record of the list of held, undiscarded records.
     head: usize,
     tail: usize,
+    /// Sequence numbers of the held, undiscarded records — the same
+    /// membership as the `head`..`tail` list, ordered for a range query.
+    held_seqs: BTreeSet<u64>,
     /// Records touched by releases and rollbacks.
     #[cfg(test)]
     visited: u64,
@@ -156,6 +113,7 @@ impl Registry {
                 free: Vec::new(),
                 head: NONE,
                 tail: NONE,
+                held_seqs: BTreeSet::new(),
                 #[cfg(test)]
                 visited: 0,
             }),
@@ -163,7 +121,10 @@ impl Registry {
     }
 
     /// Registers a checkpoint that saved `lens`, counting one handle. The
-    /// record joins the list as its newest member.
+    /// record joins the list as its newest member and its sequence number
+    /// joins the ordered set [`held_in`](Self::held_in) queries: O(log H) in
+    /// the checkpoints currently held, dominating the amortized O(1) of the
+    /// record list itself.
     pub fn register(&self, lens: ArenaCounts) -> Ticket {
         self.locked(|slots| {
             assert!(
@@ -191,6 +152,7 @@ impl Registry {
             };
             slots.held += 1;
             slots.link_tail(slot);
+            slots.held_seqs.insert(seq);
             self.front.store(lens);
             Ticket { slot, seq }
         })
@@ -208,9 +170,10 @@ impl Registry {
     }
 
     /// Counts one handle less for the checkpoint `ticket` names. The record
-    /// is freed with its last handle and leaves the list; when it was the
-    /// newest member, the front falls back to the member before it. Once no
-    /// handle is left at all, the registry gives its storage back.
+    /// is freed with its last handle and leaves the list, and its sequence
+    /// number leaves the ordered set (O(log H)); when it was the newest
+    /// member, the front falls back to the member before it. Once no handle
+    /// is left at all, the registry gives its storage back.
     pub fn release(&self, ticket: Ticket) {
         self.locked(|slots| {
             #[cfg(test)]
@@ -229,6 +192,7 @@ impl Registry {
             slots.held -= 1;
             if listed {
                 slots.unlink(ticket.slot);
+                slots.held_seqs.remove(&ticket.seq);
                 self.front.store(slots.tail_lens());
             }
             slots.free.push(ticket.slot);
@@ -244,6 +208,10 @@ impl Registry {
     /// so the walk stops at the first member whose lengths do not exceed
     /// the target's. The checkpoint itself, and every other one at or below
     /// its lengths, stays valid.
+    ///
+    /// The discarded records are exactly those with a sequence number past
+    /// the walk's stopping point, so one ordered-set split there removes
+    /// them all in O(log H) instead of one removal per discarded record.
     pub fn prune(&self, target: Ticket) {
         self.locked(|slots| {
             let lens = slots.record(target).lens;
@@ -266,6 +234,11 @@ impl Registry {
                 cursor == NONE || slots.records[cursor].lens.at_most(lens),
                 "the remaining newest record must not exceed the target"
             );
+            if cursor == NONE {
+                slots.held_seqs.clear();
+            } else if let Some(after) = slots.records[cursor].seq.checked_add(1) {
+                drop(slots.held_seqs.split_off(&after));
+            }
             self.front.store(slots.tail_lens());
         });
     }
@@ -299,6 +272,49 @@ impl Registry {
     /// receives. O(1).
     pub fn next_seq(&self) -> u64 {
         self.locked(|slots| slots.next_seq)
+    }
+
+    /// Whether any held, undiscarded checkpoint has a sequence number in
+    /// `[first, last]`. O(log H): one range probe of the ordered set of
+    /// held sequence numbers.
+    // Read once the allocation path consults it before reusing a dead block.
+    #[allow(dead_code)]
+    pub fn held_in(&self, first: u64, last: u64) -> bool {
+        self.locked(|slots| slots.held_seqs.range(first..=last).next().is_some())
+    }
+
+    /// Sequence number of the oldest held, undiscarded checkpoint whose
+    /// saved length in `arena` exceeds `idx`, or `None` when none does.
+    ///
+    /// Held checkpoints' saved lengths are nondecreasing in sequence order
+    /// (see the module doc), so the first match walking from the oldest
+    /// member is the answer. Cost is proportional to how many held
+    /// checkpoints already have a saved length at or below `idx`: O(1) when
+    /// the oldest one already exceeds it, O(H) when none does.
+    // Read once a death below the front records the window that protects
+    // it.
+    #[allow(dead_code)]
+    pub fn oldest_held_with_lens_above(&self, arena: CheckpointArena, idx: usize) -> Option<u64> {
+        self.locked(|slots| {
+            let mut cursor = slots.head;
+            while cursor != NONE {
+                let record = &slots.records[cursor];
+                if arena_lens(record.lens, arena) > idx {
+                    return Some(record.seq);
+                }
+                cursor = record.next;
+            }
+            None
+        })
+    }
+
+    /// Sequence number of the newest held, undiscarded checkpoint, or
+    /// `None` when none is held. O(1).
+    // Read once a death below the front records the window that protects
+    // it.
+    #[allow(dead_code)]
+    pub fn newest_held_seq(&self) -> Option<u64> {
+        self.locked(|slots| (slots.tail != NONE).then(|| slots.records[slots.tail].seq))
     }
 
     /// Number of record slots, free ones included.
@@ -411,6 +427,10 @@ impl Slots {
         self.free.shrink_to(RETAINED_RECORDS);
         self.head = NONE;
         self.tail = NONE;
+        debug_assert!(
+            self.held_seqs.is_empty(),
+            "every held record released its sequence number before the count reached zero"
+        );
     }
 }
 
@@ -427,6 +447,15 @@ impl Front {
         self.nodes.store(lens.nodes, Ordering::Relaxed);
         self.entries.store(lens.entries, Ordering::Relaxed);
         self.children.store(lens.children, Ordering::Relaxed);
+    }
+}
+
+/// Projects `lens` onto the one field naming `arena`.
+const fn arena_lens(lens: ArenaCounts, arena: CheckpointArena) -> usize {
+    match arena {
+        CheckpointArena::Nodes => lens.nodes,
+        CheckpointArena::Entries => lens.entries,
+        CheckpointArena::Children => lens.children,
     }
 }
 

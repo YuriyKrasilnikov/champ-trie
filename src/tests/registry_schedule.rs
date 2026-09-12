@@ -7,8 +7,18 @@
 //! rollback. Each history is replayed from scratch, so the schedule is
 //! deterministic and complete up to its depth.
 
-use crate::ArenaCounts;
 use crate::registry::{Registry, Ticket};
+use crate::{ArenaCounts, CheckpointArena};
+
+/// Projects `lens` onto the one field naming `arena`, mirroring the
+/// registry's own private projection for the brute-force oracle below.
+const fn arena_component(lens: ArenaCounts, arena: CheckpointArena) -> usize {
+    match arena {
+        CheckpointArena::Nodes => lens.nodes,
+        CheckpointArena::Entries => lens.entries,
+        CheckpointArena::Children => lens.children,
+    }
+}
 
 /// Reference model of the registry: the front is recomputed as the maximum
 /// over every held, undiscarded record, and a rollback discards every record
@@ -141,6 +151,54 @@ fn check(run: &Run, history: &[Step]) {
         run.registry.has_live(),
         run.model.iter().any(|r| r.handles > 0),
         "liveness after {history:?}"
+    );
+    for i in 0..run.tickets.len() {
+        for j in i..run.tickets.len() {
+            let first = run.tickets[i].seq();
+            let last = run.tickets[j].seq();
+            let expected = run.model.iter().enumerate().any(|(k, r)| {
+                let seq = run.tickets[k].seq();
+                r.handles > 0 && !r.pruned && seq >= first && seq <= last
+            });
+            assert_eq!(
+                run.registry.held_in(first, last),
+                expected,
+                "held_in({first}, {last}) after {history:?}"
+            );
+        }
+    }
+    for arena in [
+        CheckpointArena::Nodes,
+        CheckpointArena::Entries,
+        CheckpointArena::Children,
+    ] {
+        for idx in 0..=5 {
+            let expected = run
+                .model
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.handles > 0 && !r.pruned)
+                .filter(|(_, r)| arena_component(r.lens, arena) > idx)
+                .map(|(k, _)| run.tickets[k].seq())
+                .min();
+            assert_eq!(
+                run.registry.oldest_held_with_lens_above(arena, idx),
+                expected,
+                "oldest_held_with_lens_above({arena:?}, {idx}) after {history:?}"
+            );
+        }
+    }
+    let newest = run
+        .model
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.handles > 0 && !r.pruned)
+        .map(|(k, _)| run.tickets[k].seq())
+        .max();
+    assert_eq!(
+        run.registry.newest_held_seq(),
+        newest,
+        "newest_held_seq after {history:?}"
     );
 }
 
