@@ -1,4 +1,5 @@
-//! Compatibility facade for the single CHAMP map implementation.
+//! A newtype over [`ChampMap`], with its own name for code that needs a
+//! distinct concrete type in signatures, fields or trait impls.
 
 use std::fmt;
 use std::hash::Hash;
@@ -7,7 +8,8 @@ use std::ops::{self, Deref, DerefMut};
 use crate::ChampMap;
 use crate::iter::Iter;
 
-/// Compatibility facade over [`ChampMap`].
+/// A newtype over [`ChampMap`] with its own name, for a distinct concrete
+/// type.
 ///
 /// This transparent newtype gives `ChampMapSync<K, V>` its own name, distinct
 /// from [`ChampMap`], for code that needs a concrete type to reference in
