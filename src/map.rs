@@ -2,19 +2,13 @@
 
 use crate::adhash;
 use crate::arena::ChampArena;
-#[cfg(test)]
-use crate::arena::CommandKind;
 use crate::iter::Iter;
 use crate::ops::batch;
 use crate::ops::bulk;
 use crate::ops::get::get_recursive;
-#[cfg(test)]
-use crate::ops::get::{LookupWork, contains_collision_node, get_recursive_with_work};
 use crate::ops::insert::{insert_root, prepare_entry};
 use crate::ops::rebuild;
 use crate::ops::remove::{RemoveOutcome, promote_root, remove_recursive};
-#[cfg(test)]
-use crate::ops::trace::TraceCounters;
 use crate::store::{ChampStore, rollback_allocations_on_unwind};
 use std::fmt;
 use std::hash::Hash;
@@ -22,6 +16,8 @@ use std::ops;
 
 mod checkpoint;
 mod memory;
+#[cfg(test)]
+mod test_support;
 
 /// Rewindable hash map based on a CHAMP trie.
 ///
@@ -111,32 +107,6 @@ impl<K, V> ChampMap<K, V> {
         self.store.assert_usable();
         self.adhash
     }
-
-    /// Returns test-only operation counters.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn tracer(&self) -> &TraceCounters {
-        self.store.tracer()
-    }
-
-    /// Returns mutable test-only operation counters.
-    #[cfg(test)]
-    pub(crate) fn tracer_mut(&mut self) -> &mut TraceCounters {
-        self.store.tracer_mut()
-    }
-
-    /// Returns the number of displaced entries not yet dropped.
-    #[cfg(test)]
-    pub(crate) const fn displaced_len(&self) -> usize {
-        self.store.displaced_len()
-    }
-
-    /// Returns the kinds of commands applied so far in the write window this
-    /// map's storage currently has open, in application order.
-    #[cfg(test)]
-    pub(crate) fn applied(&self) -> &[CommandKind] {
-        self.store.applied()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -152,28 +122,11 @@ impl<K: Hash + Eq, V> ChampMap<K, V> {
         get_recursive(&self.store, root, adhash::route_hash(key), key, 0)
     }
 
-    /// Returns the lookup result together with the exact structural work from
-    /// the same traversal used by [`get`](Self::get).
-    #[cfg(test)]
-    pub(crate) fn get_with_lookup_work(&self, key: &K) -> (Option<&V>, LookupWork) {
-        let Some(root) = self.root else {
-            return (None, LookupWork::default());
-        };
-        get_recursive_with_work(&self.store, root, adhash::route_hash(key), key, 0)
-    }
-
     /// Returns `true` if the map contains the given key.
     #[must_use]
     pub fn contains_key(&self, key: &K) -> bool {
         self.store.assert_usable();
         self.get(key).is_some()
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn has_full_hash_collision(&self) -> bool {
-        self.root
-            .is_some_and(|root| contains_collision_node(&self.store, root))
     }
 }
 
@@ -410,25 +363,6 @@ impl<K, V> ChampMap<K, V> {
     pub fn iter(&self) -> Iter<'_, K, V> {
         self.store.assert_usable();
         Iter::new(&self.store, self.root)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Test-only structural representation
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-impl<K: Hash, V: Hash> ChampMap<K, V> {
-    /// Encodes the live tree for exact comparisons inside the test suite.
-    #[must_use]
-    pub(crate) fn structural_bytes(&self) -> Vec<u8> {
-        crate::ops::fingerprint::structural_bytes(&self.store, self.root)
-    }
-
-    #[cfg(test)]
-    /// Hashes the test-only structural encoding.
-    pub(crate) fn structural_digest(&self) -> u64 {
-        crate::ops::fingerprint::structural_digest(&self.store, self.root)
     }
 }
 
