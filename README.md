@@ -312,23 +312,27 @@ cloned into the new block, and an overwritten value is returned as a clone.
   later work regrows the arena to a coincidentally equal length.
 - **Arena waste**: an insert that grows a node reallocates the node's entry
   block, and a split that adds a child reallocates its child block; the old
-  blocks stay behind. One million `insert` calls with `u64` keys and values
-  leave the entries arena at 9.0 million slots and the children arena at
-  1.8 million while the live trie references 1.0 million and 0.3 million;
-  nodes are allocated once. Measured on one host with
-  `examples/memprobe.rs` (release build; `VmHWM` from `/proc`, where kB
-  means 1024 bytes): the process peaks at 327 MiB resident, against
-  2031 MiB for the same inserts on 0.3.0 and 129 MiB for `build_from_iter`
-  on the same entries. Overwriting every key afterwards allocates nothing;
-  on 0.3.0 the same pass grows the arenas again. A live checkpoint every
-  1000 inserts raises the peak to 751 MiB, because each checkpoint forces
-  one copy of every node touched after it. The arenas' reserved capacity is
-  larger than their resident pages: the allocator holds 580 MiB for the
-  million-insert map, of which 324 MiB are allocated slots. Build in bulk
-  with `build_from_iter` or `batch_extend`; use checkpoint/rollback for
-  speculative operations and `extend_rebuild_whole_map` for long-lived
-  maps; `memory_report` shows the allocated, live and dead slots of each
-  arena and the checkpoint records at any moment.
+  block is offered to the next allocation of the same width once no held
+  checkpoint can still reach it, so it does not always stay behind. One
+  million `insert` calls with `u64` keys and values leave the entries arena
+  at 1.1 million slots and the children arena at 0.48 million while the
+  live trie references 1.0 million and 0.3 million; nodes are allocated
+  once. Measured on one host with `examples/memprobe.rs` (release build;
+  `VmHWM` from `/proc`, where kB means 1024 bytes): the process peaks at
+  68 MiB resident, against 2031 MiB for the same inserts on 0.3.0 and
+  129 MiB for `build_from_iter` on the same entries. Overwriting every key
+  afterwards allocates nothing; on 0.3.0 the same pass grows the arenas
+  again. A checkpoint taken and released every 1000 inserts raises the
+  peak to 72 MiB, since each release lets the blocks it alone protected be
+  reused again; one held for the whole build instead forces every node
+  touched after it to stay copied and never reused, peaking far higher.
+  The arenas' reserved capacity is larger than their resident pages: the
+  allocator holds 108 MiB for the million-insert map, of which 63 MiB are
+  allocated slots. Build in bulk with `build_from_iter` or `batch_extend`;
+  use checkpoint/rollback for speculative operations and
+  `extend_rebuild_whole_map` for long-lived maps; `memory_report` shows the
+  allocated, live, reusable and dead slots of each arena and the
+  checkpoint records at any moment.
 - **Scratch retention**: a batch's write plan, its entry buffer and its
   distinctness scratch stay warm between calls so a later mutation of
   similar shape need not reallocate them, but a call that leaves their
@@ -344,7 +348,10 @@ cloned into the new block, and an overwritten value is returned as a clone.
   drops the previous key and value at the end of that `insert` or
   `batch_extend` call (an `insert` caller receives a clone of the old value),
   so an overwrite pays for that destructor. Below a live checkpoint the
-  previous entry stays in the saved prefix until a rollback discards it, a
+  previous entry stays in the saved prefix until every checkpoint that could
+  still reach it is released and a later allocation of the same width
+  reuses its slot, which drops it at the end of that later call instead; one
+  that no allocation ever reuses stays until a rollback discards it, a
   rebuild replaces it, or the map is dropped.
 - **Hash collisions**: equal route hashes are handled correctly via collision
   nodes with linear search by `Eq`.

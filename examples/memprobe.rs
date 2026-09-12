@@ -98,7 +98,8 @@ fn window(report: Option<MemoryReport>) -> Window {
 
 fn report_json(r: MemoryReport) -> String {
     format!(
-        "{{\"allocated\":[{},{},{}],\"live\":[{},{},{}],\"capacity\":[{},{},{}],\
+        "{{\"allocated\":[{},{},{}],\"live\":[{},{},{}],\"reusable\":[{},{},{}],\
+         \"capacity\":[{},{},{}],\
          \"slot_bytes\":[{},{},{}],\"allocated_bytes\":{},\"live_bytes\":{},\
          \"capacity_bytes\":{},\"checkpoints_held\":{},\"checkpoint_records\":{},\
          \"checkpoint_record_bytes\":{},\"scratch_bytes\":{}}}",
@@ -108,6 +109,9 @@ fn report_json(r: MemoryReport) -> String {
         r.live.nodes,
         r.live.entries,
         r.live.children,
+        r.reusable.nodes,
+        r.reusable.entries,
+        r.reusable.children,
         r.capacity.nodes,
         r.capacity.entries,
         r.capacity.children,
@@ -124,7 +128,7 @@ fn report_json(r: MemoryReport) -> String {
     )
 }
 
-fn window_json(name: &str, w: Window) -> String {
+fn window_json(name: &str, w: &Window) -> String {
     let report = w.report.map_or_else(|| "null".to_string(), report_json);
     format!(
         "\"{name}\":{{\"requested_bytes\":{},\"live_bytes\":{},\"peak_live_bytes\":{},\"vm_hwm_kib\":{},\"map\":{report}}}",
@@ -272,12 +276,12 @@ fn main() {
              checkpoints, overlap, overlap_max"
         ),
     };
-    let mut sections = window_json("baseline", baseline);
-    for (name, window) in windows {
+    let mut sections = window_json("baseline", &baseline);
+    for (name, window) in &windows {
         sections.push(',');
         sections.push_str(&window_json(name, window));
     }
     println!(
-        "{{\"format\":3,\"mode\":\"{mode}\",\"count\":{count},\"units\":\"bytes; slots; KiB\",{sections}}}",
+        "{{\"format\":4,\"mode\":\"{mode}\",\"count\":{count},\"units\":\"bytes; slots; KiB\",{sections}}}",
     );
 }

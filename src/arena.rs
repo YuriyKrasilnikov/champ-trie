@@ -302,9 +302,9 @@ impl<K, V> ChampArena<K, V> {
     }
 
     /// Slots each arena holds dead or free: allocated, but no longer
-    /// reachable from the live trie.
-    #[cfg(test)]
-    pub fn reusable(&self) -> ArenaCounts {
+    /// reachable from the live trie, and offered to the next allocation of
+    /// their width before the arena is asked to grow.
+    pub(crate) fn reusable(&self) -> ArenaCounts {
         ArenaCounts {
             nodes: self.reuse_nodes.reusable_slots(&self.nodes),
             entries: self.reuse_entries.reusable_slots(&self.entries),

@@ -33,6 +33,9 @@ fn assert_consistent(map: &ChampMap<u64, u64>, report: MemoryReport) {
     assert!(report.allocated.nodes <= report.capacity.nodes);
     assert!(report.allocated.entries <= report.capacity.entries);
     assert!(report.allocated.children <= report.capacity.children);
+    assert!(report.reusable.nodes <= report.dead().nodes);
+    assert!(report.reusable.entries <= report.dead().entries);
+    assert!(report.reusable.children <= report.dead().children);
     assert_eq!(
         triple(report.dead()),
         (
@@ -117,6 +120,11 @@ fn an_insert_loop_allocates_more_than_it_keeps_live() {
         "repeated single inserts leave more dead child slots than live ones: {report:?}"
     );
     assert!(report.allocated_bytes() > report.live_bytes());
+    assert_eq!(
+        report.reusable,
+        report.dead(),
+        "no checkpoint was ever held, so every dead slot is free at once"
+    );
 }
 
 #[test]
@@ -127,6 +135,7 @@ fn bulk_construction_leaves_no_dead_slots() {
     let report = map.memory_report();
     assert_consistent(&map, report);
     assert_eq!(report.dead(), ArenaCounts::default());
+    assert_eq!(report.reusable, ArenaCounts::default());
     assert_eq!(report.allocated_bytes(), report.live_bytes());
 }
 
@@ -144,6 +153,7 @@ fn a_whole_map_rebuild_reclaims_dead_slots() {
     let report = map.memory_report();
     assert_consistent(&map, report);
     assert_eq!(report.dead(), ArenaCounts::default());
+    assert_eq!(report.reusable, ArenaCounts::default());
     assert_eq!(map.len(), 500);
 }
 

@@ -74,6 +74,7 @@ impl<K, V> ChampMap<K, V> {
                 children: children_cap,
             },
             live: live_counts(&self.store, self.root),
+            reusable: self.store.reusable(),
             slot_bytes: ArenaCounts {
                 nodes: size_of::<Node<K, V>>(),
                 entries: size_of::<Entry<K, V>>(),

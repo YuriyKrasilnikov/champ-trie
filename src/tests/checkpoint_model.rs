@@ -106,7 +106,7 @@ fn check_agreement(
     let report = map.memory_report();
     assert_eq!(report.live.entries, map.len());
     let (nodes, entries, children) = map.arena_len();
-    let reusable = map.reusable();
+    let reusable = report.reusable;
     // reusable never overstates what is dead: a slot this map would offer
     // to `try_reuse` is never one the live trie still reaches. Equality can
     // fail in one direction only — a slot reused while some held checkpoint

@@ -76,6 +76,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy governs (the entry buffer, entry targets, node fingerprint
   patches, node record patches, child patches, and the plan's
   distinctness scratch); `capacity_bytes` now includes it.
+- **Breaking:** A node, entry or child slot no longer reachable from the
+  live trie, and outside every held checkpoint's reach, is offered to the
+  next allocation of matching width instead of always growing the arena.
+  Its old content is dropped through the same displaced-value path as an
+  in-place overwrite, once the reusing write publishes, rather than only
+  at a rollback, a rebuild or the map's drop. `MemoryReport` gains
+  `reusable: ArenaCounts`: the slots each arena already tracks as
+  available for that reuse. One million single inserts of `u64` pairs
+  followed by overwriting every key allocates 1.13x the live footprint
+  where the same run needs 5.8x without reuse; the same build under a
+  checkpoint taken and released every 1000 keys allocates 1.19x where it
+  needs 13.3x without reuse; a checkpoint held for the whole build
+  allocates the same either way, since nothing below it is ever free to
+  reuse; measured on one host with `examples/memprobe.rs`.
 
 ### Added
 

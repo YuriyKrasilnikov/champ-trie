@@ -91,12 +91,13 @@ pub struct CheckpointCounts {
 
 /// Storage footprint of a [`ChampMap`](crate::ChampMap) at one moment.
 ///
-/// Arena slots are allocated at the end and released only by a rollback or a
-/// whole-map rebuild, so a slot that an entry block's reallocation left
-/// unreferenced stays allocated until then. `allocated` counts every such
-/// slot, `live` counts the slots the trie still references, and their
-/// difference is the storage a rebuild would reclaim. `checkpoints` counts
-/// the records the map keeps for its checkpoint handles.
+/// Arena slots are allocated at the end and reclaimed by a rollback, a
+/// whole-map rebuild, or reuse by a later allocation of matching width.
+/// `allocated` counts every slot ever handed out this way, `live` counts the
+/// slots the trie still references, and `reusable` counts the slots already
+/// offered back to that reuse; a slot that is neither is memory only a
+/// rebuild reclaims. `checkpoints` counts the records the map keeps for its
+/// checkpoint handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryReport {
     /// Slots allocated in each arena since construction or the last
@@ -106,6 +107,9 @@ pub struct MemoryReport {
     pub capacity: ArenaCounts,
     /// Slots the live trie references.
     pub live: ArenaCounts,
+    /// Slots no longer referenced by the live trie and already tracked as
+    /// available for the next allocation of their width, in each arena.
+    pub reusable: ArenaCounts,
     /// Bytes one slot of each arena occupies.
     pub slot_bytes: ArenaCounts,
     /// Records kept for checkpoint handles.
@@ -115,7 +119,9 @@ pub struct MemoryReport {
 }
 
 impl MemoryReport {
-    /// Allocated slots the live trie no longer references, per arena.
+    /// Allocated slots the live trie no longer references, per arena. At
+    /// least as large as `reusable` in every arena; the two differ only when
+    /// a slot's tracking did not survive a rollback undoing its reuse.
     #[must_use]
     pub const fn dead(self) -> ArenaCounts {
         self.allocated.saturating_sub(self.live)

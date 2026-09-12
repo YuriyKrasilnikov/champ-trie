@@ -91,6 +91,19 @@ pub(super) struct ReuseState<H> {
     free: BTreeMap<usize, Vec<H>>,
 }
 
+/// Candidates [`try_reuse`](ReuseState::try_reuse) inspects at the head of
+/// the dead deque before giving up and asking the caller to allocate fresh.
+///
+/// A checkpoint held only briefly, then released once a new one takes its
+/// place, leaves recent deaths dominating the head of the deque, still
+/// protected by whichever checkpoint is current; a budget of one or two
+/// candidates keeps finding those and rotating them to the back without ever
+/// reaching an older, already free one behind them. Widening the budget
+/// costs a few more `held_in` probes per allocation that would otherwise
+/// have gone unsatisfied anyway; past this width the improvement flattens,
+/// so a further increase would only spend more work for less.
+const DEAD_INSPECTION_BUDGET: usize = 8;
+
 impl<H: Handle> ReuseState<H> {
     pub(super) const fn new() -> Self {
         Self {
@@ -122,13 +135,13 @@ impl<H: Handle> ReuseState<H> {
     /// Looks for a handle of exactly `width` to reuse: the free list first,
     /// each candidate validated against `arena` since a rollback may have
     /// truncated it away since it was freed (a stale one is discarded and
-    /// the next tried); then up to two candidates at the head of the dead
-    /// deque, each validated the same way and checked against `held_in` —
-    /// one no longer protected becomes free and, if its width matches, is
-    /// returned directly instead of round-tripping through the free list;
-    /// one still protected is rotated to the back for a later attempt.
-    /// Returns `None` when neither source has a usable candidate, leaving
-    /// the caller to allocate fresh.
+    /// the next tried); then up to [`DEAD_INSPECTION_BUDGET`] candidates at
+    /// the head of the dead deque, each validated the same way and checked
+    /// against `held_in` — one no longer protected becomes free and, if its
+    /// width matches, is returned directly instead of round-tripping through
+    /// the free list; one still protected is rotated to the back for a later
+    /// attempt. Returns `None` when neither source has a usable candidate,
+    /// leaving the caller to allocate fresh.
     pub(super) fn try_reuse(
         &mut self,
         width: usize,
@@ -144,7 +157,7 @@ impl<H: Handle> ReuseState<H> {
         }
 
         let mut found = None;
-        for _ in 0..self.dead.len().min(2) {
+        for _ in 0..self.dead.len().min(DEAD_INSPECTION_BUDGET) {
             let Some(candidate) = self.dead.pop_front() else {
                 break;
             };
@@ -186,9 +199,6 @@ impl<H: Handle> ReuseState<H> {
     /// does not belong in the count. What remains is exactly the slack
     /// [`MemoryReport::reusable`](crate::MemoryReport::reusable) reports for
     /// this arena.
-    // Read once the memory report surfaces it in production; today, only
-    // the reachability witness reads it.
-    #[allow(dead_code)]
     pub(super) fn reusable_slots(&self, arena: &Arena<H::Item>) -> usize {
         let dead: usize = self
             .dead
