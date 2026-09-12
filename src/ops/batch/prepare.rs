@@ -53,23 +53,63 @@ where
         return entries;
     }
 
-    entries.sort_by_key(|entry| node::trie_order_key(entry.route_hash));
+    sort_by_trie_order(&mut entries);
     dedup_last_occurrence(&mut entries, store.tracer_mut());
     store.tracer_mut().batch_dedup();
     entries
 }
 
-/// Collapses `entries`, sorted by [`node::trie_order_key`], to one entry per
-/// key.
+/// Sorts `entries` by [`node::trie_order_key`] of each entry's route hash,
+/// breaking ties by original position — the same order a stable sort
+/// produces — without a stable sort's own merge buffer sized for the
+/// elements being sorted.
+///
+/// An unstable sort of the entries themselves would lose each entry's
+/// original position once it starts swapping them, so this instead sorts a
+/// separate array of positions (an unstable sort has nothing to preserve
+/// there, so it needs no auxiliary buffer of its own), inverts the result
+/// into a destination for each original position, and applies that
+/// permutation to `entries` in place by following its cycles.
+fn sort_by_trie_order<K, V>(entries: &mut [Entry<K, V>]) {
+    let len = entries.len();
+    let to_u32 = |i: usize| u32::try_from(i).expect("batch length fits u32");
+    let to_usize = |i: u32| usize::try_from(i).expect("u32 index fits usize");
+
+    let mut source: Vec<u32> = (0..len).map(to_u32).collect();
+    source.sort_unstable_by_key(|&i| (node::trie_order_key(entries[to_usize(i)].route_hash), i));
+
+    // `source[new]` names the original position of the entry that belongs at
+    // sorted position `new`. Inverted, `destination[original]` names where
+    // that entry must end up — the form the swap loop below needs to walk
+    // each permutation cycle and place every entry directly.
+    let mut destination = vec![0_u32; len];
+    for (new, &original) in source.iter().enumerate() {
+        destination[to_usize(original)] = to_u32(new);
+    }
+    drop(source);
+
+    for i in 0..len {
+        loop {
+            let target = to_usize(destination[i]);
+            if target == i {
+                break;
+            }
+            entries.swap(i, target);
+            destination.swap(i, target);
+        }
+    }
+}
+
+/// Collapses `entries`, sorted by [`node::trie_order_key`] with the arrival
+/// index as a tiebreaker, to one entry per key.
 ///
 /// Two entries with the same key always share a route hash, so every key's
-/// occurrences fall inside one contiguous run of equal route hashes; the
-/// sort's stability keeps them in arrival order within that run. This walks
-/// each run once, keeping only the entries whose key does not recur later in
-/// the same run — the run's last occurrence of each key — and drops every
-/// earlier one immediately, here, rather than deferring it: a panic from a
-/// superseded value's own `Drop` then surfaces during preparation, before
-/// any arena write.
+/// occurrences fall inside one contiguous run of equal route hashes, in
+/// arrival order within that run. This walks each run once, keeping only the
+/// entries whose key does not recur later in the same run — the run's last
+/// occurrence of each key — and drops every earlier one immediately, here,
+/// rather than deferring it: a panic from a superseded value's own `Drop`
+/// then surfaces during preparation, before any arena write.
 fn dedup_last_occurrence<K: Eq, V>(entries: &mut Vec<Entry<K, V>>, tracer: &mut TraceCounters) {
     let len = entries.len();
     let mut write = 0_usize;
@@ -97,4 +137,69 @@ fn dedup_last_occurrence<K: Eq, V>(entries: &mut Vec<Entry<K, V>>, tracer: &mut 
         run_start = run_end;
     }
     entries.truncate(write);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sort_by_trie_order;
+    use crate::node;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Tagged {
+        route_hash: u64,
+        arrival: u32,
+    }
+
+    #[test]
+    fn matches_a_stable_sort_by_trie_order_key() {
+        // A deliberately small route-hash domain forces repeated ties, which
+        // is exactly the case a stable sort and this permutation must agree
+        // on: the tied entries keep their arrival order.
+        let mut arrival = 0_u32;
+        let mut entries: Vec<super::Entry<u64, ()>> = [3_u64, 1, 3, 2, 1, 1, 0, 2]
+            .into_iter()
+            .map(|route_hash| {
+                let entry = super::Entry {
+                    route_hash,
+                    key: u64::from(arrival),
+                    value: (),
+                    contribution: 0,
+                };
+                arrival += 1;
+                entry
+            })
+            .collect();
+
+        let mut expected: Vec<Tagged> = entries
+            .iter()
+            .enumerate()
+            .map(|(arrival, e)| Tagged {
+                route_hash: e.route_hash,
+                arrival: u32::try_from(arrival).expect("small test size fits u32"),
+            })
+            .collect();
+        expected.sort_by_key(|t| (node::trie_order_key(t.route_hash), t.arrival));
+
+        sort_by_trie_order(&mut entries);
+        let actual: Vec<Tagged> = entries
+            .iter()
+            .map(|e| Tagged {
+                route_hash: e.route_hash,
+                arrival: u32::try_from(e.key).expect("small test size fits u32"),
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn leaves_a_single_entry_untouched() {
+        let mut entries = vec![super::Entry {
+            route_hash: 7,
+            key: 0_u64,
+            value: (),
+            contribution: 0,
+        }];
+        sort_by_trie_order(&mut entries);
+        assert_eq!(entries[0].route_hash, 7);
+    }
 }
