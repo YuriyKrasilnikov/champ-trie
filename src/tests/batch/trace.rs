@@ -371,17 +371,16 @@ fn batch_touching_a_below_front_child_patches_the_above_front_parent() {
     map.batch_extend([(child[0].clone(), 4_u32)]);
     let delta = map.tracer().subtract(&before);
 
-    assert!(
-        delta.write_child >= 1,
+    assert_eq!(
+        delta.write_child, 1,
         "the root's pointer to the copied child was patched in place"
     );
-    assert!(delta.copy_node >= 1, "the below-front child was copied");
     assert_eq!(
         delta.copy_node, 1,
         "only the child was copied; the root's own record moved above the front earlier"
     );
-    assert!(
-        delta.write_node >= 1,
+    assert_eq!(
+        delta.write_node, 1,
         "the root's own record was rewritten in place, not copied"
     );
 }
