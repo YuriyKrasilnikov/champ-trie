@@ -2,6 +2,7 @@
 //! visits compared with an insert loop.
 
 use super::*;
+use crate::adhash;
 
 #[test]
 fn empty_batch_is_an_exact_trace_noop_on_both_backends() {
@@ -318,5 +319,69 @@ fn batch_under_a_checkpoint_with_nodes_above_the_front_bounds_allocation() {
     assert!(
         entry_patches > 0,
         "no seed among 200 patched an entry in place"
+    );
+}
+
+/// `count` keys sharing one root fragment absent from `avoid`.
+fn keys_for_a_fresh_root_fragment(avoid: u64, count: usize) -> Vec<ControlledHashKey> {
+    let mut target = None;
+    let mut out = Vec::new();
+    for forced in 800_000_u64..900_000 {
+        let key = ControlledHashKey::new(u32::try_from(forced).expect("fits u32"), forced);
+        let frag = adhash::route_hash(&key) & 0x1F;
+        match target {
+            None if frag != avoid => {
+                target = Some(frag);
+                out.push(key);
+            }
+            Some(t) if frag == t => out.push(key),
+            _ => {}
+        }
+        if out.len() == count {
+            return out;
+        }
+    }
+    panic!("failed to find keys for a fresh root fragment");
+}
+
+#[test]
+fn batch_touching_a_below_front_child_patches_the_above_front_parent() {
+    let child = keys_for_root_fragment(3);
+    let avoid = adhash::route_hash(&child[0]) & 0x1F;
+    let above_front = keys_for_a_fresh_root_fragment(avoid, 2);
+
+    let mut map = naive_map(&[
+        (child[0].clone(), 1_u32),
+        (child[1].clone(), 2),
+        (child[2].clone(), 3),
+    ]);
+    let _held = map.checkpoint();
+
+    // A second child, created after the checkpoint, forces the root's own
+    // record and its children block to move above the front; the first
+    // child stays exactly where it was, below the front.
+    map.batch_extend([
+        (above_front[0].clone(), 10_u32),
+        (above_front[1].clone(), 20),
+    ]);
+
+    let before = *map.tracer();
+    // Overwriting a key inside the below-front child copies the child and
+    // repoints the (now above-front) root at the copy.
+    map.batch_extend([(child[0].clone(), 4_u32)]);
+    let delta = map.tracer().subtract(&before);
+
+    assert!(
+        delta.write_child >= 1,
+        "the root's pointer to the copied child was patched in place"
+    );
+    assert!(delta.copy_node >= 1, "the below-front child was copied");
+    assert_eq!(
+        delta.copy_node, 1,
+        "only the child was copied; the root's own record moved above the front earlier"
+    );
+    assert!(
+        delta.write_node >= 1,
+        "the root's own record was rewritten in place, not copied"
     );
 }
