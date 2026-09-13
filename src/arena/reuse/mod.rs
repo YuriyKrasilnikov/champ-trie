@@ -230,15 +230,35 @@ impl<H: Handle> ReuseState<H> {
         }
     }
 
-    /// Adds `handle` to the dead deque with the given protection `window`,
-    /// unless doing so would push this state's tracking bytes past
-    /// `budget`.
+    /// Adds `handle` to the back of the dead deque with the given protection
+    /// `window`, unless doing so would push this state's tracking bytes past
+    /// `budget`. Used for a fresh death: [`try_reuse`] always inspects from
+    /// the front, so a new death takes its place at the end of the queue.
     fn push_dead(&mut self, handle: H, window: DeathWindow, budget: usize) {
         if self.tracking_bytes() + size_of::<DeadBlock<H>>() > budget {
             return;
         }
         let (first, last, death_seq) = window;
         self.dead.push_back(DeadBlock {
+            handle,
+            first,
+            last,
+            death_seq,
+        });
+    }
+
+    /// Adds `handle` to the front of the dead deque with the given
+    /// protection `window`, unless doing so would push this state's tracking
+    /// bytes past `budget`. Used only by [`restore_claim`](Self::restore_claim):
+    /// a claim taken from the dead deque always came from the front, so
+    /// restoring it there puts it back exactly where [`try_reuse`]'s bounded
+    /// inspection window will reach it again.
+    fn push_dead_front(&mut self, handle: H, window: DeathWindow, budget: usize) {
+        if self.tracking_bytes() + size_of::<DeadBlock<H>>() > budget {
+            return;
+        }
+        let (first, last, death_seq) = window;
+        self.dead.push_front(DeadBlock {
             handle,
             first,
             last,
@@ -335,20 +355,16 @@ impl<H: Handle> ReuseState<H> {
         self.record_reuse(claim.handle, registry, claim.window, budget);
     }
 
-    /// Returns a claim [`try_reuse`] handed out to exactly the structure it
-    /// came from, unclaimed: the free list when it carried no window, the
-    /// dead deque with its original window otherwise. Used when the plan
-    /// that claimed it discards instead of committing, so an operation that
-    /// claims a candidate and then fails leaves this state exactly as if the
-    /// claim had never happened. `budget` is the same ceiling every other
-    /// addition is checked against; restoring a claim never actually removes
-    /// it, since claiming the same candidate already made room for it under
-    /// that ceiling and nothing else can change it while the claiming plan
-    /// runs.
+    /// Returns a claim [`try_reuse`] handed out to the structure and
+    /// position it came from, unclaimed: the free list when it carried no
+    /// window, or the front of the dead deque, under its original window,
+    /// when it came from there — the same end [`try_reuse`]'s bounded
+    /// inspection window reaches first. Used when the plan that claimed it
+    /// discards instead of committing.
     pub(super) fn restore_claim(&mut self, claim: Claim<H>, budget: usize) {
         match claim.window {
             None => self.push_free(claim.handle, budget),
-            Some(window) => self.push_dead(claim.handle, window, budget),
+            Some(window) => self.push_dead_front(claim.handle, window, budget),
         }
     }
 
@@ -444,6 +460,16 @@ impl<H: Handle> ReuseState<H> {
     #[cfg(test)]
     pub(super) fn free_width_bucket_count(&self) -> usize {
         self.free.len()
+    }
+
+    /// Order the dead deque currently holds its entries in, identified by
+    /// each handle's arena slot, oldest death first: the order
+    /// [`try_reuse`](Self::try_reuse) inspects from the front, and the order
+    /// a discarded plan's [`restore_claim`](Self::restore_claim) must
+    /// reproduce for a claim it took from there.
+    #[cfg(test)]
+    pub(super) fn dead_order(&self) -> Vec<usize> {
+        self.dead.iter().map(|d| d.handle.probe().slot()).collect()
     }
 
     /// Total slots held dead or free that are still part of `arena`: a

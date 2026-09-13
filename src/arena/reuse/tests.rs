@@ -3,9 +3,10 @@ use std::mem::size_of;
 use safe_bump::{Arena, Block, Idx};
 
 use crate::arena::EMPTY_BUCKET_RETENTION;
+use crate::registry::Seq;
 
 use super::journal::ReuseRecord;
-use super::{DeadBlock, ReuseState};
+use super::{Claim, DeadBlock, ReuseState};
 
 /// `DeadBlock` holds a protection window of three `Seq`, `ReuseRecord` one
 /// `Seq` plus an `Option` of the same three-`Seq` window: at `Seq`'s `u64`
@@ -104,4 +105,38 @@ fn a_growing_then_shrinking_bucket_stays_within_the_retention_bound() {
              {live_widths} + {EMPTY_BUCKET_RETENTION}"
         );
     }
+}
+
+/// A candidate `try_reuse` hands out from the dead deque always comes from
+/// the head: `DEAD_INSPECTION_BUDGET` only ever inspects candidates there,
+/// so a plan that claims one and then discards must return it to the head
+/// again for it to stay reachable. This exercises `restore_claim` directly
+/// against the exact handle and window `try_reuse` would have popped,
+/// against a deque of 33 protected dead blocks — large enough that a claim
+/// returned to the wrong end is not simply the only entry there.
+#[test]
+fn a_restored_dead_claim_returns_to_the_head_of_the_queue() {
+    let mut arena: Arena<u64> = Arena::new();
+    let mut state: ReuseState<Idx<u64>> = ReuseState::new();
+    let window = (Seq(0), Seq(0), Seq(1));
+
+    for _ in 0..33 {
+        let handle = arena.alloc(0);
+        state.die(handle, Some(window), usize::MAX);
+    }
+
+    let before = state.dead_order();
+
+    let head = state.dead.pop_front().expect("33 entries were just pushed");
+    let claim = Claim {
+        handle: head.handle,
+        window: Some((head.first, head.last, head.death_seq)),
+    };
+    state.restore_claim(claim, usize::MAX);
+
+    assert_eq!(
+        state.dead_order(),
+        before,
+        "restoring a claim taken from the head must return it there"
+    );
 }
