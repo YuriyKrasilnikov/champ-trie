@@ -142,7 +142,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scratch. A warmed, full-overlap 100 000-entry overwrite batch performs 3
   allocation events against 57 before this change; measured on one host.
   `ScratchCounts` gains `merge_scratch_bytes` and `build_scratch_bytes`.
-- `safe-bump` dependency raised to `0.3.3`.
+- `safe-bump` dependency raised to `0.3.3`: `Arena::alloc_block` writes
+  each item straight into the arena under a drop guard instead of
+  collecting the iterator into a vector of its own first, so a panicking
+  iterator leaves the arena exactly as it was. `alloc_entries`,
+  `alloc_children`, and a full-hash collision merge now collect a fresh
+  block's values into buffers that stay warm across calls instead of a
+  new one every time. Measured with `examples/opsprobe.rs` on one host,
+  allocations per operation: a 100 000-entry direct build 0.373 to 0.001,
+  a 100 000-entry full-overlap overwrite batch 0.0009 to 0.0007, and a
+  warmed single-key overwrite stays at 0; a 100 000-entry disjoint extend
+  against an existing map 0.864 to 0.563, a batch under a held checkpoint
+  0.941 to 0.770, and a batch of forced full-hash collisions 0.379 to
+  0.128 — these three still allocate roughly once per fragment landing on
+  unoccupied trie space or a still-colliding bucket rather than once per
+  key, keeping them above 0.1 allocations per operation.
 
 ### Added
 
