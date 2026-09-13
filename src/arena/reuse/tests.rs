@@ -5,16 +5,15 @@ use safe_bump::{Arena, Block, Idx};
 use super::journal::ReuseRecord;
 use super::{DeadBlock, ReuseState};
 
-/// Narrowing the protection window and the reuse sequence to `u32` shrinks
-/// each `u64` field to `u32`, without adding padding beyond the handle's own
-/// 8-byte alignment: `DeadBlock<Idx<_>>` is 40 bytes with `u64` fields and 32
-/// with `u32`; `DeadBlock<Block<_>>` is 48 and 40.
+/// `DeadBlock` holds a protection window of three `Seq`, `ReuseRecord` one
+/// `Seq` plus an `Option` of the same three-`Seq` window: at `Seq`'s `u64`
+/// width, neither leaves padding beyond the handle's own 8-byte alignment.
 #[test]
-fn narrowing_to_u32_compacts_dead_block_and_reuse_record() {
-    assert_eq!(size_of::<DeadBlock<Idx<()>>>(), 32);
-    assert_eq!(size_of::<DeadBlock<Block<()>>>(), 40);
-    assert_eq!(size_of::<ReuseRecord<Idx<()>>>(), 40);
-    assert_eq!(size_of::<ReuseRecord<Block<()>>>(), 48);
+fn dead_block_and_reuse_record_carry_the_u64_seq_width() {
+    assert_eq!(size_of::<DeadBlock<Idx<()>>>(), 40);
+    assert_eq!(size_of::<DeadBlock<Block<()>>>(), 48);
+    assert_eq!(size_of::<ReuseRecord<Idx<()>>>(), 56);
+    assert_eq!(size_of::<ReuseRecord<Block<()>>>(), 64);
 }
 
 /// A collision entries block growing one key at a time from width 2 to 64

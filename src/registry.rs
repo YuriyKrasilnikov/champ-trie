@@ -48,12 +48,15 @@ pub struct Registry {
 /// storage epoch's count of issued checkpoints is bounded, so nothing built
 /// from a value of this type ever narrows it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Seq(pub(crate) u32);
+pub struct Seq(pub(crate) u64);
 
 impl Seq {
     const ZERO: Self = Self(0);
 
-    /// The next sequence number after this one, or `None` at `u32::MAX`.
+    /// The next sequence number after this one, or `None` at `u64::MAX` — a
+    /// bound no storage epoch reaches in practice: at a sustained 100 000
+    /// checkpoints per second, exhausting it would take over five thousand
+    /// millennia.
     const fn checked_next(self) -> Option<Self> {
         match self.0.checked_add(1) {
             Some(next) => Some(Self(next)),
@@ -110,7 +113,7 @@ impl Registry {
     /// the checkpoints currently held, dominating the amortized O(1) of the
     /// record list itself.
     ///
-    /// Sequence numbers are [`Seq`] — a `u32` newtype — from the moment
+    /// Sequence numbers are [`Seq`] — a `u64` newtype — from the moment
     /// they are issued, here — the one place a storage epoch's count of
     /// issued checkpoints is bounded — so every consumer downstream of a
     /// `Ticket` (the arena's dead-block and reuse bookkeeping in
@@ -125,7 +128,7 @@ impl Registry {
             let seq = slots.next_seq;
             slots.next_seq = seq
                 .checked_next()
-                .expect("a storage epoch stays within u32::MAX checkpoints");
+                .expect("a storage epoch stays within u64::MAX checkpoints");
             let record = Record {
                 seq,
                 lens,
@@ -364,8 +367,8 @@ impl Registry {
     }
 
     /// Test-only: sets the next sequence number directly, to exercise
-    /// [`register`](Self::register)'s `u32` boundary without registering and
-    /// releasing billions of real checkpoints first.
+    /// [`register`](Self::register)'s `u64` boundary without registering and
+    /// releasing quintillions of real checkpoints first.
     #[cfg(test)]
     pub fn force_next_seq_for_test(&self, seq: Seq) {
         self.locked(|slots| slots.next_seq = seq);

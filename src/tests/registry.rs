@@ -377,10 +377,10 @@ fn register_panics_on_lengths_smaller_than_the_newest_held() {
 }
 
 #[test]
-#[should_panic(expected = "a storage epoch stays within u32::MAX checkpoints")]
-fn register_refuses_a_sequence_number_beyond_the_u32_bound() {
+#[should_panic(expected = "a storage epoch stays within u64::MAX checkpoints")]
+fn register_refuses_a_sequence_number_beyond_the_u64_bound() {
     let registry = Registry::new();
-    registry.force_next_seq_for_test(Seq(u32::MAX));
+    registry.force_next_seq_for_test(Seq(u64::MAX));
     let _ = registry.register(ArenaCounts::default());
 }
 
