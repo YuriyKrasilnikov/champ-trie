@@ -42,6 +42,21 @@ type NodePatch<K, V> = (Idx<Node<K, V>>, Node<K, V>);
 type ChildPatch<K, V> = (Idx<Idx<Node<K, V>>>, Idx<Node<K, V>>);
 /// Blocks a running plan has marked dying, grouped by width.
 type DyingBlocks<T> = BTreeMap<usize, Vec<Block<T>>>;
+/// Bound on how many empty width buckets a plan's dying maps or an arena's
+/// free lists keep allocated, mapped to an empty `Vec`, rather than dropping.
+/// An inner node's data and children counts are both in `1..=32`, so
+/// retaining one empty bucket per width up to this count keeps the ordinary
+/// working set of widths warm across operations; a width visited beyond it —
+/// a collision entry or child block can be any width — pays for its own
+/// bucket once past the bound, and every empty bucket is swept out together
+/// the moment a new one would exceed it.
+///
+/// Each retained empty bucket costs its width key's `BTreeMap` node plus its
+/// `Vec`'s own reserved capacity, on top of whatever
+/// `MemoryPolicy::dead_tracking_bytes` already tracks: that ceiling bounds
+/// the dead deque's, the free lists' and the reuse journal's own entries, not
+/// the containers holding them.
+const EMPTY_BUCKET_RETENTION: usize = 32;
 /// A node handle a running plan has claimed from the persistent reuse state.
 type NodeClaim<K, V> = Claim<Idx<Node<K, V>>>;
 /// An entry-block handle a running plan has claimed from the persistent
@@ -115,7 +130,9 @@ pub struct ChampArena<K, V> {
     dying_nodes: Vec<Idx<Node<K, V>>>,
     /// Entry blocks the running operation's plan has found unreachable,
     /// grouped by width so a later allocation's within-plan reuse can find
-    /// one of matching width without scanning the others.
+    /// one of matching width without scanning the others. An emptied width
+    /// key can stay mapped to an empty `Vec` until the commit drain sweeps
+    /// it out; see [`EMPTY_BUCKET_RETENTION`].
     dying_entries: DyingBlocks<Entry<K, V>>,
     /// Child blocks the running operation's plan has found unreachable,
     /// grouped the same way as `dying_entries`.

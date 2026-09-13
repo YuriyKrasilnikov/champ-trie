@@ -50,6 +50,7 @@ use safe_bump::{Arena, Block, Idx};
 
 use crate::registry::{Registry, Seq};
 
+use super::EMPTY_BUCKET_RETENTION;
 use journal::ReuseRecord;
 
 mod journal;
@@ -146,8 +147,14 @@ pub(super) struct ReuseState<H> {
     /// first.
     dead: VecDeque<DeadBlock<H>>,
     /// Handles free for immediate reuse, grouped by width, most recently
-    /// freed last.
+    /// freed last. An emptied width key can stay mapped to an empty `Vec`
+    /// until `empty_free_buckets` exceeds `EMPTY_BUCKET_RETENTION`.
     free: BTreeMap<usize, Vec<H>>,
+    /// Count of keys in `free` currently mapped to an empty `Vec`: lets
+    /// [`try_reuse`] decide when to sweep them out without scanning `free`
+    /// itself. Updated wherever a pop empties a bucket or a push fills one
+    /// back in.
+    empty_free_buckets: usize,
     /// Handles this state has already handed back to an allocation, oldest
     /// first: [`try_reuse`] always appends, so a rollback undoes the newest
     /// ones first by popping from the back.
@@ -172,6 +179,7 @@ impl<H: Handle> ReuseState<H> {
         Self {
             dead: VecDeque::new(),
             free: BTreeMap::new(),
+            empty_free_buckets: 0,
             reused: VecDeque::new(),
         }
     }
@@ -207,12 +215,19 @@ impl<H: Handle> ReuseState<H> {
     }
 
     /// Adds `handle` to the free list, grouped by width, unless doing so
-    /// would push this state's tracking bytes past `budget`.
+    /// would push this state's tracking bytes past `budget`. Filling a width
+    /// bucket [`try_reuse`] had emptied and kept warm counts against
+    /// `empty_free_buckets`, the same as a fresh bucket for a new width
+    /// never did.
     fn push_free(&mut self, handle: H, budget: usize) {
         if self.tracking_bytes() + size_of::<H>() > budget {
             return;
         }
+        let fills_empty_bucket = self.free.get(&handle.width()).is_some_and(Vec::is_empty);
         self.free.entry(handle.width()).or_default().push(handle);
+        if fills_empty_bucket {
+            self.empty_free_buckets -= 1;
+        }
     }
 
     /// Adds `handle` to the dead deque with the given protection `window`,
@@ -234,10 +249,11 @@ impl<H: Handle> ReuseState<H> {
     /// Looks for a handle of exactly `width` to reuse: the free list first,
     /// each candidate validated against `arena` since a rollback may have
     /// truncated it away since it was freed (a stale one is discarded and
-    /// the next tried, and an emptied width bucket is removed rather than
-    /// left behind — a collision entry block's width is not drawn from a
-    /// small fixed set, so a width visited once and never again must not
-    /// leave a permanent, empty key); then up to [`DEAD_INSPECTION_BUDGET`]
+    /// the next tried, and a width bucket this call empties is kept warm,
+    /// mapped to an empty `Vec`, for a later handle of the same width,
+    /// unless doing so would carry more than `EMPTY_BUCKET_RETENTION` empty
+    /// buckets at once, in which case every empty bucket is swept out
+    /// together); then up to [`DEAD_INSPECTION_BUDGET`]
     /// candidates at the head of the dead deque, each validated the same way
     /// and checked against `registry` — one no longer protected becomes
     /// free and, if its width matches, is returned directly instead of
@@ -256,6 +272,7 @@ impl<H: Handle> ReuseState<H> {
     ) -> Option<Claim<H>> {
         let mut claim = None;
         if let Some(bucket) = self.free.get_mut(&width) {
+            let bucket_was_nonempty = !bucket.is_empty();
             while let Some(handle) = bucket.pop() {
                 if arena.is_valid(handle.probe()) {
                     claim = Some(Claim {
@@ -265,8 +282,12 @@ impl<H: Handle> ReuseState<H> {
                     break;
                 }
             }
-            if bucket.is_empty() {
-                self.free.remove(&width);
+            if bucket_was_nonempty && bucket.is_empty() {
+                self.empty_free_buckets += 1;
+                if self.empty_free_buckets > EMPTY_BUCKET_RETENTION {
+                    self.free.retain(|_, bucket| !bucket.is_empty());
+                    self.empty_free_buckets = 0;
+                }
             }
         }
         if claim.is_some() {
@@ -416,9 +437,10 @@ impl<H: Handle> ReuseState<H> {
         }
     }
 
-    /// Width buckets currently held in the free list, empty ones excluded:
-    /// exercises that an emptied bucket is actually removed rather than left
-    /// behind as the set of live widths grows and shrinks.
+    /// Width buckets currently held in the free list, empty ones kept warm
+    /// under `EMPTY_BUCKET_RETENTION` included: exercises that the total
+    /// never exceeds live widths by more than that bound, however the set
+    /// of live widths grows and shrinks.
     #[cfg(test)]
     pub(super) fn free_width_bucket_count(&self) -> usize {
         self.free.len()

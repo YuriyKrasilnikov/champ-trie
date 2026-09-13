@@ -10,7 +10,7 @@ use crate::node::{self, Entry, Node};
 use crate::registry::{Registry, Seq};
 
 use super::reuse::{Handle, ReuseState};
-use super::{ChampArena, DyingBlocks};
+use super::{ChampArena, DyingBlocks, EMPTY_BUCKET_RETENTION};
 
 /// A node's own entry block and, for an inner node, its child block.
 type NodeBlocks<K, V> = (Block<Entry<K, V>>, Option<Block<Idx<Node<K, V>>>>);
@@ -86,11 +86,9 @@ fn settle_dying<H, I>(
 /// `dying`, if reusing it now would not disturb a checkpoint still holding
 /// its position; otherwise leaves `dying` untouched.
 ///
-/// An emptied width bucket is removed rather than left behind: a collision
-/// entry or child block's width is not drawn from a small fixed set, so a
-/// width visited once and never again — a collision bucket that only ever
-/// grows to one particular size, say — must not leave a permanent, empty
-/// key.
+/// Leaves a width bucket this call empties in place, mapped to an empty
+/// `Vec`, rather than removing it: [`ChampArena::commit_dying`]'s drain is
+/// the one place that bounds how many of those a plan's dying maps carry.
 fn take_plan_dying_block<T>(
     dying: &mut DyingBlocks<T>,
     len: usize,
@@ -106,11 +104,7 @@ fn take_plan_dying_block<T>(
     if !dying_reusable_now(registry, arena, idx) {
         return None;
     }
-    let block = bucket.pop();
-    if bucket.is_empty() {
-        dying.remove(&len);
-    }
-    block
+    bucket.pop()
 }
 
 impl<K, V> ChampArena<K, V> {
@@ -214,8 +208,11 @@ impl<K, V> ChampArena<K, V> {
         // fresh one, keeps `dying_nodes`'s own capacity warm for the next
         // operation. `dying_entries` and `dying_children` group by width,
         // which a collision entry or child block draws from an unbounded
-        // range rather than a small fixed set, so every bucket this drain
-        // empties is removed afterward instead of kept as a stale key.
+        // range rather than a small fixed set; this drain leaves every
+        // bucket it touches empty rather than removing it, so the ordinary
+        // working set of widths stays warm, and only once more than
+        // `EMPTY_BUCKET_RETENTION` empty buckets have built up does a single
+        // sweep drop them all at once.
         settle_dying(
             self.dying_nodes.drain(..),
             &mut self.reuse_nodes,
@@ -232,7 +229,9 @@ impl<K, V> ChampArena<K, V> {
             registry,
             budget,
         );
-        self.dying_entries.retain(|_, bucket| !bucket.is_empty());
+        if self.dying_entries.len() > EMPTY_BUCKET_RETENTION {
+            self.dying_entries.retain(|_, bucket| !bucket.is_empty());
+        }
         settle_dying(
             self.dying_children
                 .values_mut()
@@ -242,7 +241,9 @@ impl<K, V> ChampArena<K, V> {
             registry,
             budget,
         );
-        self.dying_children.retain(|_, bucket| !bucket.is_empty());
+        if self.dying_children.len() > EMPTY_BUCKET_RETENTION {
+            self.dying_children.retain(|_, bucket| !bucket.is_empty());
+        }
         // Every claim this operation's plan took from a persistent free list
         // or dead deque is now published: settle it into the reuse journal
         // so a rollback to a checkpoint created before this moment can undo
