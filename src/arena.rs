@@ -26,6 +26,7 @@ use crate::policy::MemoryPolicy;
 use crate::registry::Registry;
 use crate::store::StoreCheckpoint;
 
+use plan::SlotBits;
 use reuse::ReuseState;
 
 mod champ_store;
@@ -68,30 +69,20 @@ pub struct ChampArena<K, V> {
     node_patches: Vec<NodePatch<K, V>>,
     /// Planned child-pointer writes.
     child_patches: Vec<ChildPatch<K, V>>,
-    /// Generation stamp for the plan currently being checked by
-    /// [`check_plan`](ChampArena::check_plan): advanced once per call, and
-    /// carried into that call's marks so a mark a rejected or already-applied
-    /// plan left behind never matches a later plan's generation. Wraps by
-    /// resetting to 1 and clearing every mark vector below, rather than to 0,
-    /// so a freshly grown, zero-filled mark vector never reads as "already
-    /// marked by generation 0".
-    plan_generation: u32,
-    /// Per-entries-arena-slot mark for [`check_plan`](ChampArena::check_plan)'s
-    /// entry-target distinctness scan: grown one slot at a time as a plan
-    /// touches a slot past its current length, holding the generation of
-    /// whichever plan last marked it. A mark left by an earlier plan carries
-    /// an older generation and is inert — no clearing pass is needed, unlike
-    /// a bitmap that must be unset again after every check.
-    entry_target_marks: Vec<u32>,
-    /// Per-nodes-arena-slot mark, the same role as `entry_target_marks` for
+    /// Per-entries-arena-slot bit for [`check_plan`](ChampArena::check_plan)'s
+    /// entry-target distinctness scan: set while a slot is checked against
+    /// this call's own targets, and always cleared again before the call
+    /// returns, so between calls every bit reads unset.
+    entry_target_bits: SlotBits,
+    /// Per-nodes-arena-slot bit, the same role as `entry_target_bits` for
     /// [`check_plan`](ChampArena::check_plan)'s node-write distinctness scan,
     /// covering `fingerprint_patches` and `node_patches` together since both
     /// write into the nodes arena.
-    node_patch_marks: Vec<u32>,
-    /// Per-children-arena-slot mark, the same role as `entry_target_marks`
+    node_patch_bits: SlotBits,
+    /// Per-children-arena-slot bit, the same role as `entry_target_bits`
     /// for [`check_plan`](ChampArena::check_plan)'s child-write distinctness
     /// scan.
-    child_patch_marks: Vec<u32>,
+    child_patch_bits: SlotBits,
     /// The entry buffer, front to back: entries an earlier commit displaced
     /// that [`drop_displaced`](Self::drop_displaced) has not yet reached;
     /// the running operation's own adopted batch, the entries still waiting
@@ -213,10 +204,9 @@ impl<K, V> ChampArena<K, V> {
             fingerprint_patches: Vec::new(),
             node_patches: Vec::new(),
             child_patches: Vec::new(),
-            plan_generation: 0,
-            entry_target_marks: Vec::new(),
-            node_patch_marks: Vec::new(),
-            child_patch_marks: Vec::new(),
+            entry_target_bits: SlotBits::new(),
+            node_patch_bits: SlotBits::new(),
+            child_patch_bits: SlotBits::new(),
             entry_buffer: VecDeque::new(),
             entry_buffer_floor: 0,
             dying_nodes: Vec::new(),

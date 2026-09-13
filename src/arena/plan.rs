@@ -21,20 +21,92 @@ use crate::node::{Entry, Node};
 use super::CommandKind;
 use super::{ChampArena, ChildPatch, FingerprintPatch, NodePatch};
 
-/// Marks `slot` of `marks` with `generation`, growing `marks` one slot at a
-/// time if `slot` is past its current length, and reports whether `slot`
-/// already carried that exact generation — a repeat within the plan
-/// currently being checked. A mark left by an earlier generation, rejected,
-/// applied or not, reads as unmarked: nothing here ever clears `marks`, so
-/// distinctness holds by construction rather than by a cleanup pass that a
-/// panic could skip.
-fn mark_distinct(marks: &mut Vec<u32>, slot: usize, generation: u32) -> bool {
-    if slot >= marks.len() {
-        marks.resize(slot + 1, 0);
+/// One bit per arena slot, tracking which slots the plan currently being
+/// checked has already named. [`assert_distinct`] always clears every bit
+/// it sets before returning, so this holds no state between calls: its only
+/// cost is the word vector's capacity, one bit per slot any plan has ever
+/// touched.
+#[derive(Default)]
+pub(super) struct SlotBits {
+    words: Vec<u64>,
+}
+
+/// Bits held by one word of a [`SlotBits`].
+const BITS_PER_WORD: usize = 64;
+
+impl SlotBits {
+    pub(super) const fn new() -> Self {
+        Self { words: Vec::new() }
     }
-    let repeat = marks[slot] == generation;
-    marks[slot] = generation;
-    repeat
+
+    /// Words reserved by the backing storage.
+    pub(super) const fn capacity(&self) -> usize {
+        self.words.capacity()
+    }
+
+    /// Sets the bit for `slot`, growing the backing storage one word at a
+    /// time if `slot` falls past it, and reports whether the bit was
+    /// already set.
+    fn set(&mut self, slot: usize) -> bool {
+        let word = slot / BITS_PER_WORD;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        let bit = 1_u64 << (slot % BITS_PER_WORD);
+        let already = self.words[word] & bit != 0;
+        self.words[word] |= bit;
+        already
+    }
+
+    /// Clears the bit for `slot`. A no-op past the current length: no call
+    /// that could reach this one ever set a bit there.
+    fn clear(&mut self, slot: usize) {
+        let word = slot / BITS_PER_WORD;
+        if let Some(w) = self.words.get_mut(word) {
+            *w &= !(1_u64 << (slot % BITS_PER_WORD));
+        }
+    }
+}
+
+/// Checks that every position in `0..len`, projected to an arena slot by
+/// `slot_at`, names a slot distinct from every other one in this call,
+/// setting each one's bit in `bits` as it goes. A guard clears every bit
+/// this call set — the prefix of positions already checked — when this
+/// function returns, whether normally or by unwinding through the
+/// `assert!` below, so a rejected plan leaves `bits` exactly as it found
+/// it, and a later, legitimate plan naming the same slot is never
+/// spuriously rejected by a bit this call left set.
+fn assert_distinct(
+    bits: &mut SlotBits,
+    len: usize,
+    slot_at: impl Fn(usize) -> usize,
+    message: &str,
+) {
+    struct ClearOnReturn<'a, F: Fn(usize) -> usize> {
+        bits: &'a mut SlotBits,
+        slot_at: F,
+        processed: usize,
+    }
+
+    impl<F: Fn(usize) -> usize> Drop for ClearOnReturn<'_, F> {
+        fn drop(&mut self) {
+            for position in 0..self.processed {
+                self.bits.clear((self.slot_at)(position));
+            }
+        }
+    }
+
+    let mut guard = ClearOnReturn {
+        bits,
+        slot_at,
+        processed: 0,
+    };
+    for position in 0..len {
+        let slot = (guard.slot_at)(position);
+        let repeat = guard.bits.set(slot);
+        guard.processed += 1;
+        assert!(!repeat, "{message}");
+    }
 }
 
 impl<K, V> ChampArena<K, V> {
@@ -42,19 +114,16 @@ impl<K, V> ChampArena<K, V> {
     /// every index is live, every node record is well formed, and every
     /// entry command has its prepared entry. A failure here is an internal
     /// error found before the window opens, so it leaves the storage intact
-    /// — including every mark this call sets before the failing assertion:
-    /// they carry this call's generation and nothing but a later call with
-    /// the same generation, which never happens, would read them as a
-    /// repeat.
+    /// — [`assert_distinct`] undoes every bit this call's distinctness scan
+    /// set before the failing assertion propagates, so nothing here leaves a
+    /// trace a later plan could trip over.
     ///
-    /// Distinctness is checked by one mark per arena slot, stamped with a
-    /// generation that advances once per call (see
-    /// [`ChampArena::next_plan_generation`]): the node arena's marks cover
-    /// the `AdHash`-only and full-record patches together, since both write
-    /// into it, the child arena gets its own marks, and entry targets get
-    /// their own — a mark this call sets lets a repeat be caught wherever it
-    /// sits in the plan, not only between adjacent targets, without sorting a
-    /// copy of the plan's own indices.
+    /// Distinctness is checked by one bit per arena slot: the node arena's
+    /// bits cover the `AdHash`-only and full-record patches together, since
+    /// both write into it, the child arena gets its own bits, and entry
+    /// targets get their own — a bit this call sets lets a repeat be caught
+    /// wherever it sits in the plan, not only between adjacent targets,
+    /// without sorting a copy of the plan's own indices.
     pub(super) fn check_plan(&mut self) {
         for &idx in &self.entry_targets {
             assert!(
@@ -90,52 +159,37 @@ impl<K, V> ChampArena<K, V> {
             );
         }
 
-        let generation = self.next_plan_generation();
+        let entry_targets = &self.entry_targets;
+        assert_distinct(
+            &mut self.entry_target_bits,
+            entry_targets.len(),
+            |i| entry_targets[i].slot(),
+            "planned entry writes must name distinct slots",
+        );
 
-        for &idx in &self.entry_targets {
-            assert!(
-                !mark_distinct(&mut self.entry_target_marks, idx.slot(), generation),
-                "planned entry writes must name distinct slots"
-            );
-        }
+        let fingerprint_patches = &self.fingerprint_patches;
+        let node_patches = &self.node_patches;
+        let fingerprint_len = fingerprint_patches.len();
+        assert_distinct(
+            &mut self.node_patch_bits,
+            fingerprint_len + node_patches.len(),
+            |i| {
+                if i < fingerprint_len {
+                    fingerprint_patches[i].0.slot()
+                } else {
+                    node_patches[i - fingerprint_len].0.slot()
+                }
+            },
+            "planned node writes must name distinct slots",
+        );
 
-        for &(idx, _) in &self.fingerprint_patches {
-            assert!(
-                !mark_distinct(&mut self.node_patch_marks, idx.slot(), generation),
-                "planned node writes must name distinct slots"
-            );
-        }
-        for &(idx, _) in &self.node_patches {
-            assert!(
-                !mark_distinct(&mut self.node_patch_marks, idx.slot(), generation),
-                "planned node writes must name distinct slots"
-            );
-        }
-
-        for &(idx, _) in &self.child_patches {
-            assert!(
-                !mark_distinct(&mut self.child_patch_marks, idx.slot(), generation),
-                "planned child writes must name distinct slots"
-            );
-        }
-    }
-
-    /// Advances the generation [`check_plan`](Self::check_plan) stamps this
-    /// call's marks with, resetting every mark vector when the counter would
-    /// wrap so a stale mark can never be read back as a match: generation 0
-    /// never occurs otherwise, since this always returns a value starting at
-    /// 1, so a freshly grown, zero-filled slot in a mark vector never reads
-    /// as already marked by the generation right after a reset.
-    fn next_plan_generation(&mut self) -> u32 {
-        if let Some(next) = self.plan_generation.checked_add(1) {
-            self.plan_generation = next;
-        } else {
-            self.entry_target_marks.clear();
-            self.node_patch_marks.clear();
-            self.child_patch_marks.clear();
-            self.plan_generation = 1;
-        }
-        self.plan_generation
+        let child_patches = &self.child_patches;
+        assert_distinct(
+            &mut self.child_patch_bits,
+            child_patches.len(),
+            |i| child_patches[i].0.slot(),
+            "planned child writes must name distinct slots",
+        );
     }
 
     /// Opens the write window and applies every planned write, entries
@@ -202,7 +256,7 @@ impl<K, V> ChampArena<K, V> {
     }
 
     /// Capacity and per-item byte size of the plan's four typed buffers,
-    /// the entry buffer and the distinctness marks.
+    /// the entry buffer and the distinctness bitmaps.
     pub(crate) fn scratch_counts(&self) -> ScratchCounts {
         ScratchCounts {
             entry_buffer: BufferCounts {
@@ -226,16 +280,16 @@ impl<K, V> ChampArena<K, V> {
                 item_bytes: mem::size_of::<ChildPatch<K, V>>(),
             },
             entry_target_marks: BufferCounts {
-                capacity: self.entry_target_marks.capacity(),
-                item_bytes: mem::size_of::<u32>(),
+                capacity: self.entry_target_bits.capacity(),
+                item_bytes: mem::size_of::<u64>(),
             },
             node_patch_marks: BufferCounts {
-                capacity: self.node_patch_marks.capacity(),
-                item_bytes: mem::size_of::<u32>(),
+                capacity: self.node_patch_bits.capacity(),
+                item_bytes: mem::size_of::<u64>(),
             },
             child_patch_marks: BufferCounts {
-                capacity: self.child_patch_marks.capacity(),
-                item_bytes: mem::size_of::<u32>(),
+                capacity: self.child_patch_bits.capacity(),
+                item_bytes: mem::size_of::<u64>(),
             },
             entry_alloc_scratch: BufferCounts {
                 capacity: self.entry_alloc_scratch.capacity(),
@@ -266,9 +320,9 @@ impl<K, V> ChampArena<K, V> {
             self.node_patches = Vec::new();
             self.child_patches = Vec::new();
             self.entry_buffer = VecDeque::new();
-            self.entry_target_marks = Vec::new();
-            self.node_patch_marks = Vec::new();
-            self.child_patch_marks = Vec::new();
+            self.entry_target_bits = SlotBits::new();
+            self.node_patch_bits = SlotBits::new();
+            self.child_patch_bits = SlotBits::new();
             self.entry_alloc_scratch = Vec::new();
             self.child_alloc_scratch = Vec::new();
             self.merge_scratch = None;

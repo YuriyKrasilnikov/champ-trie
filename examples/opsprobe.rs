@@ -137,6 +137,7 @@ const COLLISION_LEN: usize = 20_000;
 const HELD_CHECKPOINT_BASE_LEN: usize = 100_000;
 const HELD_CHECKPOINT_BATCH_LEN: usize = 50_000;
 const WARMED_MAP_LEN: usize = 100_000;
+const WARMED_MAP_LARGE_LEN: usize = 1_000_000;
 
 struct Profile {
     name: &'static str,
@@ -260,8 +261,8 @@ fn held_checkpoint() -> Profile {
     }
 }
 
-fn warmed_overwrite() -> Profile {
-    let mut map = ChampMap::build_from_iter(unique_entries(WARMED_MAP_LEN));
+fn warmed_overwrite_at(name: &'static str, len: usize) -> Profile {
+    let mut map = ChampMap::build_from_iter(unique_entries(len));
     // Two prior overwrites warm up every reused scratch buffer the insert
     // path touches, so the timed call reflects steady state, not first use.
     map.insert(0_u64, mix(0).wrapping_add(1));
@@ -274,12 +275,24 @@ fn warmed_overwrite() -> Profile {
     let ns = elapsed_ns(start);
     black_box(&map);
     Profile {
-        name: "warmed_overwrite",
+        name,
         ops: 1,
         allocations,
         allocated_bytes,
         ns,
     }
+}
+
+fn warmed_overwrite() -> Profile {
+    warmed_overwrite_at("warmed_overwrite", WARMED_MAP_LEN)
+}
+
+/// Same profile at a map size past the crossover where a per-slot
+/// distinctness structure sized in bytes rather than bits would push the
+/// default memory policy's retained-scratch ceiling over its bound and drop
+/// every warm buffer after each call.
+fn warmed_overwrite_large() -> Profile {
+    warmed_overwrite_at("warmed_overwrite_large", WARMED_MAP_LARGE_LEN)
 }
 
 /// `numerator / denominator` as an `f64`, computed without `as`: both
@@ -339,6 +352,7 @@ fn main() {
         forced_collisions(),
         held_checkpoint(),
         warmed_overwrite(),
+        warmed_overwrite_large(),
     ] {
         print_profile(&profile, &rustc, &host);
     }
