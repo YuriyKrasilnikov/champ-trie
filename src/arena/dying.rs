@@ -25,35 +25,23 @@ const fn node_blocks<K, V>(node: &Node<K, V>) -> NodeBlocks<K, V> {
     }
 }
 
-/// Projects `lens` onto the one field naming `arena`.
-const fn arena_lens(lens: crate::ArenaCounts, arena: CheckpointArena) -> usize {
-    match arena {
-        CheckpointArena::Nodes => lens.nodes,
-        CheckpointArena::Entries => lens.entries,
-        CheckpointArena::Children => lens.children,
-    }
-}
-
 /// Window of protection a position in `arena` currently has: `None` when no
 /// held checkpoint's saved length reaches it, in which case it is free the
 /// moment it dies; otherwise the oldest and newest held checkpoint whose
 /// saved length reaches it, and the registry's next sequence number.
+///
+/// Delegates entirely to [`Registry::protection_at`], which answers from one
+/// lock acquisition: a decision assembled from several separate registry
+/// reads (the front's lock-free atomics compared against a lengths query
+/// taken under a later, independent lock) could observe a checkpoint held at
+/// the first read and released by the second, disagreeing about whether this
+/// position is protected at all.
 fn protecting_window(
     registry: Option<&Registry>,
     arena: CheckpointArena,
     idx: usize,
 ) -> Option<(u64, u64, u64)> {
-    let registry = registry?;
-    if idx >= arena_lens(registry.front(), arena) {
-        return None;
-    }
-    let first = registry
-        .oldest_held_with_lens_above(arena, idx)
-        .expect("a position below the live front is protected by some held checkpoint");
-    let last = registry
-        .newest_held_seq()
-        .expect("a position below the live front implies at least one held checkpoint");
-    Some((first, last, registry.next_seq()))
+    registry?.protection_at(arena, idx)
 }
 
 /// Whether a block the running plan just marked dying at `idx` may be

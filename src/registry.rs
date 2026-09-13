@@ -289,6 +289,12 @@ impl Registry {
     /// member is the answer. Cost is proportional to how many held
     /// checkpoints already have a saved length at or below `idx`: O(1) when
     /// the oldest one already exceeds it, O(H) when none does.
+    ///
+    /// Exercised directly by the schedule model in the test suite;
+    /// production code composes the same records through
+    /// [`protection_at`](Self::protection_at) instead, which answers under
+    /// one lock rather than two.
+    #[cfg(test)]
     pub fn oldest_held_with_lens_above(&self, arena: CheckpointArena, idx: usize) -> Option<u64> {
         self.locked(|slots| {
             let mut cursor = slots.head;
@@ -303,8 +309,44 @@ impl Registry {
         })
     }
 
+    /// Whether a position `idx` in `arena` is currently protected by some
+    /// held, undiscarded checkpoint, computed under one lock acquisition:
+    /// `None` when the newest held checkpoint's saved length in `arena` —
+    /// read here from the same locked records as the rest of the answer,
+    /// never from the lock-free front — does not reach `idx` ("not
+    /// protected", a legal answer, not a violated invariant), otherwise the
+    /// sequence numbers of the oldest and newest held checkpoint whose saved
+    /// length in `arena` exceeds `idx`, together with the registry's next
+    /// sequence number.
+    ///
+    /// Every value in the result reflects one consistent snapshot of the
+    /// held set: a release on another thread either happens entirely before
+    /// or entirely after this call observes it, never halfway through. O(H)
+    /// in the worst case, walking from the oldest held record to the first
+    /// one whose saved length reaches `idx`.
+    pub fn protection_at(&self, arena: CheckpointArena, idx: usize) -> Option<(u64, u64, u64)> {
+        self.locked(|slots| {
+            if idx >= arena_lens(slots.tail_lens(), arena) {
+                return None;
+            }
+            let mut cursor = slots.head;
+            loop {
+                let record = &slots.records[cursor];
+                if arena_lens(record.lens, arena) > idx {
+                    let last = slots.records[slots.tail].seq;
+                    break Some((record.seq, last, slots.next_seq));
+                }
+                cursor = record.next;
+            }
+        })
+    }
+
     /// Sequence number of the newest held, undiscarded checkpoint, or
     /// `None` when none is held. O(1).
+    ///
+    /// Exercised directly by the schedule model in the test suite; see
+    /// [`protection_at`](Self::protection_at) for the production path.
+    #[cfg(test)]
     pub fn newest_held_seq(&self) -> Option<u64> {
         self.locked(|slots| (slots.tail != NONE).then(|| slots.records[slots.tail].seq))
     }
