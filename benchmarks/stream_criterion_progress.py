@@ -62,13 +62,16 @@ def stream_progress(
     source: TextIO,
     destination: TextIO,
     workloads: list[tuple[str, str]],
-    previous: str,
-    current: str,
+    versions: list[str],
     phase: str,
 ) -> None:
-    if not previous or not current or previous == current:
-        raise SystemExit("previous and current versions must be distinct and non-empty")
-    versions = (previous, current)
+    if (
+        len(versions) < 2
+        or any(not version for version in versions)
+        or len(versions) != len(set(versions))
+    ):
+        raise SystemExit("versions must be distinct and non-empty")
+    first_version = versions[0]
     expected = {
         f"{group}/{version}/{parameter}": (group, parameter, version)
         for group, parameter in workloads
@@ -98,7 +101,7 @@ def stream_progress(
                 )
             started_versions.add(started_label)
             group, parameter, version = workload
-            if version != previous:
+            if version != first_version:
                 continue
             key = (group, parameter)
             if key in started_workloads:
@@ -169,8 +172,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--manifest-header", required=True)
-    parser.add_argument("--previous", required=True)
-    parser.add_argument("--current", required=True)
+    parser.add_argument("--version", required=True, action="append")
     parser.add_argument("--phase", required=True, type=parse_phase)
     args = parser.parse_args()
 
@@ -179,8 +181,7 @@ def main() -> int:
         sys.stdin,
         sys.stdout,
         workloads,
-        args.previous,
-        args.current,
+        args.version,
         args.phase,
     )
     return 0

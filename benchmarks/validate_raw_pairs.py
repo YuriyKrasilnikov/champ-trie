@@ -15,6 +15,7 @@ COLUMNS = (
     "group",
     "parameter",
     "repetition",
+    "baseline",
     "order",
     "position",
     "version",
@@ -34,16 +35,21 @@ def main() -> int:
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--manifest-header", required=True)
     parser.add_argument("--schema", required=True)
-    parser.add_argument("--baseline", required=True)
+    parser.add_argument("--baseline", required=True, action="append")
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--repetitions", required=True, type=int)
     args = parser.parse_args()
 
     if args.repetitions <= 0:
         fail("repetitions must be positive")
-    if not args.baseline or not args.candidate or args.baseline == args.candidate:
+    baselines: list[str] = args.baseline
+    if (
+        not args.candidate
+        or any(not baseline for baseline in baselines)
+        or len(baselines) != len(set(baselines))
+        or args.candidate in baselines
+    ):
         fail("baseline and candidate identities must be distinct and non-empty")
-    versions_under_test = (args.baseline, args.candidate)
     workloads = read_workload_manifest(args.manifest, args.manifest_header)
     lines = args.raw_pairs.read_text(encoding="utf-8").splitlines()
     if len(lines) < 2 or lines[0] != args.schema:
@@ -51,7 +57,7 @@ def main() -> int:
     if tuple(lines[1].split("\t")) != COLUMNS:
         fail("invalid raw-pair column header")
 
-    pairs: dict[tuple[str, str, int], dict[str, tuple[int, str, int]]] = {}
+    pairs: dict[tuple[str, str, str, int], dict[str, tuple[int, str, int]]] = {}
     for line_number, line in enumerate(lines[2:], 3):
         fields = line.split("\t")
         if len(fields) != len(COLUMNS):
@@ -61,6 +67,7 @@ def main() -> int:
             group,
             parameter,
             repetition_text,
+            baseline,
             order,
             position_text,
             version,
@@ -70,6 +77,8 @@ def main() -> int:
         workload = (group, parameter)
         if workload not in workloads:
             fail(f"unexpected raw-pair workload at line {line_number}: {group}/{parameter}")
+        if baseline not in baselines:
+            fail(f"unexpected raw-pair baseline at line {line_number}: {baseline}")
         try:
             repetition = int(repetition_text)
             position = int(position_text)
@@ -80,11 +89,11 @@ def main() -> int:
             fail(f"raw-pair repetition out of range at line {line_number}")
         if position not in (0, 1) or elapsed <= 0:
             fail(f"invalid position or elapsed value at line {line_number}")
-        if version not in versions_under_test:
+        if version not in (baseline, args.candidate):
             fail(f"unexpected raw-pair version at line {line_number}: {version}")
         if WITNESS.fullmatch(witness) is None:
             fail(f"malformed raw-pair witness at line {line_number}")
-        expected_pair_id = f"{group}:{parameter}:{repetition}"
+        expected_pair_id = f"{group}:{parameter}:{baseline}:{repetition}"
         if pair_id != expected_pair_id:
             fail(f"raw-pair identity mismatch at line {line_number}")
         expected_order = (
@@ -92,33 +101,37 @@ def main() -> int:
         )
         if order != expected_order:
             fail(f"raw-pair order mismatch at line {line_number}")
-        versions = pairs.setdefault((group, parameter, repetition), {})
+        key = (group, parameter, baseline, repetition)
+        versions = pairs.setdefault(key, {})
         if version in versions:
             fail(f"duplicate raw-pair observation at line {line_number}: {pair_id}/{version}")
         versions[version] = (position, witness, elapsed)
 
     expected_pairs = {
-        (group, parameter, repetition)
+        (group, parameter, baseline, repetition)
         for group, parameter in workloads
+        for baseline in baselines
         for repetition in range(args.repetitions)
     }
-    missing = sorted(expected_pairs - set(pairs), key=lambda item: (*sort_key(item[:2]), item[2]))
+    sort_pair = lambda item: (*sort_key(item[:2]), item[2], item[3])  # noqa: E731
+    missing = sorted(expected_pairs - set(pairs), key=sort_pair)
     if missing:
         fail(
             "missing raw pairs: "
             + ", ".join(
-                f"{group}/{parameter}/{repetition}"
-                for group, parameter, repetition in missing
+                f"{group}/{parameter}/{baseline}/{repetition}"
+                for group, parameter, baseline, repetition in missing
             )
         )
 
-    for key in sorted(expected_pairs, key=lambda item: (*sort_key(item[:2]), item[2])):
+    for key in sorted(expected_pairs, key=sort_pair):
+        group, parameter, baseline, repetition = key
         versions = pairs[key]
-        if set(versions) != set(versions_under_test):
+        if set(versions) != {baseline, args.candidate}:
             fail(f"incomplete raw pair: {key}: {sorted(versions)}")
-        baseline_position, baseline_witness, _ = versions[args.baseline]
+        baseline_position, baseline_witness, _ = versions[baseline]
         candidate_position, candidate_witness, _ = versions[args.candidate]
-        expected_baseline_position = 0 if key[2] % 2 == 0 else 1
+        expected_baseline_position = 0 if repetition % 2 == 0 else 1
         if (
             baseline_position != expected_baseline_position
             or candidate_position == baseline_position
@@ -136,6 +149,7 @@ def main() -> int:
 
     print("raw_pair_validation_status=valid")
     print(f"raw_pair_workloads={len(workloads)}")
+    print(f"raw_pair_baselines={len(baselines)}")
     print(f"raw_pair_pairs={len(expected_pairs)}")
     print(f"raw_pair_observations={expected_rows}")
     return 0

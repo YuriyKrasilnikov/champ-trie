@@ -67,28 +67,28 @@ class RendererContractTests(unittest.TestCase):
         )
 
     def run_renderer(
-        self, previous: str = "v0.2.0", current: str = "v0.3.0"
+        self,
+        previous: str = "v0.2.0",
+        current: str = "v0.3.0",
+        other_versions: tuple[str, ...] = (),
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
-                sys.executable,
-                str(RENDERER),
-                str(self.criterion),
-                "--manifest",
-                str(self.manifest),
-                "--manifest-header",
-                "champ-trie-release-workloads-v1",
-                "--previous",
-                previous,
-                "--current",
-                current,
-                "--output",
-                str(self.output),
-            ],
-            check=False,
-            text=True,
-            capture_output=True,
-        )
+        command = [
+            sys.executable,
+            str(RENDERER),
+            str(self.criterion),
+            "--manifest",
+            str(self.manifest),
+            "--manifest-header",
+            "champ-trie-release-workloads-v1",
+            "--previous",
+            previous,
+            "--current",
+            current,
+        ]
+        for other_version in other_versions:
+            command += ["--other-version", other_version]
+        command += ["--output", str(self.output)]
+        return subprocess.run(command, check=False, text=True, capture_output=True)
 
     def test_complete_matrix_is_diagnostic_not_paired(self) -> None:
         self.write_manifest(("release/construction", "64"))
@@ -163,6 +163,36 @@ class RendererContractTests(unittest.TestCase):
         result = self.run_renderer()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unexpected release version", result.stderr)
+
+    def test_other_version_sample_is_tolerated_and_excluded(self) -> None:
+        self.write_manifest(("release/construction", "64"))
+        self.write_sample("previous", "release/construction", "64", "v0.3.0", 100.0)
+        self.write_sample("current", "release/construction", "64", "candidate", 80.0)
+        self.write_sample("extra", "release/construction", "64", "v0.2.0", 40.0)
+        result = self.run_renderer(
+            previous="v0.3.0", current="candidate", other_versions=("v0.2.0",)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self.output.read_text(encoding="utf-8")
+        self.assertIn("release/construction", report)
+        self.assertIn("0.800", report)
+
+    def test_unlisted_third_version_is_still_rejected(self) -> None:
+        self.write_manifest(("release/construction", "64"))
+        self.write_sample("previous", "release/construction", "64", "v0.3.0", 100.0)
+        self.write_sample("current", "release/construction", "64", "candidate", 80.0)
+        self.write_sample("extra", "release/construction", "64", "v0.2.0", 40.0)
+        result = self.run_renderer(previous="v0.3.0", current="candidate")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected release version", result.stderr)
+
+    def test_other_version_overlapping_the_pair_is_rejected(self) -> None:
+        self.write_manifest(("release/construction", "64"))
+        result = self.run_renderer(
+            previous="v0.3.0", current="candidate", other_versions=("candidate",)
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("other-version must be distinct", result.stderr)
 
     def test_non_positive_estimate_is_rejected(self) -> None:
         self.write_manifest(("release/construction", "64"))

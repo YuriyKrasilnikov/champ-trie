@@ -124,11 +124,24 @@ def main() -> int:
     parser.add_argument("--manifest-header", required=True)
     parser.add_argument("--previous", required=True)
     parser.add_argument("--current", required=True)
+    parser.add_argument(
+        "--other-version",
+        action="append",
+        default=[],
+        help=(
+            "a further participant present in criterion_root that this table "
+            "does not diff, so its samples are recognized instead of rejected"
+        ),
+    )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
 
     if not args.previous or not args.current or args.previous == args.current:
         raise SystemExit("previous and current versions must be distinct and non-empty")
+    other_versions: set[str] = set(args.other_version)
+    if other_versions & {args.previous, args.current}:
+        raise SystemExit("other-version must be distinct from previous and current")
+    valid_versions = {args.previous, args.current, *other_versions}
     expected = read_workload_manifest(args.manifest, args.manifest_header)
     observed: dict[tuple[str, str], dict[str, Sample]] = {}
     for sample in read_samples(args.criterion_root):
@@ -138,11 +151,13 @@ def main() -> int:
                 "unexpected release workload: "
                 f"{sample.group}/{sample.parameter}/{sample.function}: {sample.source}"
             )
-        if sample.function not in {args.previous, args.current}:
+        if sample.function not in valid_versions:
             raise SystemExit(
                 "unexpected release version: "
                 f"{sample.group}/{sample.parameter}/{sample.function}: {sample.source}"
             )
+        if sample.function not in {args.previous, args.current}:
+            continue
         versions = observed.setdefault(key, {})
         if sample.function in versions:
             previous_source = versions[sample.function].source

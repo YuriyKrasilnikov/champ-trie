@@ -17,8 +17,7 @@ class CriterionProgressTests(unittest.TestCase):
         self,
         manifest_rows: list[str],
         criterion_lines: list[str],
-        previous: str = "v0.2.0",
-        current: str = "v0.3.0",
+        versions: tuple[str, ...] = ("v0.2.0", "v0.3.0"),
     ) -> subprocess.CompletedProcess[str]:
         (REPOSITORY / "target").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=REPOSITORY / "target") as scratch:
@@ -29,21 +28,19 @@ class CriterionProgressTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
+            command = [
+                sys.executable,
+                str(STREAMER),
+                "--manifest",
+                str(manifest),
+                "--manifest-header",
+                "champ-trie-release-workloads-v1",
+            ]
+            for version in versions:
+                command += ["--version", version]
+            command += ["--phase", "2/6"]
             return subprocess.run(
-                [
-                    sys.executable,
-                    str(STREAMER),
-                    "--manifest",
-                    str(manifest),
-                    "--manifest-header",
-                    "champ-trie-release-workloads-v1",
-                    "--previous",
-                    previous,
-                    "--current",
-                    current,
-                    "--phase",
-                    "2/6",
-                ],
+                command,
                 input="\n".join(criterion_lines) + "\n",
                 check=False,
                 text=True,
@@ -75,6 +72,31 @@ class CriterionProgressTests(unittest.TestCase):
         self.assertIn(
             "phase=2/6 workload=2/2 repetition=- "
             "name=release/lookup_present/1024 status=complete",
+            result.stdout,
+        )
+
+    def test_three_participant_stream_is_counted(self) -> None:
+        result = self.run_streamer(
+            ["release/construction\t64"],
+            [
+                "Benchmarking release/construction/candidate/64: Warming up for 3.0 s",
+                "release/construction/candidate/64",
+                "Benchmarking release/construction/v0.2.0/64: Warming up for 3.0 s",
+                "release/construction/v0.2.0/64",
+                "Benchmarking release/construction/v0.3.0/64: Warming up for 3.0 s",
+                "release/construction/v0.3.0/64",
+            ],
+            versions=("candidate", "v0.2.0", "v0.3.0"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "phase=2/6 workload=1/1 repetition=- name=release/construction/64 "
+            "status=running",
+            result.stdout,
+        )
+        self.assertIn(
+            "phase=2/6 workload=1/1 repetition=- name=release/construction/64 "
+            "status=complete",
             result.stdout,
         )
 
@@ -123,8 +145,16 @@ class CriterionProgressTests(unittest.TestCase):
         result = self.run_streamer(
             ["release/construction\t64"],
             [],
-            previous="v0.3.0",
-            current="v0.3.0",
+            versions=("v0.3.0", "v0.3.0"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("versions must be distinct", result.stderr)
+
+    def test_single_version_is_rejected(self) -> None:
+        result = self.run_streamer(
+            ["release/construction\t64"],
+            [],
+            versions=("v0.3.0",),
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("versions must be distinct", result.stderr)
