@@ -235,6 +235,19 @@ impl<K, V> ChampArena<K, V> {
             registry,
             budget,
         );
+        // Every claim this operation's plan took from a persistent free list
+        // or dead deque is now published: settle it into the reuse journal
+        // so a rollback to a checkpoint created before this moment can undo
+        // it, the same as an ordinary death recorded by `settle_dying`.
+        for claim in self.claimed_nodes.drain(..) {
+            self.reuse_nodes.settle_claim(claim, registry, budget);
+        }
+        for claim in self.claimed_entries.drain(..) {
+            self.reuse_entries.settle_claim(claim, registry, budget);
+        }
+        for claim in self.claimed_children.drain(..) {
+            self.reuse_children.settle_claim(claim, registry, budget);
+        }
         // Every within-plan reuse this operation made is now published:
         // reading it is ordinary, no longer a within-plan hazard.
         #[cfg(test)]

@@ -27,7 +27,7 @@ use crate::registry::Registry;
 use crate::store::StoreCheckpoint;
 
 use plan::SlotBits;
-use reuse::ReuseState;
+use reuse::{Claim, ReuseState};
 
 mod champ_store;
 mod dying;
@@ -42,6 +42,14 @@ type NodePatch<K, V> = (Idx<Node<K, V>>, Node<K, V>);
 type ChildPatch<K, V> = (Idx<Idx<Node<K, V>>>, Idx<Node<K, V>>);
 /// Blocks a running plan has marked dying, grouped by width.
 type DyingBlocks<T> = BTreeMap<usize, Vec<Block<T>>>;
+/// A node handle a running plan has claimed from the persistent reuse state.
+type NodeClaim<K, V> = Claim<Idx<Node<K, V>>>;
+/// An entry-block handle a running plan has claimed from the persistent
+/// reuse state.
+type EntryClaim<K, V> = Claim<Block<Entry<K, V>>>;
+/// A child-block handle a running plan has claimed from the persistent
+/// reuse state.
+type ChildClaim<K, V> = Claim<Block<Idx<Node<K, V>>>>;
 
 /// Storage backend using three [`Arena`]s.
 pub struct ChampArena<K, V> {
@@ -118,6 +126,17 @@ pub struct ChampArena<K, V> {
     reuse_entries: ReuseState<Block<Entry<K, V>>>,
     /// Child blocks available for reuse below the front.
     reuse_children: ReuseState<Block<Idx<Node<K, V>>>>,
+    /// Node handles the running operation's plan has claimed from
+    /// `reuse_nodes`, on loan until the operation commits, settling each
+    /// claim into the persistent reuse journal, or discards, returning every
+    /// one to exactly where it came from.
+    claimed_nodes: Vec<NodeClaim<K, V>>,
+    /// Entry-block handles the running operation's plan has claimed from
+    /// `reuse_entries`, the same role as `claimed_nodes`.
+    claimed_entries: Vec<EntryClaim<K, V>>,
+    /// Child-block handles the running operation's plan has claimed from
+    /// `reuse_children`, the same role as `claimed_nodes`.
+    claimed_children: Vec<ChildClaim<K, V>>,
     /// Reused scratch buffer for [`alloc_entries`](crate::store::ChampStore::alloc_entries):
     /// the caller's iterator is collected here first so its length is known
     /// before choosing a reused block or a fresh one, then drained straight
@@ -225,6 +244,9 @@ impl<K, V> ChampArena<K, V> {
             reuse_nodes: ReuseState::new(),
             reuse_entries: ReuseState::new(),
             reuse_children: ReuseState::new(),
+            claimed_nodes: Vec::new(),
+            claimed_entries: Vec::new(),
+            claimed_children: Vec::new(),
             entry_alloc_scratch: Vec::new(),
             child_alloc_scratch: Vec::new(),
             merge_scratch: None,

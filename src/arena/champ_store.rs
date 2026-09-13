@@ -66,8 +66,9 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             return idx;
         }
         let registry = self.registry.get().map(|registry| &**registry);
-        let budget = self.policy.dead_tracking_bytes;
-        if let Some(idx) = self.reuse_nodes.try_reuse(1, &self.nodes, registry, budget) {
+        if let Some(claim) = self.reuse_nodes.try_reuse(1, &self.nodes, registry) {
+            let idx = claim.handle();
+            self.claimed_nodes.push(claim);
             self.node_patches.push((idx, node));
             return idx;
         }
@@ -99,13 +100,14 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             return self.entries.alloc_block(self.entry_alloc_scratch.drain(..));
         }
         self.tracer.alloc_entry_block();
-        let block = self.take_plan_dying_entries(len).or_else(|| {
+        let claimed = self.take_plan_dying_entries(len).or_else(|| {
             let registry = self.registry.get().map(|registry| &**registry);
-            let budget = self.policy.dead_tracking_bytes;
-            self.reuse_entries
-                .try_reuse(len, &self.entries, registry, budget)
+            let claim = self.reuse_entries.try_reuse(len, &self.entries, registry)?;
+            let block = claim.handle();
+            self.claimed_entries.push(claim);
+            Some(block)
         });
-        if let Some(block) = block {
+        if let Some(block) = claimed {
             for (offset, entry) in self.entry_alloc_scratch.drain(..).enumerate() {
                 let target = block
                     .get(offset)
@@ -148,13 +150,16 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
                 .alloc_block(self.child_alloc_scratch.drain(..));
         }
         self.tracer.alloc_child_block();
-        let block = self.take_plan_dying_children(len).or_else(|| {
+        let claimed = self.take_plan_dying_children(len).or_else(|| {
             let registry = self.registry.get().map(|registry| &**registry);
-            let budget = self.policy.dead_tracking_bytes;
-            self.reuse_children
-                .try_reuse(len, &self.children, registry, budget)
+            let claim = self
+                .reuse_children
+                .try_reuse(len, &self.children, registry)?;
+            let block = claim.handle();
+            self.claimed_children.push(claim);
+            Some(block)
         });
-        if let Some(block) = block {
+        if let Some(block) = claimed {
             for (offset, child) in self.child_alloc_scratch.drain(..).enumerate() {
                 let target = block
                     .get(offset)
@@ -281,6 +286,20 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.dying_nodes.clear();
         self.dying_entries.clear();
         self.dying_children.clear();
+        // Every claim this plan took from a persistent free list or dead
+        // deque goes back to exactly where it came from: the map and the
+        // reuse journal never saw it, so undoing it here, rather than
+        // through `rollback`'s arena truncation, is the only way it is
+        // undone at all.
+        for claim in self.claimed_nodes.drain(..) {
+            self.reuse_nodes.restore_claim(claim);
+        }
+        for claim in self.claimed_entries.drain(..) {
+            self.reuse_entries.restore_claim(claim);
+        }
+        for claim in self.claimed_children.drain(..) {
+            self.reuse_children.restore_claim(claim);
+        }
         // A panicking iterator can leave `alloc_entries`/`alloc_children`'s
         // own scratch buffers holding whatever they collected before the
         // panic, even though neither arena was ever touched; dropping that

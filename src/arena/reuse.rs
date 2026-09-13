@@ -107,6 +107,30 @@ struct DeadBlock<H> {
     death_seq: Seq,
 }
 
+/// A handle [`try_reuse`](ReuseState::try_reuse) removed from the free list
+/// or the dead deque, on loan to the plan that claimed it until that plan
+/// either commits, settling the claim into the persistent reuse journal with
+/// [`ReuseState::settle_claim`], or discards, returning the handle to
+/// exactly where it came from with [`ReuseState::restore_claim`]. Neither
+/// the free list, the dead deque, nor the journal reflects a claim in
+/// between: an operation that never reaches either call leaves this state
+/// exactly as it read it.
+#[derive(Clone, Copy)]
+pub(super) struct Claim<H> {
+    handle: H,
+    /// `None` when claimed from the free list, having died with no held
+    /// checkpoint reaching its position; `Some` with the window that
+    /// protected it at its original death when claimed from the dead deque.
+    window: Option<DeathWindow>,
+}
+
+impl<H: Handle> Claim<H> {
+    /// The claimed handle, for the caller's own plan to write into.
+    pub(super) const fn handle(&self) -> H {
+        self.handle
+    }
+}
+
 /// One handle this state already handed back to an allocation, in the order
 /// the reuse happened.
 struct ReuseRecord<H> {
@@ -207,21 +231,23 @@ impl<H: Handle> ReuseState<H> {
     /// against `registry` — one no longer protected becomes free and, if its
     /// width matches, is returned directly instead of round-tripping through
     /// the free list; one still protected is rotated to the back for a later
-    /// attempt. A handle this call returns is journaled, within `budget`, so
-    /// a later rollback can undo the reuse. Returns `None` when neither
-    /// source has a usable candidate, leaving the caller to allocate fresh.
+    /// attempt. The returned [`Claim`] is on loan: neither the free list, the
+    /// dead deque, nor the reuse journal changes again until the caller
+    /// settles or restores it. Returns `None` when neither source has a
+    /// usable candidate, leaving the caller to allocate fresh.
     pub(super) fn try_reuse(
         &mut self,
         width: usize,
         arena: &Arena<H::Item>,
         registry: Option<&Registry>,
-        budget: usize,
-    ) -> Option<H> {
+    ) -> Option<Claim<H>> {
         if let Some(bucket) = self.free.get_mut(&width) {
             while let Some(handle) = bucket.pop() {
                 if arena.is_valid(handle.probe()) {
-                    self.record_reuse(handle, registry, None, budget);
-                    return Some(handle);
+                    return Some(Claim {
+                        handle,
+                        window: None,
+                    });
                 }
             }
         }
@@ -242,13 +268,47 @@ impl<H: Handle> ReuseState<H> {
             }
             if found.is_none() && candidate.handle.width() == width {
                 let window = (candidate.first, candidate.last, candidate.death_seq);
-                self.record_reuse(candidate.handle, registry, Some(window), budget);
-                found = Some(candidate.handle);
+                found = Some(Claim {
+                    handle: candidate.handle,
+                    window: Some(window),
+                });
             } else {
                 self.push_free(candidate.handle);
             }
         }
         found
+    }
+
+    /// Settles a claim [`try_reuse`] handed out once the plan that claimed it
+    /// has published: the reuse is journaled, within `budget`, exactly as
+    /// [`record_reuse`](Self::record_reuse) always journaled it before a
+    /// claim was on loan, so a later rollback to a checkpoint created before
+    /// this moment can undo it.
+    pub(super) fn settle_claim(
+        &mut self,
+        claim: Claim<H>,
+        registry: Option<&Registry>,
+        budget: usize,
+    ) {
+        self.record_reuse(claim.handle, registry, claim.window, budget);
+    }
+
+    /// Returns a claim [`try_reuse`] handed out to exactly the structure it
+    /// came from, unclaimed: the free list when it carried no window, the
+    /// dead deque with its original window otherwise. Used when the plan
+    /// that claimed it discards instead of committing, so an operation that
+    /// claims a candidate and then fails leaves this state exactly as if the
+    /// claim had never happened.
+    pub(super) fn restore_claim(&mut self, claim: Claim<H>) {
+        match claim.window {
+            None => self.push_free(claim.handle),
+            Some((first, last, death_seq)) => self.dead.push_back(DeadBlock {
+                handle: claim.handle,
+                first,
+                last,
+                death_seq,
+            }),
+        }
     }
 
     /// Journals a completed reuse of `handle`, so a rollback to a checkpoint
