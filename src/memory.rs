@@ -189,9 +189,11 @@ pub struct MemoryReport {
     /// the memory policy governs and the per-arena distinctness bitmaps it
     /// does not; see [`ScratchCounts`].
     pub scratch: ScratchCounts,
-    /// Bytes each arena's own dead-block and reuse bookkeeping occupies —
-    /// the dead deque, the free lists and the reuse journal — capped
-    /// independently per arena by `MemoryPolicy::dead_tracking_bytes`.
+    /// Logical bookkeeping payload each arena's own dead-block and reuse
+    /// tracking holds — the dead deque, the free lists and the reuse
+    /// journal, each entry counted at its own in-memory size — capped
+    /// independently per arena by `MemoryPolicy::dead_tracking_bytes`. Not
+    /// the containers' own reserved capacity, which can exceed this.
     pub dead_tracking_bytes: ArenaCounts,
 }
 
@@ -217,7 +219,9 @@ impl MemoryReport {
     }
 
     /// Bytes reserved by the arenas' and the scratch buffers' backing
-    /// storage, plus the dead-block and reuse bookkeeping bytes.
+    /// storage, plus `dead_tracking_bytes`'s logical bookkeeping payload —
+    /// not that payload's own containers' reserved capacity, which this
+    /// total does not otherwise account for.
     #[must_use]
     pub const fn capacity_bytes(self) -> usize {
         self.capacity.bytes(self.slot_bytes)

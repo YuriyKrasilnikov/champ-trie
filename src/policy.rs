@@ -23,10 +23,14 @@ pub struct MemoryPolicy {
     pub retained_scratch_bytes: usize,
     /// Ceiling, in bytes, on each arena's own dead-block and reuse
     /// bookkeeping — the dead deque, the free lists and the reuse journal —
-    /// applied independently to the nodes, entries and children arenas.
-    /// Recording a protected death or a reuse past this bound is skipped:
-    /// the block stays allocated but untracked, exactly as it would with no
-    /// bookkeeping at all, which only ever costs memory, never correctness.
+    /// applied independently to the nodes, entries and children arenas. This
+    /// bounds the logical payload of the entries those three hold, not
+    /// their containers' own reserved capacity, which can exceed it. Adding
+    /// a dead block, a free block, or a completed reuse past this bound is
+    /// skipped: the block stays allocated but untracked, exactly as it
+    /// would with no bookkeeping at all, which only ever costs memory,
+    /// never correctness. Lowering this value trims every arena's existing
+    /// bookkeeping down to the new ceiling at once.
     pub dead_tracking_bytes: usize,
 }
 

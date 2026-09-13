@@ -280,7 +280,7 @@ their structural canonicality is modulo collision-entry permutation.
 | `rollback` | O(q + k + log H) | q = checkpoints the rollback discards, k = items truncated, one ordered-set split removes the discarded checkpoints' sequence numbers at once; validation and registry work do not otherwise depend on how many checkpoints were ever taken |
 | `validate_checkpoint` | O(1) | checks the three saved arena cursors and the registry record, mutates nothing |
 | `try_rollback` | O(q + k + log H) | validated rollback; a rejected checkpoint is returned as an error |
-| `memory_report` | O(n) | walks the live trie; allocated and capacity counts are O(1) |
+| `memory_report` | O(n + T) | walks the live trie; allocated and capacity counts are O(1); T = tracked dead and free handles, each validated against its arena |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
 
