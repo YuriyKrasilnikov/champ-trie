@@ -9,6 +9,7 @@
 //! patches, full node patches, child pointers — recording which kind
 //! produced each write in [`CommandKind`] for the test suite alone.
 
+use std::collections::VecDeque;
 use std::mem;
 
 use safe_bump::Idx;
@@ -162,7 +163,7 @@ impl<K, V> ChampArena<K, V> {
 
     /// Capacity and per-item byte size of the plan's four typed buffers,
     /// the entry buffer and the distinctness scratch.
-    pub(crate) const fn scratch_counts(&self) -> ScratchCounts {
+    pub(crate) fn scratch_counts(&self) -> ScratchCounts {
         ScratchCounts {
             entry_buffer: BufferCounts {
                 capacity: self.entry_buffer.capacity(),
@@ -200,7 +201,7 @@ impl<K, V> ChampArena<K, V> {
             self.fingerprint_patches = Vec::new();
             self.node_patches = Vec::new();
             self.child_patches = Vec::new();
-            self.entry_buffer = Vec::new();
+            self.entry_buffer = VecDeque::new();
             self.distinct_scratch = Vec::new();
         }
     }

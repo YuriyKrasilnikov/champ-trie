@@ -12,7 +12,7 @@
 //! the storage half written, so the window stays open and every later
 //! operation on this storage is refused.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use safe_bump::{Arena, Block, Idx};
@@ -73,14 +73,23 @@ pub struct ChampArena<K, V> {
     /// checked directly, without this buffer (see `check_plan`). Capacity is
     /// bounded by the plan length and never shrunk.
     distinct_scratch: Vec<usize>,
-    /// The entry buffer, in two segments: entries an earlier commit
-    /// displaced and [`drop_displaced`](Self::drop_displaced) has not yet
-    /// reached, followed by one entry per `entry_targets` slot for the
-    /// running operation. Before its commit, that second segment holds the
-    /// entries the operation will place; the commit swaps each into its
-    /// target slot, turning the same segment into the entries that slot
-    /// held before, awaiting their own drop.
-    entry_buffer: Vec<Entry<K, V>>,
+    /// The entry buffer, front to back: entries an earlier commit displaced
+    /// that [`drop_displaced`](Self::drop_displaced) has not yet reached;
+    /// the running operation's own adopted batch, the entries still waiting
+    /// to be read and taken as a merge decides where each belongs, if any;
+    /// then one entry per `entry_targets` slot for the running operation.
+    /// Before its commit, that last segment holds the entries the operation
+    /// will place; the commit swaps each into its target slot, turning the
+    /// same segment into the entries that slot held before, awaiting their
+    /// own drop. Consuming an adopted entry removes it, so the buffer never
+    /// holds an adopted batch and its planned writes at their full combined
+    /// size at once.
+    entry_buffer: VecDeque<Entry<K, V>>,
+    /// Length of `entry_buffer` when the running operation began:
+    /// [`discard_plan`](crate::store::ChampStore::discard_plan) truncates
+    /// back to this, dropping both the operation's own unconsumed adopted
+    /// entries, if any, and its planned writes.
+    entry_buffer_floor: usize,
     /// Node records the running operation's plan has found unreachable,
     /// pending the arenas' dead lists at commit; also the source of a later
     /// allocation's own within-plan reuse (LIFO, by `Vec::pop`), since every
@@ -177,7 +186,8 @@ impl<K, V> ChampArena<K, V> {
             node_patches: Vec::new(),
             child_patches: Vec::new(),
             distinct_scratch: Vec::new(),
-            entry_buffer: Vec::new(),
+            entry_buffer: VecDeque::new(),
+            entry_buffer_floor: 0,
             dying_nodes: Vec::new(),
             dying_entries: BTreeMap::new(),
             dying_children: BTreeMap::new(),
@@ -251,6 +261,7 @@ impl<K, V> ChampArena<K, V> {
                 && self.child_patches.is_empty(),
             "an operation left planned writes behind"
         );
+        self.entry_buffer_floor = self.entry_buffer.len();
         self.front = self
             .registry
             .get()
@@ -321,14 +332,14 @@ impl<K, V> ChampArena<K, V> {
     /// Drops the entries displaced by committed writes, one at a time. A
     /// destructor that panics leaves the rest in place for the next call.
     pub fn drop_displaced(&mut self) {
-        while let Some(entry) = self.entry_buffer.pop() {
+        while let Some(entry) = self.entry_buffer.pop_back() {
             drop(entry);
         }
     }
 
     /// Number of displaced entries not yet dropped.
     #[cfg(test)]
-    pub const fn displaced_len(&self) -> usize {
+    pub fn displaced_len(&self) -> usize {
         self.entry_buffer.len()
     }
 

@@ -24,7 +24,7 @@ impl<K, V> ChampMap<K, V> {
     }
 
     /// Returns the number of displaced entries not yet dropped.
-    pub(crate) const fn displaced_len(&self) -> usize {
+    pub(crate) fn displaced_len(&self) -> usize {
         self.store.displaced_len()
     }
 

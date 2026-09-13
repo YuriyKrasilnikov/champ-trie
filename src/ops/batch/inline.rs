@@ -9,6 +9,7 @@ use crate::node::{self, Entry};
 use crate::ops::tree_builder::{self, PreparedEntry};
 use crate::store::ChampStore;
 
+use super::scratch::Prepared;
 use super::{InnerParts, MergeAccumulator, MergeCtx, PendingInlineEntry, merge_node};
 
 /// Adds a non-empty batch bucket at a previously unoccupied fragment.
@@ -24,10 +25,7 @@ pub fn merge_empty_position<K, V, S>(
 {
     debug_assert!(count > 0);
     if count == 1 {
-        let entry = ctx
-            .iter
-            .next()
-            .expect("bucket count matches remaining entries");
+        let entry = ctx.prepared.next(store);
         merged.adhash_delta = merged.adhash_delta.wrapping_add(entry.contribution);
         merged.added += 1;
         merged.data_map = node::with_disjoint_bit(merged.data_map, bit);
@@ -37,9 +35,9 @@ pub fn merge_empty_position<K, V, S>(
     } else {
         store.tracer_mut().rebuild_subtree();
         let bucket: Vec<PreparedEntry<K, V>> = ctx
-            .iter
-            .by_ref()
-            .take(count)
+            .prepared
+            .take(store, count)
+            .into_iter()
             .map(PreparedEntry::from_entry)
             .collect();
         let child = tree_builder::build_prepared_node(
@@ -73,7 +71,7 @@ pub fn merge_inline_position<K, V, S>(
     let old_entry_idx = node::block_index(parts.data, pos);
     store.tracer_mut().read_entry();
     let old_contribution = store.get_entry(old_entry_idx).contribution;
-    let inline = merge_inline_bucket(store, old_entry_idx, &mut ctx.iter, count);
+    let inline = merge_inline_bucket(store, old_entry_idx, &mut ctx.prepared, count);
     merged.adhash_delta = merged.adhash_delta.wrapping_add(inline.adhash_delta);
     merged.added += inline.added;
 
@@ -144,7 +142,7 @@ struct InlineMerge<K, V> {
 fn merge_inline_bucket<K, V, S>(
     store: &mut S,
     old_entry_idx: Idx<Entry<K, V>>,
-    iter: &mut std::vec::IntoIter<Entry<K, V>>,
+    prepared: &mut Prepared,
     count: usize,
 ) -> InlineMerge<K, V>
 where
@@ -157,7 +155,7 @@ where
     let mut new_entries = Vec::new();
 
     for _ in 0..count {
-        let entry = iter.next().expect("bucket count matches remaining entries");
+        let entry = prepared.next(store);
         let route_hash_matches = store.get_entry(old_entry_idx).route_hash == entry.route_hash;
         let matches_old = route_hash_matches && {
             store.tracer_mut().compare_key();

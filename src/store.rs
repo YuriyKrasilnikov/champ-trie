@@ -92,9 +92,29 @@ pub trait ChampStore<K, V> {
     fn patch_entry(&mut self, idx: Idx<Entry<K, V>>, entry: Entry<K, V>)
     -> Result<(), Entry<K, V>>;
 
-    /// Reserves room for `entries` more planned entry writes, so preparing
-    /// them cannot reallocate the plan's entry buffers one growth step at a
-    /// time.
+    /// Adopts an already sorted and deduplicated batch of entries as the
+    /// running operation's own share of the entry buffer, without copying
+    /// them into a second buffer first. Returns the index of the first
+    /// adopted entry; the batch occupies the `entries.len()` indices from
+    /// there.
+    ///
+    /// A batch merge reads an adopted entry through
+    /// [`prepared_entry`](Self::prepared_entry) while it is still deciding
+    /// where the entry belongs, and takes ownership of it through
+    /// [`take_prepared_entry`](Self::take_prepared_entry) once decided.
+    fn adopt_entries(&mut self, entries: Vec<Entry<K, V>>) -> usize;
+
+    /// Returns a reference to the adopted entry at `index`.
+    fn prepared_entry(&self, index: usize) -> &Entry<K, V>;
+
+    /// Takes ownership of the adopted entry at `index`, removing it from the
+    /// buffer. Callers consume one adopted batch strictly from the front of
+    /// its own range, one index at a time.
+    fn take_prepared_entry(&mut self, index: usize) -> Entry<K, V>;
+
+    /// Reserves room for `entries` more planned entry writes in the target
+    /// list, so preparing them cannot reallocate its backing storage one
+    /// growth step at a time.
     fn reserve_plan(&mut self, entries: usize);
 
     /// Drops every planned write of an operation that will not commit.

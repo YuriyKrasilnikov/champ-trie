@@ -208,7 +208,8 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         let count = entries.len();
         self.store.reserve_plan(count);
         self.store.begin_operation();
-        let mut ctx = batch::MergeCtx::new(entries);
+        let base = self.store.adopt_entries(entries);
+        let mut ctx = batch::MergeCtx::new(base, count);
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
             batch::merge_node(store, old_root, &mut ctx, 0, count)
         });

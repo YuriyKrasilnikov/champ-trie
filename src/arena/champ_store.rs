@@ -1,5 +1,7 @@
 //! The `ChampStore` contract fulfilled by the arena-backed adapter.
 
+use std::collections::VecDeque;
+
 use safe_bump::{Block, Idx};
 
 use crate::node::{Entry, Node};
@@ -95,7 +97,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
                     .get(offset)
                     .expect("a reused block covers exactly `len` slots");
                 self.entry_targets.push(target);
-                self.entry_buffer.push(entry);
+                self.entry_buffer.push_back(entry);
             }
             return block;
         }
@@ -184,25 +186,49 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     ) -> Result<(), Entry<K, V>> {
         if idx.slot() >= self.front.entries {
             self.entry_targets.push(idx);
-            self.entry_buffer.push(entry);
+            self.entry_buffer.push_back(entry);
             Ok(())
         } else {
             Err(entry)
         }
     }
 
+    fn adopt_entries(&mut self, entries: Vec<Entry<K, V>>) -> usize {
+        let base = self.entry_buffer.len();
+        if base == 0 {
+            // No entry an earlier commit displaced is still waiting on
+            // `drop_displaced`: the buffer is empty, so it can become the
+            // adopted batch outright, in O(1), instead of copying the batch
+            // into it one entry at a time.
+            self.entry_buffer = VecDeque::from(entries);
+        } else {
+            self.entry_buffer.extend(entries);
+        }
+        base
+    }
+
+    fn prepared_entry(&self, index: usize) -> &Entry<K, V> {
+        &self.entry_buffer[index]
+    }
+
+    fn take_prepared_entry(&mut self, index: usize) -> Entry<K, V> {
+        self.entry_buffer
+            .remove(index)
+            .expect("a prepared entry exists at this index")
+    }
+
     fn reserve_plan(&mut self, entries: usize) {
         self.entry_targets.reserve(entries);
-        self.entry_buffer.reserve(entries);
     }
 
     fn discard_plan(&mut self) {
-        // The entry buffer's tail, one per `entry_targets` slot, holds this
-        // operation's own prepared entries; truncating to its length before
-        // that tail drops them and leaves any entry an earlier commit
-        // displaced, still waiting on `drop_displaced`, in place.
-        let kept = self.entry_buffer.len() - self.entry_targets.len();
-        self.entry_buffer.truncate(kept);
+        // Truncating back to the length the entry buffer had when the
+        // running operation began drops both its own planned writes and,
+        // for a batch merge interrupted before it consumed every adopted
+        // entry, the ones still waiting there — leaving any entry an
+        // earlier commit displaced, still waiting on `drop_displaced`, in
+        // place.
+        self.entry_buffer.truncate(self.entry_buffer_floor);
         self.entry_targets.clear();
         self.fingerprint_patches.clear();
         self.node_patches.clear();

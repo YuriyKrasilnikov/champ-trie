@@ -4,6 +4,7 @@ use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
 use crate::ops::tree_builder::BuildScratch;
+use crate::store::ChampStore;
 
 use super::PendingInlineEntry;
 
@@ -42,22 +43,68 @@ impl<K, V> MergeScratch<K, V> {
     }
 }
 
-/// One batch merge's shared, mutable state: the sorted, deduplicated entries
-/// not yet placed, the per-depth fragment scratch every visited node reuses,
-/// and the scratch a freshly built subtree's own construction reuses.
+/// Cursor over one batch's already sorted-and-deduplicated entries, held in
+/// the store's own entry buffer rather than a private copy: an absolute
+/// range into that buffer, consumed strictly from its front, one index at a
+/// time.
+pub(super) struct Prepared {
+    base: usize,
+    remaining: usize,
+}
+
+impl Prepared {
+    const fn new(base: usize, count: usize) -> Self {
+        Self {
+            base,
+            remaining: count,
+        }
+    }
+
+    /// Reads the entry `offset` positions ahead of the current front,
+    /// without consuming it.
+    pub(super) fn peek<'s, K, V, S: ChampStore<K, V>>(
+        &self,
+        store: &'s S,
+        offset: usize,
+    ) -> &'s Entry<K, V> {
+        debug_assert!(offset < self.remaining, "peek beyond the prepared range");
+        store.prepared_entry(self.base + offset)
+    }
+
+    /// Takes ownership of the entry at the current front.
+    pub(super) fn next<K, V, S: ChampStore<K, V>>(&mut self, store: &mut S) -> Entry<K, V> {
+        debug_assert!(self.remaining > 0, "take beyond the prepared range");
+        self.remaining -= 1;
+        store.take_prepared_entry(self.base)
+    }
+
+    /// Takes ownership of the next `count` entries, in order.
+    pub(super) fn take<K, V, S: ChampStore<K, V>>(
+        &mut self,
+        store: &mut S,
+        count: usize,
+    ) -> Vec<Entry<K, V>> {
+        (0..count).map(|_| self.next(store)).collect()
+    }
+}
+
+/// One batch merge's shared, mutable state: the cursor over the entries not
+/// yet placed, the per-depth fragment scratch every visited node reuses, and
+/// the scratch a freshly built subtree's own construction reuses.
 pub struct MergeCtx<K, V> {
-    pub(super) iter: std::vec::IntoIter<Entry<K, V>>,
+    pub(super) prepared: Prepared,
     scratch: MergeScratch<K, V>,
     build_scratch: BuildScratch<K, V>,
 }
 
 impl<K, V> MergeCtx<K, V> {
-    /// Starts a merge over entries already sorted by [`node::trie_order_key`]
-    /// and deduplicated by key.
+    /// Starts a merge over `count` entries already adopted into the store's
+    /// entry buffer at `base`, sorted by [`node::trie_order_key`] and
+    /// deduplicated by key.
     #[must_use]
-    pub fn new(entries: Vec<Entry<K, V>>) -> Self {
+    pub fn new(base: usize, count: usize) -> Self {
         Self {
-            iter: entries.into_iter(),
+            prepared: Prepared::new(base, count),
             scratch: MergeScratch::new(),
             build_scratch: BuildScratch::new(),
         }

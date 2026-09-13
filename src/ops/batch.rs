@@ -138,7 +138,7 @@ where
             entries: old_entries,
             adhash,
         } => {
-            let incoming: Vec<Entry<K, V>> = ctx.iter.by_ref().take(count).collect();
+            let incoming = ctx.prepared.take(store, count);
             merge_collision(store, node_idx, route_hash, old_entries, adhash, incoming)
         }
     }
@@ -176,7 +176,8 @@ where
     // sorted by fragment at this shift (a prefix of `trie_order_key`), so one
     // read-only scan finds every fragment the batch itself touches here.
     let mut touched = parts.data_map | parts.node_map;
-    for entry in &ctx.iter.as_slice()[..count] {
+    for offset in 0..count {
+        let entry = ctx.prepared.peek(store, offset);
         touched |= node::mask(node::fragment(entry.route_hash, shift));
     }
 
@@ -191,10 +192,12 @@ where
         // its leading run: a linear scan, bounded to what this node has not
         // yet accounted for, finds its length without touching a sibling
         // fragment's entries.
-        let bucket_count = ctx.iter.as_slice()[..remaining_count]
-            .iter()
-            .take_while(|entry| node::fragment(entry.route_hash, shift) == frag)
-            .count();
+        let mut bucket_count = 0;
+        while bucket_count < remaining_count
+            && node::fragment(ctx.prepared.peek(store, bucket_count).route_hash, shift) == frag
+        {
+            bucket_count += 1;
+        }
         remaining_count -= bucket_count;
         merge_fragment(store, parts, &mut merged, ctx, bucket_count, bit, shift);
     }
