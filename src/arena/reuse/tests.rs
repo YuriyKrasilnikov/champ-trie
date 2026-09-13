@@ -129,13 +129,15 @@ impl Rng {
     }
 }
 
-/// `empty_free_buckets` must equal the number of `free` keys mapped to an
-/// empty `Vec` after every mutation: a randomized schedule of deaths,
-/// claims, restores, settlements, discards and budget-driven trims checks
-/// the invariant after each of 40 000 steps, at five budgets (including one
-/// that forces `trim_to_budget` on almost every step) and widths 1..=48.
+/// Two of `ReuseState`'s running counters must stay exact after every
+/// mutation: `empty_free_buckets` equal to the number of `free` keys mapped
+/// to an empty `Vec`, and `tracking_bytes` equal to a full recount of the
+/// dead deque, the free lists and the reuse journal. A randomized schedule
+/// of deaths, claims, restores, settlements, discards and budget-driven
+/// trims checks both after each of 40 000 steps, at five budgets (including
+/// one that forces `trim_to_budget` on almost every step) and widths 1..=48.
 #[test]
-fn empty_free_bucket_counter_matches_the_free_list_after_every_step() {
+fn reuse_state_counters_match_a_recount_after_every_step() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut arena: Arena<u64> = Arena::new();
     let mut state: ReuseState<Block<u64>> = ReuseState::new();
@@ -194,6 +196,13 @@ fn empty_free_bucket_counter_matches_the_free_list_after_every_step() {
             "step {step}: counter {} but {truth} buckets are empty (free has {} keys)",
             state.empty_free_buckets,
             state.free.len()
+        );
+        assert_eq!(
+            state.tracking_bytes(),
+            state.recomputed_tracking_bytes(),
+            "step {step}: running total {} but recount is {}",
+            state.tracking_bytes(),
+            state.recomputed_tracking_bytes()
         );
     }
 }

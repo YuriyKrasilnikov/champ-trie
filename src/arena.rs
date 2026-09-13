@@ -475,7 +475,7 @@ impl<K, V> ChampArena<K, V> {
     /// counts — these are the fields' own stack sizes times how many
     /// entries each arena holds, capped independently by
     /// [`MemoryPolicy::dead_tracking_bytes`].
-    pub(crate) fn dead_tracking_bytes(&self) -> ArenaCounts {
+    pub(crate) const fn dead_tracking_bytes(&self) -> ArenaCounts {
         ArenaCounts {
             nodes: self.reuse_nodes.tracking_bytes(),
             entries: self.reuse_entries.tracking_bytes(),

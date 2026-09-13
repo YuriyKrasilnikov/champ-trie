@@ -49,6 +49,7 @@ impl<H: Handle> ReuseState<H> {
             reuse_seq: registry.next_seq(),
             window,
         });
+        self.tracked_bytes += size_of::<ReuseRecord<H>>();
     }
 
     /// Discards every journal entry no rollback could ever need again: one
@@ -71,6 +72,7 @@ impl<H: Handle> ReuseState<H> {
                 break;
             }
             self.reused.pop_front();
+            self.tracked_bytes -= size_of::<ReuseRecord<H>>();
         }
     }
 }

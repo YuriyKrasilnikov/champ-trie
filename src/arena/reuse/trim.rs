@@ -3,9 +3,12 @@
 //! rollback must undo, and trimming everything down to a newly lowered byte
 //! ceiling.
 
+use std::mem::size_of;
+
 use crate::registry::Seq;
 
-use super::{Handle, ReuseState};
+use super::journal::ReuseRecord;
+use super::{DeadBlock, Handle, ReuseState};
 
 impl<H: Handle> ReuseState<H> {
     /// Discards every dead entry whose death postdates `target_seq`: it
@@ -20,7 +23,10 @@ impl<H: Handle> ReuseState<H> {
     /// is not necessarily a suffix of the deque: this scans all of it
     /// rather than assuming one is.
     pub(in crate::arena) fn discard_deaths_after(&mut self, target_seq: Seq) {
+        let before = self.dead.len();
         self.dead.retain(|dead| dead.death_seq <= target_seq);
+        let discarded = before - self.dead.len();
+        self.tracked_bytes -= discarded * size_of::<DeadBlock<H>>();
     }
 
     /// Undoes every reuse this state journaled after `target_seq`: a
@@ -52,6 +58,7 @@ impl<H: Handle> ReuseState<H> {
                 break;
             }
             let record = self.reused.pop_back().expect("the peek above found one");
+            self.tracked_bytes -= size_of::<ReuseRecord<H>>();
             match record.window {
                 None => self.push_free(record.handle, budget),
                 Some(window @ (_, _, death_seq)) if death_seq <= target_seq => {
@@ -80,14 +87,20 @@ impl<H: Handle> ReuseState<H> {
     /// trimming always removes its own most recently pushed handle first,
     /// and moves to the next bucket down once one empties.
     pub(in crate::arena) fn trim_to_budget(&mut self, budget: usize) {
-        while self.tracking_bytes() > budget && self.reused.pop_back().is_some() {}
-        while self.tracking_bytes() > budget && self.dead.pop_back().is_some() {}
+        while self.tracking_bytes() > budget && self.reused.pop_back().is_some() {
+            self.tracked_bytes -= size_of::<ReuseRecord<H>>();
+        }
+        while self.tracking_bytes() > budget && self.dead.pop_back().is_some() {
+            self.tracked_bytes -= size_of::<DeadBlock<H>>();
+        }
         while self.tracking_bytes() > budget {
             let Some((&width, bucket)) = self.free.iter_mut().next_back() else {
                 break;
             };
             let was_empty = bucket.is_empty();
-            bucket.pop();
+            if bucket.pop().is_some() {
+                self.tracked_bytes -= size_of::<H>();
+            }
             if bucket.is_empty() {
                 self.free.remove(&width);
                 if was_empty {

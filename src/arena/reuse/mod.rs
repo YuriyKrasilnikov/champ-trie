@@ -161,6 +161,10 @@ pub(super) struct ReuseState<H> {
     /// first: [`try_reuse`] always appends, so a rollback undoes the newest
     /// ones first by popping from the back.
     reused: VecDeque<ReuseRecord<H>>,
+    /// Running total [`tracking_bytes`](Self::tracking_bytes) returns:
+    /// updated by the same amount as `dead`, `free` or `reused` on every
+    /// push, pop or removal, so reading it costs none of them a walk.
+    tracked_bytes: usize,
 }
 
 /// Candidates [`try_reuse`](ReuseState::try_reuse) inspects at the head of
@@ -183,6 +187,7 @@ impl<H: Handle> ReuseState<H> {
             free: BTreeMap::new(),
             empty_free_buckets: 0,
             reused: VecDeque::new(),
+            tracked_bytes: 0,
         }
     }
 
@@ -191,8 +196,19 @@ impl<H: Handle> ReuseState<H> {
     /// size times how many are held. This is the entries themselves, not
     /// the `VecDeque`s' or `BTreeMap`s' own reserved capacity, which can
     /// exceed it, and not heap payloads inside `H` itself, if any, which
-    /// belong to the arena rather than to this count.
-    pub(super) fn tracking_bytes(&self) -> usize {
+    /// belong to the arena rather than to this count. O(1): `tracked_bytes`
+    /// is kept current by every push, pop and removal below rather than
+    /// summed here.
+    pub(super) const fn tracking_bytes(&self) -> usize {
+        self.tracked_bytes
+    }
+
+    /// Recomputes [`tracking_bytes`](Self::tracking_bytes) from scratch by
+    /// summing the dead deque, the free lists and the reuse journal: the
+    /// oracle a test checks `tracked_bytes` against, never called by
+    /// production code.
+    #[cfg(test)]
+    pub(super) fn recomputed_tracking_bytes(&self) -> usize {
         self.dead.len() * size_of::<DeadBlock<H>>()
             + self.free.values().map(Vec::len).sum::<usize>() * size_of::<H>()
             + self.reused.len() * size_of::<ReuseRecord<H>>()
@@ -222,11 +238,12 @@ impl<H: Handle> ReuseState<H> {
     /// `empty_free_buckets`, the same as a fresh bucket for a new width
     /// never did.
     fn push_free(&mut self, handle: H, budget: usize) {
-        if self.tracking_bytes() + size_of::<H>() > budget {
+        if self.tracked_bytes + size_of::<H>() > budget {
             return;
         }
         let fills_empty_bucket = self.free.get(&handle.width()).is_some_and(Vec::is_empty);
         self.free.entry(handle.width()).or_default().push(handle);
+        self.tracked_bytes += size_of::<H>();
         if fills_empty_bucket {
             self.empty_free_buckets -= 1;
         }
@@ -237,7 +254,7 @@ impl<H: Handle> ReuseState<H> {
     /// `budget`. Used for a fresh death: [`try_reuse`] always inspects from
     /// the front, so a new death takes its place at the end of the queue.
     fn push_dead(&mut self, handle: H, window: DeathWindow, budget: usize) {
-        if self.tracking_bytes() + size_of::<DeadBlock<H>>() > budget {
+        if self.tracked_bytes + size_of::<DeadBlock<H>>() > budget {
             return;
         }
         let (first, last, death_seq) = window;
@@ -247,6 +264,7 @@ impl<H: Handle> ReuseState<H> {
             last,
             death_seq,
         });
+        self.tracked_bytes += size_of::<DeadBlock<H>>();
     }
 
     /// Adds `handle` to the front of the dead deque with the given
@@ -256,7 +274,7 @@ impl<H: Handle> ReuseState<H> {
     /// restoring it there puts it back exactly where [`try_reuse`]'s bounded
     /// inspection window will reach it again.
     fn push_dead_front(&mut self, handle: H, window: DeathWindow, budget: usize) {
-        if self.tracking_bytes() + size_of::<DeadBlock<H>>() > budget {
+        if self.tracked_bytes + size_of::<DeadBlock<H>>() > budget {
             return;
         }
         let (first, last, death_seq) = window;
@@ -266,6 +284,7 @@ impl<H: Handle> ReuseState<H> {
             last,
             death_seq,
         });
+        self.tracked_bytes += size_of::<DeadBlock<H>>();
     }
 
     /// Looks for a handle of exactly `width` to reuse: the free list first,
@@ -296,6 +315,7 @@ impl<H: Handle> ReuseState<H> {
         if let Some(bucket) = self.free.get_mut(&width) {
             let bucket_was_nonempty = !bucket.is_empty();
             while let Some(handle) = bucket.pop() {
+                self.tracked_bytes -= size_of::<H>();
                 if arena.is_valid(handle.probe()) {
                     claim = Some(Claim {
                         handle,
@@ -321,6 +341,7 @@ impl<H: Handle> ReuseState<H> {
             let Some(candidate) = self.dead.pop_front() else {
                 break;
             };
+            self.tracked_bytes -= size_of::<DeadBlock<H>>();
             if !arena.is_valid(candidate.handle.probe()) {
                 // A rollback truncated this slot away; it is gone for good.
                 continue;
@@ -328,6 +349,7 @@ impl<H: Handle> ReuseState<H> {
             let held = registry.is_some_and(|r| r.held_in(candidate.first, candidate.last));
             if held {
                 self.dead.push_back(candidate);
+                self.tracked_bytes += size_of::<DeadBlock<H>>();
                 continue;
             }
             if found.is_none() && candidate.handle.width() == width {
