@@ -207,17 +207,16 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn adopt_entries(&mut self, entries: Vec<Entry<K, V>>) -> usize {
-        let base = self.entry_buffer.len();
-        if base == 0 {
-            // No entry an earlier commit displaced is still waiting on
-            // `drop_displaced`: the buffer is empty, so it can become the
-            // adopted batch outright, in O(1), instead of copying the batch
-            // into it one entry at a time.
-            self.entry_buffer = VecDeque::from(entries);
-        } else {
-            self.entry_buffer.extend(entries);
-        }
-        base
+        // Anything still here is a leftover from an earlier commit's
+        // displaced values that a panicking destructor left undropped, not
+        // part of any plan: dropping it now, once, rather than leaving it
+        // ahead of the batch, keeps every `take_prepared_entry` call below
+        // O(1) regardless of how large a leftover an interrupted cleanup
+        // left behind. A no-op when the buffer is already empty.
+        self.drop_displaced();
+        self.entry_buffer_floor = 0;
+        self.entry_buffer = VecDeque::from(entries);
+        0
     }
 
     fn prepared_entry(&self, index: usize) -> &Entry<K, V> {

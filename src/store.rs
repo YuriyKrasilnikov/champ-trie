@@ -98,7 +98,11 @@ pub trait ChampStore<K, V> {
     /// running operation's own share of the entry buffer, without copying
     /// them into a second buffer first. Returns the index of the first
     /// adopted entry; the batch occupies the `entries.len()` indices from
-    /// there.
+    /// there. Always `0`: any entry an earlier commit displaced and left
+    /// undropped is drained first, so the adopted batch always starts at
+    /// the front of an empty buffer, and every later
+    /// [`take_prepared_entry`](Self::take_prepared_entry) call this batch
+    /// makes stays O(1) regardless of how large that leftover was.
     ///
     /// A batch merge reads an adopted entry through
     /// [`prepared_entry`](Self::prepared_entry) while it is still deciding

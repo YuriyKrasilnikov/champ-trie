@@ -161,6 +161,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.128 — these three still allocate roughly once per fragment landing on
   unoccupied trie space or a still-colliding bucket rather than once per
   key, keeping them above 0.1 allocations per operation.
+- `adopt_entries` drains any entry an earlier commit's interrupted cleanup
+  left in the entry buffer before adopting a new batch, instead of
+  appending the batch behind it: every `take_prepared_entry` call a batch
+  makes is now O(1) regardless of how large that leftover was, rather than
+  O(leftover) per call. A 100 000-key full-overlap overwrite whose
+  predecessor left a 99 999-entry leftover measured 17.24 s before this
+  change; overwrites of 25 000, 50 000, and 100 000 keys under the same
+  leftover condition now grow wall time within 2.5x per doubling.
 
 ### Added
 
