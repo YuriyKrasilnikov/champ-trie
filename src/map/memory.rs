@@ -4,6 +4,7 @@ use std::mem::size_of;
 
 use safe_bump::Idx;
 
+use crate::arena::ChampArena;
 use crate::memory::{ArenaCounts, CheckpointCounts, MemoryReport};
 use crate::node::{Entry, Node};
 use crate::ops::memory::live_counts;
@@ -17,9 +18,12 @@ impl<K, V> ChampMap<K, V> {
     /// Creates an empty map governed by `policy` instead of the default.
     #[must_use]
     pub const fn with_policy(policy: MemoryPolicy) -> Self {
-        let mut map = Self::new();
-        map.store.set_memory_policy(policy);
-        map
+        Self {
+            store: ChampArena::with_policy(policy),
+            root: None,
+            size: 0,
+            adhash: 0,
+        }
     }
 
     /// Returns the map's current memory policy.

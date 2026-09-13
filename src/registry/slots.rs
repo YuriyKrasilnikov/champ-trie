@@ -24,7 +24,7 @@ pub(super) struct Slots {
     /// Sequence numbers of the held, undiscarded records — the same
     /// membership as the `head`..`tail` list, ordered for a range query.
     pub(super) held_seqs: BTreeSet<Seq>,
-    /// Records touched by releases and rollbacks.
+    /// Records touched by releases, rollbacks, and `protection_at` walks.
     #[cfg(test)]
     pub(super) visited: u64,
 }

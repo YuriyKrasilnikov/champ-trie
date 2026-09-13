@@ -29,15 +29,18 @@
 //! rollback target — in which case the target's own version already held
 //! the handle live, and the ordinary live-trie count already reports it.
 //!
-//! Tracking a protected death or a reuse costs bytes of its own — the dead
-//! deque, the free lists and the journal are all bookkeeping, not live data
-//! — so each is capped by a byte budget (see [`die`] and
-//! [`try_reuse`](ReuseState::try_reuse)): past the cap, a protected death is
-//! not recorded and stays allocated but untracked, exactly as it would
-//! without this bookkeeping at all, and a reuse is not journaled, so a
-//! rollback that would have undone it instead leaves it allocated and
-//! untracked. Both are the same safe direction the model already allows for
-//! a truncated-away entry: `reusable` only ever undercounts `dead`, never
+//! Tracking a death or a reuse costs bytes of its own — the dead deque, the
+//! free lists and the journal are all bookkeeping, logically sized entries
+//! rather than live data or the containers' own reserved capacity — so
+//! every addition to any of the three is checked against one byte budget
+//! (see [`die`], [`try_reuse`](ReuseState::try_reuse), and
+//! [`ReuseState::trim_to_budget`], which re-applies the same budget after it
+//! is lowered): past it, the addition is dropped and the block stays
+//! allocated but untracked, exactly as it would without this bookkeeping at
+//! all. This holds however the block would have been tracked — dead,
+//! free, or as a completed reuse a rollback could otherwise undo — and is
+//! always the same safe direction the model already allows for a
+//! truncated-away entry: `reusable` only ever undercounts `dead`, never
 //! overcounts it.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -46,6 +49,12 @@ use std::mem::size_of;
 use safe_bump::{Arena, Block, Idx};
 
 use crate::registry::{Registry, Seq};
+
+use journal::ReuseRecord;
+
+mod journal;
+#[cfg(test)]
+mod tests;
 
 /// A capability naming one already-allocated slot ([`Idx`]) or a contiguous
 /// run of them (a [`Block`]).
@@ -131,21 +140,6 @@ impl<H: Handle> Claim<H> {
     }
 }
 
-/// One handle this state already handed back to an allocation, in the order
-/// the reuse happened.
-struct ReuseRecord<H> {
-    handle: H,
-    /// This reuse's place in the registry's sequence: a rollback to a
-    /// checkpoint created strictly before this value undoes the reuse — the
-    /// restored version was taken before the reuse happened.
-    reuse_seq: Seq,
-    /// The window that protected `handle` at its original death, when it
-    /// came from the dead deque; `None` when it came from the free list,
-    /// having died with no held checkpoint reaching its position — safe to
-    /// free again unconditionally once its reuse is undone.
-    window: Option<DeathWindow>,
-}
-
 /// Per-arena bookkeeping of handles no longer reachable from the live trie.
 pub(super) struct ReuseState<H> {
     /// Handles possibly still protected by a held checkpoint, oldest death
@@ -182,10 +176,12 @@ impl<H: Handle> ReuseState<H> {
         }
     }
 
-    /// Bytes this state's own bookkeeping occupies: the dead deque, the free
-    /// lists and the reuse journal, each counted at one entry's stack size
-    /// times how many are held (heap payloads inside `H` itself, if any,
-    /// belong to the arena, not to this count).
+    /// Logical bookkeeping payload this state holds: the dead deque, the
+    /// free lists and the reuse journal, each counted at one entry's stack
+    /// size times how many are held. This is the entries themselves, not
+    /// the `VecDeque`s' or `BTreeMap`s' own reserved capacity, which can
+    /// exceed it, and not heap payloads inside `H` itself, if any, which
+    /// belong to the arena rather than to this count.
     pub(super) fn tracking_bytes(&self) -> usize {
         self.dead.len() * size_of::<DeadBlock<H>>()
             + self.free.values().map(Vec::len).sum::<usize>() * size_of::<H>()
@@ -197,59 +193,84 @@ impl<H: Handle> ReuseState<H> {
     /// `None`, free at once: the handle's position was already at or beyond
     /// its arena's front, so no held checkpoint's saved length reaches it.
     ///
-    /// A protected death is dropped instead — untracked, exactly as if
-    /// reuse did not exist for it — when recording it would push this
-    /// state's tracking bytes past `budget`; an unprotected one always goes
-    /// to the free list, uncapped, since free entries are cheap to hold and
-    /// self-limiting as allocations consume them.
+    /// Either addition is dropped instead — untracked, exactly as if reuse
+    /// did not exist for it — when recording it would push this state's
+    /// tracking bytes past `budget`: `dead_tracking_bytes` bounds the bytes
+    /// of the entries this state itself holds, not the free list's or dead
+    /// deque's own container capacity, so every addition to either is
+    /// checked against it the same way.
     pub(super) fn die(&mut self, handle: H, window: Option<DeathWindow>, budget: usize) {
         match window {
-            None => self.push_free(handle),
-            Some((first, last, death_seq)) => {
-                if self.tracking_bytes() + size_of::<DeadBlock<H>>() > budget {
-                    return;
-                }
-                self.dead.push_back(DeadBlock {
-                    handle,
-                    first,
-                    last,
-                    death_seq,
-                });
-            }
+            None => self.push_free(handle, budget),
+            Some(window) => self.push_dead(handle, window, budget),
         }
     }
 
-    fn push_free(&mut self, handle: H) {
+    /// Adds `handle` to the free list, grouped by width, unless doing so
+    /// would push this state's tracking bytes past `budget`.
+    fn push_free(&mut self, handle: H, budget: usize) {
+        if self.tracking_bytes() + size_of::<H>() > budget {
+            return;
+        }
         self.free.entry(handle.width()).or_default().push(handle);
+    }
+
+    /// Adds `handle` to the dead deque with the given protection `window`,
+    /// unless doing so would push this state's tracking bytes past
+    /// `budget`.
+    fn push_dead(&mut self, handle: H, window: DeathWindow, budget: usize) {
+        if self.tracking_bytes() + size_of::<DeadBlock<H>>() > budget {
+            return;
+        }
+        let (first, last, death_seq) = window;
+        self.dead.push_back(DeadBlock {
+            handle,
+            first,
+            last,
+            death_seq,
+        });
     }
 
     /// Looks for a handle of exactly `width` to reuse: the free list first,
     /// each candidate validated against `arena` since a rollback may have
     /// truncated it away since it was freed (a stale one is discarded and
-    /// the next tried); then up to [`DEAD_INSPECTION_BUDGET`] candidates at
-    /// the head of the dead deque, each validated the same way and checked
-    /// against `registry` — one no longer protected becomes free and, if its
-    /// width matches, is returned directly instead of round-tripping through
-    /// the free list; one still protected is rotated to the back for a later
-    /// attempt. The returned [`Claim`] is on loan: neither the free list, the
-    /// dead deque, nor the reuse journal changes again until the caller
-    /// settles or restores it. Returns `None` when neither source has a
-    /// usable candidate, leaving the caller to allocate fresh.
+    /// the next tried, and an emptied width bucket is removed rather than
+    /// left behind — a collision entry block's width is not drawn from a
+    /// small fixed set, so a width visited once and never again must not
+    /// leave a permanent, empty key); then up to [`DEAD_INSPECTION_BUDGET`]
+    /// candidates at the head of the dead deque, each validated the same way
+    /// and checked against `registry` — one no longer protected becomes
+    /// free and, if its width matches, is returned directly instead of
+    /// round-tripping through the free list; one still protected is rotated
+    /// to the back for a later attempt. The returned [`Claim`] is on loan:
+    /// neither the free list, the dead deque, nor the reuse journal changes
+    /// again until the caller settles or restores it. Returns `None` when
+    /// neither source has a usable candidate, leaving the caller to
+    /// allocate fresh.
     pub(super) fn try_reuse(
         &mut self,
         width: usize,
         arena: &Arena<H::Item>,
         registry: Option<&Registry>,
+        budget: usize,
     ) -> Option<Claim<H>> {
+        let mut claim = None;
         if let Some(bucket) = self.free.get_mut(&width) {
             while let Some(handle) = bucket.pop() {
                 if arena.is_valid(handle.probe()) {
-                    return Some(Claim {
+                    claim = Some(Claim {
                         handle,
                         window: None,
                     });
+                    break;
                 }
             }
+            if bucket.is_empty() {
+                self.free.remove(&width);
+            }
+        }
+        if claim.is_some() {
+            return claim;
         }
 
         let mut found = None;
@@ -273,7 +294,7 @@ impl<H: Handle> ReuseState<H> {
                     window: Some(window),
                 });
             } else {
-                self.push_free(candidate.handle);
+                self.push_free(candidate.handle, budget);
             }
         }
         found
@@ -298,67 +319,15 @@ impl<H: Handle> ReuseState<H> {
     /// dead deque with its original window otherwise. Used when the plan
     /// that claimed it discards instead of committing, so an operation that
     /// claims a candidate and then fails leaves this state exactly as if the
-    /// claim had never happened.
-    pub(super) fn restore_claim(&mut self, claim: Claim<H>) {
+    /// claim had never happened. `budget` is the same ceiling every other
+    /// addition is checked against; restoring a claim never actually removes
+    /// it, since claiming the same candidate already made room for it under
+    /// that ceiling and nothing else can change it while the claiming plan
+    /// runs.
+    pub(super) fn restore_claim(&mut self, claim: Claim<H>, budget: usize) {
         match claim.window {
-            None => self.push_free(claim.handle),
-            Some((first, last, death_seq)) => self.dead.push_back(DeadBlock {
-                handle: claim.handle,
-                first,
-                last,
-                death_seq,
-            }),
-        }
-    }
-
-    /// Journals a completed reuse of `handle`, so a rollback to a checkpoint
-    /// created before it can undo it. No registry means no checkpoint has
-    /// ever been issued on this storage, so none ever could ask for this
-    /// reuse to be undone, and nothing is recorded. Recording is also
-    /// skipped, the same safe direction as [`die`](Self::die), when it would
-    /// push this state's tracking bytes past `budget`: a rollback that would
-    /// have undone this one reuse instead leaves the handle allocated and
-    /// untracked.
-    fn record_reuse(
-        &mut self,
-        handle: H,
-        registry: Option<&Registry>,
-        window: Option<DeathWindow>,
-        budget: usize,
-    ) {
-        let Some(registry) = registry else { return };
-        self.prune_reused(registry);
-        if self.tracking_bytes() + size_of::<ReuseRecord<H>>() > budget {
-            return;
-        }
-        self.reused.push_back(ReuseRecord {
-            handle,
-            reuse_seq: registry.next_seq(),
-            window,
-        });
-    }
-
-    /// Discards every journal entry no rollback could ever need again: one
-    /// with `reuse_seq` at or below the oldest checkpoint `registry` still
-    /// holds, or every entry when `registry` holds none. A rollback only
-    /// ever targets a currently held checkpoint, so nothing below that
-    /// bound is a reachable target from here on, and [`undo_reuses_after`]
-    /// would leave such an entry untouched anyway — pruning it early only
-    /// reclaims its bytes sooner.
-    ///
-    /// The journal is pushed in nondecreasing `reuse_seq` order and never
-    /// reordered, so the discarded entries are exactly a prefix: O(entries
-    /// pruned), and each entry is pruned at most once over its lifetime.
-    ///
-    /// [`undo_reuses_after`]: Self::undo_reuses_after
-    fn prune_reused(&mut self, registry: &Registry) {
-        let oldest_held = registry.oldest_held_seq();
-        while let Some(front) = self.reused.front() {
-            let prune = oldest_held.is_none_or(|oldest| front.reuse_seq <= oldest);
-            if !prune {
-                break;
-            }
-            self.reused.pop_front();
+            None => self.push_free(claim.handle, budget),
+            Some(window) => self.push_dead(claim.handle, window, budget),
         }
     }
 
@@ -395,26 +364,64 @@ impl<H: Handle> ReuseState<H> {
     /// checkpoints that protected it then may still need it now. When that
     /// original death postdates `target_seq` instead, the restored version's
     /// own root already reaches the handle, the ordinary live-trie count
-    /// already reports it, and the entry is simply dropped.
-    pub(super) fn undo_reuses_after(&mut self, target_seq: Seq) {
+    /// already reports it, and the entry is simply dropped. Either addition
+    /// is checked against `budget` the same as every other one: a rollback
+    /// that would have restored an entry past the ceiling instead leaves it
+    /// allocated and untracked, the same safe direction as a death or a
+    /// reuse the ceiling turns away when it first happens.
+    pub(super) fn undo_reuses_after(&mut self, target_seq: Seq, budget: usize) {
         while let Some(record) = self.reused.back() {
             if record.reuse_seq <= target_seq {
                 break;
             }
             let record = self.reused.pop_back().expect("the peek above found one");
             match record.window {
-                None => self.push_free(record.handle),
-                Some((first, last, death_seq)) if death_seq <= target_seq => {
-                    self.dead.push_back(DeadBlock {
-                        handle: record.handle,
-                        first,
-                        last,
-                        death_seq,
-                    });
+                None => self.push_free(record.handle, budget),
+                Some(window @ (_, _, death_seq)) if death_seq <= target_seq => {
+                    self.push_dead(record.handle, window, budget);
                 }
                 Some(_) => {}
             }
         }
+    }
+
+    /// Trims this state's own bookkeeping down to at most `budget` bytes:
+    /// called whenever the memory policy's `dead_tracking_bytes` ceiling
+    /// changes, so the report it bounds never lags behind a lowered ceiling.
+    /// A raised or unchanged ceiling leaves every loop below a no-op.
+    ///
+    /// Drops the journal first, then the dead deque, then the free list:
+    /// a journal entry only serves a future rollback's undo, never a future
+    /// allocation, so it costs the least reuse opportunity to drop; a dead
+    /// entry still needs its protection checked before anything can claim
+    /// it, while a free entry is reusable immediately, so the free list is
+    /// trimmed last. Within each, the newest entry goes first — the journal
+    /// and the dead deque are both approximated the same way
+    /// [`undo_reuses_after`] already walks them, from the back — and, since
+    /// a free handle carries no timestamp of its own, the free list's
+    /// highest-width bucket stands in for "newest": trimming always removes
+    /// its own most recently pushed handle first, and moves to the next
+    /// bucket down once one empties.
+    pub(super) fn trim_to_budget(&mut self, budget: usize) {
+        while self.tracking_bytes() > budget && self.reused.pop_back().is_some() {}
+        while self.tracking_bytes() > budget && self.dead.pop_back().is_some() {}
+        while self.tracking_bytes() > budget {
+            let Some((&width, bucket)) = self.free.iter_mut().next_back() else {
+                break;
+            };
+            bucket.pop();
+            if bucket.is_empty() {
+                self.free.remove(&width);
+            }
+        }
+    }
+
+    /// Width buckets currently held in the free list, empty ones excluded:
+    /// exercises that an emptied bucket is actually removed rather than left
+    /// behind as the set of live widths grows and shrinks.
+    #[cfg(test)]
+    pub(super) fn free_width_bucket_count(&self) -> usize {
+        self.free.len()
     }
 
     /// Total slots held dead or free that are still part of `arena`: a
@@ -438,25 +445,5 @@ impl<H: Handle> ReuseState<H> {
             .map(|h| h.width())
             .sum();
         dead + free
-    }
-}
-
-#[cfg(test)]
-mod size_tests {
-    use std::mem::size_of;
-
-    use super::{DeadBlock, ReuseRecord};
-    use safe_bump::{Block, Idx};
-
-    /// Narrowing the protection window and the reuse sequence to `u32`
-    /// shrinks each `u64` field to `u32`, without adding padding beyond the
-    /// handle's own 8-byte alignment: `DeadBlock<Idx<_>>` is 40 bytes with
-    /// `u64` fields and 32 with `u32`; `DeadBlock<Block<_>>` is 48 and 40.
-    #[test]
-    fn narrowing_to_u32_compacts_dead_block_and_reuse_record() {
-        assert_eq!(size_of::<DeadBlock<Idx<()>>>(), 32);
-        assert_eq!(size_of::<DeadBlock<Block<()>>>(), 40);
-        assert_eq!(size_of::<ReuseRecord<Idx<()>>>(), 40);
-        assert_eq!(size_of::<ReuseRecord<Block<()>>>(), 48);
     }
 }

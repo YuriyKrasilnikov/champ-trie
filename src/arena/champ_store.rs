@@ -66,7 +66,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             return idx;
         }
         let registry = self.registry.get().map(|registry| &**registry);
-        if let Some(claim) = self.reuse_nodes.try_reuse(1, &self.nodes, registry) {
+        let budget = self.policy.dead_tracking_bytes;
+        if let Some(claim) = self.reuse_nodes.try_reuse(1, &self.nodes, registry, budget) {
             let idx = claim.handle();
             self.claimed_nodes.push(claim);
             self.node_patches.push((idx, node));
@@ -102,7 +103,10 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.tracer.alloc_entry_block();
         let claimed = self.take_plan_dying_entries(len).or_else(|| {
             let registry = self.registry.get().map(|registry| &**registry);
-            let claim = self.reuse_entries.try_reuse(len, &self.entries, registry)?;
+            let budget = self.policy.dead_tracking_bytes;
+            let claim = self
+                .reuse_entries
+                .try_reuse(len, &self.entries, registry, budget)?;
             let block = claim.handle();
             self.claimed_entries.push(claim);
             Some(block)
@@ -152,9 +156,10 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.tracer.alloc_child_block();
         let claimed = self.take_plan_dying_children(len).or_else(|| {
             let registry = self.registry.get().map(|registry| &**registry);
+            let budget = self.policy.dead_tracking_bytes;
             let claim = self
                 .reuse_children
-                .try_reuse(len, &self.children, registry)?;
+                .try_reuse(len, &self.children, registry, budget)?;
             let block = claim.handle();
             self.claimed_children.push(claim);
             Some(block)
@@ -291,14 +296,15 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         // reuse journal never saw it, so undoing it here, rather than
         // through `rollback`'s arena truncation, is the only way it is
         // undone at all.
+        let budget = self.policy.dead_tracking_bytes;
         for claim in self.claimed_nodes.drain(..) {
-            self.reuse_nodes.restore_claim(claim);
+            self.reuse_nodes.restore_claim(claim, budget);
         }
         for claim in self.claimed_entries.drain(..) {
-            self.reuse_entries.restore_claim(claim);
+            self.reuse_entries.restore_claim(claim, budget);
         }
         for claim in self.claimed_children.drain(..) {
-            self.reuse_children.restore_claim(claim);
+            self.reuse_children.restore_claim(claim, budget);
         }
         // A panicking iterator can leave `alloc_entries`/`alloc_children`'s
         // own scratch buffers holding whatever they collected before the

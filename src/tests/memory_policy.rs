@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::{ChampMap, ChampMapSync, MemoryPolicy};
+use crate::{ArenaCounts, ChampMap, ChampMapSync, MemoryPolicy};
 
 fn overwrite_batch(n: u64) -> Vec<(u64, u64)> {
     (0..n).map(|k| (k, k + 1)).collect()
@@ -227,4 +227,70 @@ fn a_small_dead_tracking_ceiling_undercounts_reusable_but_stays_correct() {
     for key in 0..64_u64 {
         assert_eq!(map.get(&key), Some(&key), "key {key} after rollback");
     }
+}
+
+/// A zero dead-tracking ceiling means every addition — a free entry, a
+/// protected dead one, a journaled reuse — is over budget the moment it is
+/// attempted, so the report reads zero after every single operation, not
+/// just in aggregate; the map stays fully correct throughout.
+#[test]
+fn a_zero_dead_tracking_ceiling_keeps_the_report_at_zero_through_every_operation() {
+    let policy = MemoryPolicy::new().with_dead_tracking_bytes(0);
+    let mut map: ChampMap<u64, u64> = ChampMap::with_policy(policy);
+    let zero = ArenaCounts::default();
+
+    for round in 0..500_u64 {
+        map.insert(1, round);
+        assert_eq!(
+            map.memory_report().dead_tracking_bytes,
+            zero,
+            "after insert at round {round}"
+        );
+        map.insert(1, round + 1);
+        assert_eq!(
+            map.memory_report().dead_tracking_bytes,
+            zero,
+            "after overwrite at round {round}"
+        );
+        map.remove(&1);
+        assert_eq!(
+            map.memory_report().dead_tracking_bytes,
+            zero,
+            "after remove at round {round}"
+        );
+    }
+
+    assert!(map.is_empty());
+    assert_eq!(map.get(&1), None);
+}
+
+/// Lowering `dead_tracking_bytes` after tracking has already accumulated
+/// trims every arena's bookkeeping to the new ceiling immediately, before
+/// the next mutation ever runs.
+#[test]
+fn lowering_the_dead_tracking_ceiling_trims_the_report_at_once() {
+    let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter((0..64_u64).map(|k| (k, k)));
+    let checkpoint = map.checkpoint();
+    for round in 0..200_u64 {
+        map.insert(round % 64, round + 1000);
+    }
+
+    let before = map.memory_report();
+    let ceiling: usize = 256;
+    assert!(
+        before.dead_tracking_bytes.nodes > ceiling || before.dead_tracking_bytes.entries > ceiling,
+        "setup must accumulate more tracking than the ceiling under test: {:?}",
+        before.dead_tracking_bytes
+    );
+
+    map.set_memory_policy(MemoryPolicy::new().with_dead_tracking_bytes(ceiling));
+    let after = map.memory_report();
+    assert!(after.dead_tracking_bytes.nodes <= ceiling);
+    assert!(after.dead_tracking_bytes.entries <= ceiling);
+    assert!(after.dead_tracking_bytes.children <= ceiling);
+
+    for key in 0..64_u64 {
+        assert!(map.get(&key).is_some(), "key {key} survives trimming");
+    }
+    drop(checkpoint);
 }

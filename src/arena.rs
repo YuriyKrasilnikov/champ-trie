@@ -222,6 +222,14 @@ const NO_FRONT: ArenaCounts = ArenaCounts {
 impl<K, V> ChampArena<K, V> {
     /// Creates an empty store.
     pub const fn new() -> Self {
+        Self::with_policy(MemoryPolicy::new())
+    }
+
+    /// Creates an empty store governed by `policy` instead of the default.
+    /// Every reuse state starts empty, so there is nothing for `policy`'s
+    /// ceiling to trim yet — unlike [`set_memory_policy`](Self::set_memory_policy),
+    /// this never needs to.
+    pub const fn with_policy(policy: MemoryPolicy) -> Self {
         Self {
             nodes: Arena::new(),
             entries: Arena::new(),
@@ -253,7 +261,7 @@ impl<K, V> ChampArena<K, V> {
             build_scratch: None,
             parked: None,
             window: WriteWindow::Closed,
-            policy: MemoryPolicy::new(),
+            policy,
             #[cfg(test)]
             applied: Vec::new(),
             #[cfg(test)]
@@ -275,9 +283,19 @@ impl<K, V> ChampArena<K, V> {
         self.policy
     }
 
-    /// Sets the memory policy.
-    pub const fn set_memory_policy(&mut self, policy: MemoryPolicy) {
+    /// Sets the memory policy, trimming every arena's dead-tracking
+    /// bookkeeping down to the new `dead_tracking_bytes` ceiling at once —
+    /// so [`dead_tracking_bytes`](Self::dead_tracking_bytes) never reports
+    /// more than a newly lowered ceiling allows, even before the next
+    /// mutation. A raised or unchanged ceiling leaves every arena's
+    /// bookkeeping exactly as it was.
+    pub fn set_memory_policy(&mut self, policy: MemoryPolicy) {
         self.policy = policy;
+        self.reuse_nodes.trim_to_budget(policy.dead_tracking_bytes);
+        self.reuse_entries
+            .trim_to_budget(policy.dead_tracking_bytes);
+        self.reuse_children
+            .trim_to_budget(policy.dead_tracking_bytes);
     }
 
     /// Registry of the checkpoints issued on this storage, created on first

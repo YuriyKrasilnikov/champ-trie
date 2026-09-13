@@ -327,6 +327,10 @@ impl Registry {
                     "held records form one chain from head to tail; the \
                      tail's saved length covers idx"
                 );
+                #[cfg(test)]
+                {
+                    slots.visited += 1;
+                }
                 let record = &slots.records[cursor];
                 if arena_lens(record.lens, arena) > idx {
                     let last = slots.records[slots.tail].seq;
@@ -398,7 +402,8 @@ impl Registry {
         std::mem::size_of::<Record>()
     }
 
-    /// Records touched so far by releases and rollbacks.
+    /// Records touched so far by releases, rollbacks, and `protection_at`
+    /// walks.
     #[cfg(test)]
     pub fn visited(&self) -> u64 {
         self.locked(|slots| slots.visited)

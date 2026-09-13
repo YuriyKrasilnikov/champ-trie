@@ -86,11 +86,11 @@ fn settle_dying<H, I>(
 /// `dying`, if reusing it now would not disturb a checkpoint still holding
 /// its position; otherwise leaves `dying` untouched.
 ///
-/// An emptied width bucket is left in place rather than removed: widths
-/// repeat within and across operations (there are at most 32 of them), and
-/// leaving the bucket's own `Vec` allocated keeps it warm for the next
-/// death or reuse of that width instead of paying a fresh tree-node
-/// allocation to reinsert the same key later.
+/// An emptied width bucket is removed rather than left behind: a collision
+/// entry or child block's width is not drawn from a small fixed set, so a
+/// width visited once and never again — a collision bucket that only ever
+/// grows to one particular size, say — must not leave a permanent, empty
+/// key.
 fn take_plan_dying_block<T>(
     dying: &mut DyingBlocks<T>,
     len: usize,
@@ -106,7 +106,11 @@ fn take_plan_dying_block<T>(
     if !dying_reusable_now(registry, arena, idx) {
         return None;
     }
-    bucket.pop()
+    let block = bucket.pop();
+    if bucket.is_empty() {
+        dying.remove(&len);
+    }
+    block
 }
 
 impl<K, V> ChampArena<K, V> {
@@ -191,12 +195,13 @@ impl<K, V> ChampArena<K, V> {
     /// undoes every reuse journaled after `target_seq`: the restored version
     /// never asked for what a later reuse wrote.
     pub fn discard_dead_after_rollback(&mut self, target_seq: Seq) {
+        let budget = self.policy.dead_tracking_bytes;
         self.reuse_nodes.discard_deaths_after(target_seq);
         self.reuse_entries.discard_deaths_after(target_seq);
         self.reuse_children.discard_deaths_after(target_seq);
-        self.reuse_nodes.undo_reuses_after(target_seq);
-        self.reuse_entries.undo_reuses_after(target_seq);
-        self.reuse_children.undo_reuses_after(target_seq);
+        self.reuse_nodes.undo_reuses_after(target_seq, budget);
+        self.reuse_entries.undo_reuses_after(target_seq, budget);
+        self.reuse_children.undo_reuses_after(target_seq, budget);
     }
 
     /// Moves every handle the running operation's plan found unreachable
@@ -206,10 +211,11 @@ impl<K, V> ChampArena<K, V> {
         let registry = self.registry.get().map(|registry| &**registry);
         let budget = self.policy.dead_tracking_bytes;
         // Draining each container in place, rather than replacing it with a
-        // fresh one, keeps its backing storage warm for the next operation:
-        // `dying_nodes`'s capacity, and every width bucket `dying_entries`
-        // and `dying_children` have already grown to (there are at most 32
-        // possible widths, so this never grows unbounded).
+        // fresh one, keeps `dying_nodes`'s own capacity warm for the next
+        // operation. `dying_entries` and `dying_children` group by width,
+        // which a collision entry or child block draws from an unbounded
+        // range rather than a small fixed set, so every bucket this drain
+        // empties is removed afterward instead of kept as a stale key.
         settle_dying(
             self.dying_nodes.drain(..),
             &mut self.reuse_nodes,
@@ -226,6 +232,7 @@ impl<K, V> ChampArena<K, V> {
             registry,
             budget,
         );
+        self.dying_entries.retain(|_, bucket| !bucket.is_empty());
         settle_dying(
             self.dying_children
                 .values_mut()
@@ -235,6 +242,7 @@ impl<K, V> ChampArena<K, V> {
             registry,
             budget,
         );
+        self.dying_children.retain(|_, bucket| !bucket.is_empty());
         // Every claim this operation's plan took from a persistent free list
         // or dead deque is now published: settle it into the reuse journal
         // so a rollback to a checkpoint created before this moment can undo
