@@ -81,12 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running maximum carried over from an earlier one — driven by the entry
   buffer, the plan's entry targets and node fingerprint patches; measured
   on one host with `examples/memprobe.rs`.
-- **Breaking:** `MemoryReport` gains `scratch: ScratchCounts`: the
+- `MemoryReport` gains `scratch: ScratchCounts`: the
   capacity and per-item byte size of each scratch buffer a map's memory
   policy governs (the entry buffer, entry targets, node fingerprint
   patches, node record patches, child patches, and the plan's
   distinctness scratch); `capacity_bytes` now includes it.
-- **Breaking:** A node, entry or child slot no longer reachable from the
+- A node, entry or child slot no longer reachable from the
   live trie, and outside every held checkpoint's reach, is offered to the
   next allocation of matching width instead of always growing the arena.
   Its old content is dropped through the same displaced-value path as an
@@ -120,6 +120,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cap disabled, since sixty-four mebibytes already covers every death
   this build produces); measured on one host with
   `examples/memprobe.rs`.
+- **Breaking:** `MemoryReport`, `ScratchCounts`, `BufferCounts`, and
+  `CheckpointCounts` are `#[non_exhaustive]`, matching `MemoryPolicy`:
+  external code can no longer build one by struct literal or match one
+  exhaustively, so a later field addition to any of them is no longer a
+  breaking change. `ArenaCounts` stays exhaustive: its three fields mirror
+  the map's fixed nodes/entries/children arena split.
 
 ### Added
 

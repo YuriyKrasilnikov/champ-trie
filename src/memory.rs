@@ -1,6 +1,9 @@
 //! Storage footprint of a map: allocated, live and dead arena slots.
 
 /// Slot counts for the three internal arenas of a map.
+///
+/// Exhaustive: the three fields mirror the map's fixed nodes/entries/children
+/// arena split, a closed set the map's own architecture does not grow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ArenaCounts {
     /// Trie nodes.
@@ -30,6 +33,7 @@ impl ArenaCounts {
 }
 
 /// Capacity and per-item byte size of one retained scratch buffer.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BufferCounts {
     /// Items the buffer can hold before its backing storage grows.
@@ -47,6 +51,7 @@ impl BufferCounts {
 }
 
 /// Capacity of every scratch buffer a map's memory policy governs.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScratchCounts {
     /// Entries a running operation's entry commands will place, or that an
@@ -78,6 +83,7 @@ impl ScratchCounts {
 }
 
 /// Checkpoint records a map keeps for the handles it has issued.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CheckpointCounts {
     /// Checkpoints with at least one live handle.
@@ -103,6 +109,7 @@ pub struct CheckpointCounts {
 /// but untracked instead, and `reusable` undercounts `dead` by exactly
 /// those slots. `checkpoints` counts the records the map keeps for its
 /// checkpoint handles.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryReport {
     /// Slots allocated in each arena since construction or the last
