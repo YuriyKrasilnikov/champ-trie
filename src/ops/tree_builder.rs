@@ -205,7 +205,10 @@ impl<K, V> Default for BuildScratch<K, V> {
     }
 }
 
-/// Builds a CHAMP subtree directly from non-empty prepared entries.
+/// Builds a CHAMP subtree directly from non-empty prepared entries, draining
+/// `entries` rather than taking ownership of it, so a caller whose own
+/// `entries` is itself on loan from a scratch pool gets it back, empty, once
+/// this returns.
 ///
 /// Sorts `entries` by [`node::trie_order_key`] once, then partitions the
 /// sorted slice into ranges by CHAMP hash fragment as it recurses — the same
@@ -214,7 +217,7 @@ impl<K, V> Default for BuildScratch<K, V> {
 /// set of 32 fragment buckets at every node.
 pub fn build_prepared_node<K, V, S>(
     store: &mut S,
-    mut entries: Vec<PreparedEntry<K, V>>,
+    entries: &mut Vec<PreparedEntry<K, V>>,
     shift: u32,
     scratch: &mut BuildScratch<K, V>,
 ) -> NodeBuildOutcome<K, V>
@@ -224,7 +227,7 @@ where
     debug_assert!(!entries.is_empty());
     entries.sort_unstable_by_key(|entry| node::trie_order_key(entry.route_hash));
     let count = entries.len();
-    let mut iter = entries.into_iter();
+    let mut iter = entries.drain(..);
     build_range(store, &mut iter, count, shift, scratch)
 }
 
@@ -233,7 +236,7 @@ where
 /// returning.
 fn build_range<K, V, S>(
     store: &mut S,
-    iter: &mut std::vec::IntoIter<PreparedEntry<K, V>>,
+    iter: &mut std::vec::Drain<'_, PreparedEntry<K, V>>,
     count: usize,
     shift: u32,
     scratch: &mut BuildScratch<K, V>,

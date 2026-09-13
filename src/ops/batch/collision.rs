@@ -12,13 +12,13 @@ use super::{BatchMergeOutcome, MergeCtx};
 
 /// Merges a non-empty batch bucket into a full-hash collision node.
 ///
-/// `incoming` carries this bucket's own entries; each old position is
-/// checked against whatever remains of it, and a match is
-/// [`Vec::swap_remove`]d in place — order among the still-unmatched
+/// `incoming` carries this bucket's own entries, on loan from `ctx` for this
+/// call; each old position is checked against whatever remains of it, and a
+/// match is [`Vec::swap_remove`]d in place — order among the still-unmatched
 /// candidates does not matter, since every one of them carries a distinct
 /// key. Whatever is left once every old position has been checked is exactly
-/// the bucket's own additions to this node. Both scratch buffers this merge
-/// uses come from `ctx`, on loan for the whole operation, so a full-hash
+/// the bucket's own additions to this node. Every scratch buffer this merge
+/// uses comes from `ctx`, on loan for the whole operation, so a full-hash
 /// collision never allocates its own working storage.
 pub fn merge_collision<K, V, S>(
     store: &mut S,
@@ -26,7 +26,7 @@ pub fn merge_collision<K, V, S>(
     node_hash: u64,
     old_entries: Block<Entry<K, V>>,
     adhash: u64,
-    mut incoming: Vec<Entry<K, V>>,
+    incoming: &mut Vec<Entry<K, V>>,
     ctx: &mut MergeCtx<K, V>,
 ) -> BatchMergeOutcome<K, V>
 where
@@ -65,7 +65,7 @@ where
     }
 
     let added = incoming.len();
-    for entry in &incoming {
+    for entry in incoming.iter() {
         adhash_delta = adhash_delta.wrapping_add(entry.contribution);
     }
 
@@ -92,7 +92,7 @@ where
             };
             rebuilt.push(entry);
         }
-        rebuilt.append(&mut incoming);
+        rebuilt.append(incoming);
         (store.alloc_entries(rebuilt.drain(..)), true)
     };
 

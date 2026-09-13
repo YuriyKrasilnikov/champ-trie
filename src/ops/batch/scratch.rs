@@ -5,6 +5,7 @@ use std::mem;
 use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
+use crate::ops::tree_builder::PreparedEntry;
 use crate::store::ChampStore;
 
 use super::PendingInlineEntry;
@@ -43,6 +44,30 @@ pub struct MergeScratch<K, V> {
     /// by the drain, the same lifetime and pooling rule as
     /// `collision_changes`.
     collision_rebuilt: Vec<Entry<K, V>>,
+    /// A collision-node merge's own share of the batch, taken from the
+    /// store's entry buffer once and consumed by `swap_remove` as each old
+    /// position is matched: the same one-collision-merge-at-a-time
+    /// reasoning as `collision_changes` covers it. Empty between merges.
+    collision_incoming: Vec<Entry<K, V>>,
+    /// An inner node's rebuilt inline-entry block when its data map grows
+    /// (a batch key lands on a previously unoccupied fragment or splits an
+    /// inline entry into a child): built survivor by survivor, then handed
+    /// to [`ChampStore::alloc_entries`](crate::store::ChampStore::alloc_entries)
+    /// by the drain. A depth-first merge finishes rebuilding at most one
+    /// node's inline entries at a time, so one pool serves every node the
+    /// whole operation touches. Empty between rebuilds.
+    growth_rebuild: Vec<Entry<K, V>>,
+    /// Entries a batch bucket contributes to a freshly built subtree, when a
+    /// batch key lands on a previously unoccupied fragment or splits a
+    /// single inline entry into a subtree: converted to [`PreparedEntry`]
+    /// here and handed to
+    /// [`tree_builder::build_prepared_node`](crate::ops::tree_builder::build_prepared_node)
+    /// by the drain, which empties it. Such a build never nests inside
+    /// another one — it recurses through
+    /// [`BuildScratch`](crate::ops::tree_builder::BuildScratch) instead of
+    /// this pool — so one buffer serves every subtree the whole operation
+    /// builds this way. Empty between builds.
+    subtree_entries: Vec<PreparedEntry<K, V>>,
 }
 
 impl<K, V> MergeScratch<K, V> {
@@ -63,6 +88,9 @@ impl<K, V> MergeScratch<K, V> {
                 .collect(),
             collision_changes: Vec::new(),
             collision_rebuilt: Vec::new(),
+            collision_incoming: Vec::new(),
+            growth_rebuild: Vec::new(),
+            subtree_entries: Vec::new(),
         }
     }
 
@@ -83,8 +111,23 @@ impl<K, V> MergeScratch<K, V> {
         (&mut self.collision_changes, &mut self.collision_rebuilt)
     }
 
-    /// Bytes reserved by every level's inline-entry and child buffers, and
-    /// by the collision-merge buffers.
+    /// Returns the collision-merge incoming-batch buffer.
+    const fn collision_incoming_mut(&mut self) -> &mut Vec<Entry<K, V>> {
+        &mut self.collision_incoming
+    }
+
+    /// Returns the inline-entry growth-rebuild buffer.
+    const fn growth_rebuild_mut(&mut self) -> &mut Vec<Entry<K, V>> {
+        &mut self.growth_rebuild
+    }
+
+    /// Returns the freshly-built-subtree input buffer.
+    const fn subtree_entries_mut(&mut self) -> &mut Vec<PreparedEntry<K, V>> {
+        &mut self.subtree_entries
+    }
+
+    /// Bytes reserved by every level's inline-entry and child buffers, and by
+    /// the collision-merge, growth-rebuild and subtree-entries buffers.
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {
         self.levels
@@ -96,6 +139,9 @@ impl<K, V> MergeScratch<K, V> {
             .sum::<usize>()
             + self.collision_changes.capacity() * mem::size_of::<(usize, Entry<K, V>)>()
             + self.collision_rebuilt.capacity() * mem::size_of::<Entry<K, V>>()
+            + self.collision_incoming.capacity() * mem::size_of::<Entry<K, V>>()
+            + self.growth_rebuild.capacity() * mem::size_of::<Entry<K, V>>()
+            + self.subtree_entries.capacity() * mem::size_of::<PreparedEntry<K, V>>()
     }
 }
 
@@ -140,13 +186,19 @@ impl Prepared {
         store.take_prepared_entry(self.base)
     }
 
-    /// Takes ownership of the next `count` entries, in order.
-    pub(super) fn take<K, V, S: ChampStore<K, V>>(
+    /// Takes ownership of the next `count` entries, in order, appending them
+    /// to `out`, which must start empty.
+    pub(super) fn take_into<K, V, S: ChampStore<K, V>>(
         &mut self,
         store: &mut S,
         count: usize,
-    ) -> Vec<Entry<K, V>> {
-        (0..count).map(|_| self.next(store)).collect()
+        out: &mut Vec<Entry<K, V>>,
+    ) {
+        debug_assert!(out.is_empty(), "the output buffer starts each take empty");
+        out.reserve(count);
+        for _ in 0..count {
+            out.push(self.next(store));
+        }
     }
 }
 
@@ -188,6 +240,21 @@ impl<K, V> MergeCtx<K, V> {
     /// Returns both collision-merge buffers as independent borrows.
     pub(super) const fn collision_scratch_mut(&mut self) -> CollisionScratch<'_, K, V> {
         self.scratch.collision_scratch_mut()
+    }
+
+    /// Returns the collision-merge incoming-batch buffer.
+    pub(super) const fn collision_incoming_mut(&mut self) -> &mut Vec<Entry<K, V>> {
+        self.scratch.collision_incoming_mut()
+    }
+
+    /// Returns the inline-entry growth-rebuild buffer.
+    pub(super) const fn growth_rebuild_mut(&mut self) -> &mut Vec<Entry<K, V>> {
+        self.scratch.growth_rebuild_mut()
+    }
+
+    /// Returns the freshly-built-subtree input buffer.
+    pub(super) const fn subtree_entries_mut(&mut self) -> &mut Vec<PreparedEntry<K, V>> {
+        self.scratch.subtree_entries_mut()
     }
 
     /// Returns this merge's per-depth scratch to `store` for a later merge

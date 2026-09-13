@@ -4,6 +4,7 @@
 //! does.
 
 use std::hash::Hash;
+use std::mem;
 
 use safe_bump::{Block, Idx};
 
@@ -138,16 +139,19 @@ where
             entries: old_entries,
             adhash,
         } => {
-            let incoming = ctx.prepared.take(store, count);
-            merge_collision(
+            let mut incoming = mem::take(ctx.collision_incoming_mut());
+            ctx.prepared.take_into(store, count, &mut incoming);
+            let outcome = merge_collision(
                 store,
                 node_idx,
                 route_hash,
                 old_entries,
                 adhash,
-                incoming,
+                &mut incoming,
                 ctx,
-            )
+            );
+            *ctx.collision_incoming_mut() = incoming;
+            outcome
         }
     }
 }
@@ -221,11 +225,18 @@ where
         adhash_delta,
     } = merged;
 
+    let mut growth_rebuild = mem::take(ctx.growth_rebuild_mut());
     let level = ctx.level_mut(shift);
-    let (new_data, data_changed) =
-        place_inline_entries(store, parts, data_map, &mut level.inline_entries);
+    let (new_data, data_changed) = place_inline_entries(
+        store,
+        parts,
+        data_map,
+        &mut level.inline_entries,
+        &mut growth_rebuild,
+    );
     let (new_children, children_changed) =
         place_children(store, parts, node_map, &mut level.children);
+    *ctx.growth_rebuild_mut() = growth_rebuild;
 
     debug_assert!(
         data_map & node_map == 0,
@@ -272,11 +283,17 @@ where
 /// [`replace_entries`] call instead of rebuilding the whole block one slot at
 /// a time. Returns the block that holds the entries after commit and whether
 /// any slot in it actually changed.
+///
+/// `growth_rebuild` is this rebuild's scratch, on loan from `ctx` for the
+/// call: used only in the growth branch, where it holds the full replacement
+/// block, survivor by survivor, until the drain hands it to
+/// [`ChampStore::alloc_entries`], and must start empty.
 fn place_inline_entries<K, V, S>(
     store: &mut S,
     parts: InnerParts<K, V>,
     data_map: u32,
     inline_entries: &mut Vec<PendingInlineEntry<K, V>>,
+    growth_rebuild: &mut Vec<Entry<K, V>>,
 ) -> (Block<Entry<K, V>>, bool)
 where
     K: Clone,
@@ -294,14 +311,18 @@ where
         replace_entries(store, parts.data, changes)
     } else {
         store.tracer_mut().copy_entry_block();
-        let materialized: Vec<_> = inline_entries
-            .drain(..)
-            .map(|entry| match entry {
+        debug_assert!(
+            growth_rebuild.is_empty(),
+            "growth-rebuild scratch starts each rebuild empty"
+        );
+        for entry in inline_entries.drain(..) {
+            let entry = match entry {
                 PendingInlineEntry::Reuse(idx) => clone_entry(store, idx),
                 PendingInlineEntry::Owned(entry) => entry,
-            })
-            .collect();
-        (store.alloc_entries(materialized), true)
+            };
+            growth_rebuild.push(entry);
+        }
+        (store.alloc_entries(growth_rebuild.drain(..)), true)
     }
 }
 

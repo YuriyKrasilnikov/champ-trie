@@ -107,7 +107,7 @@ where
 /// Builds a CHAMP root from already prepared entries.
 pub fn build_prepared_root<K, V, S>(
     store: &mut S,
-    prepared: PreparedBuildInput<K, V>,
+    mut prepared: PreparedBuildInput<K, V>,
 ) -> BulkBuildOutcome<K, V>
 where
     S: ChampStore<K, V>,
@@ -121,7 +121,7 @@ where
     }
 
     let mut scratch = store.take_build_scratch();
-    let root = build_prepared_node(store, prepared.entries, 0, &mut scratch);
+    let root = build_prepared_node(store, &mut prepared.entries, 0, &mut scratch);
     store.return_build_scratch(scratch);
     debug_assert_eq!(root.adhash, prepared.adhash);
     BulkBuildOutcome {

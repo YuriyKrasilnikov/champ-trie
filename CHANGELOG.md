@@ -169,6 +169,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   predecessor left a 99 999-entry leftover measured 17.24 s before this
   change; overwrites of 25 000, 50 000, and 100 000 keys under the same
   leftover condition now grow wall time within 2.5x per doubling.
+- A collision-node merge's own share of the batch, an inner node's rebuilt
+  inline-entry block when its data map grows, and the entries a batch
+  bucket contributes to a freshly built subtree all route through
+  `MergeScratch` pools instead of a fresh `Vec` per node;
+  `tree_builder::build_prepared_node` now drains its caller's buffer in
+  place instead of taking ownership of it, so the pooled buffer comes back
+  empty for the next node. Measured with `examples/opsprobe.rs` on one
+  host, allocations per operation: a 100 000-entry disjoint extend against
+  an existing map 0.563 to 0.003, and a batch of forced full-hash
+  collisions 0.128 to 0.004, both now under the 0.1 target; a batch under
+  a held checkpoint 0.770 to 0.279, still above it — every touched node,
+  entry and child block there is a required copy-on-write copy or a fresh
+  subtree allocation under the held checkpoint, not pooled scratch. The
+  100 000-entry direct build and full-overlap overwrite batch figures are
+  unchanged.
 
 ### Added
 
