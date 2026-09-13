@@ -181,3 +181,123 @@ fn a_claimed_node_survives_a_thousand_panicking_preparations() {
         "reusing the node must not grow the nodes arena"
     );
 }
+
+/// A discarded plan reverts the claim `try_reuse` handed out, but not the
+/// unrelated dead-deque candidates the same call reclassified along the
+/// way. With a non-empty dead deque of nodes that die under a held
+/// checkpoint and become unprotected once it releases, `reusable` and
+/// `allocated` return to where they started on every failing repetition,
+/// `dead_tracking_bytes` only ever falls, and it settles from the second
+/// repetition on: the first repetition's `try_reuse` call reclassifies
+/// every reachable candidate it will ever reclassify.
+#[test]
+fn a_discarded_plan_stabilizes_dead_tracking_bytes() {
+    let buckets = fragment_buckets(20_000);
+    let mut forkable: Vec<u32> = buckets
+        .iter()
+        .filter(|(_, keys)| keys.len() >= 2)
+        .map(|(&fragment, _)| fragment)
+        .collect();
+    forkable.sort_unstable();
+    assert!(
+        forkable.len() >= 4,
+        "need four disjoint colliding top-level fragments within the scan window"
+    );
+    let collapse_fragment_1 = forkable[0];
+    let collapse_fragment_2 = forkable[1];
+    // `claim_fragment` sits strictly below `fork_fragment`, so the batch's
+    // per-fragment loop (ascending order) allocates and claims the fresh
+    // child this pair forces before it ever reaches the fork that clones
+    // `victim` and panics.
+    let claim_fragment = forkable[2];
+    let fork_fragment = forkable[forkable.len() - 1];
+
+    let mut map: ChampMap<ForcedKey, ArmedValue> = ChampMap::new();
+    map.insert(buckets[&collapse_fragment_1][0].clone(), ArmedValue::new(1));
+    map.insert(buckets[&collapse_fragment_1][1].clone(), ArmedValue::new(2));
+    map.insert(buckets[&collapse_fragment_2][0].clone(), ArmedValue::new(3));
+    map.insert(buckets[&collapse_fragment_2][1].clone(), ArmedValue::new(4));
+    // Both children die under `cp`, landing in the dead deque protected by
+    // it rather than free at once; releasing `cp` leaves both unprotected,
+    // so a later allocation's `try_reuse` call can reclassify them.
+    let cp = map.checkpoint();
+    map.remove(&buckets[&collapse_fragment_1][1].clone());
+    map.remove(&buckets[&collapse_fragment_2][1].clone());
+    drop(cp);
+
+    let batch_a = buckets[&claim_fragment][0].clone();
+    let batch_b = buckets[&claim_fragment][1].clone();
+
+    let victim_value = ArmedValue::new(5);
+    let armed = victim_value.armed_handle();
+    map.insert(buckets[&fork_fragment][0].clone(), victim_value);
+    let attacker = buckets[&fork_fragment][1].clone();
+
+    let before = map.memory_report();
+    assert!(
+        before.dead_tracking_bytes.nodes > 0,
+        "the collapsed children must still be tracked as dead, unprotected"
+    );
+
+    let mut previous = None;
+    for repetition in 0..1000 {
+        armed.store(true, Ordering::SeqCst);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            map.batch_extend([
+                (batch_a.clone(), ArmedValue::new(10)),
+                (batch_b.clone(), ArmedValue::new(11)),
+                (attacker.clone(), ArmedValue::new(12)),
+            ]);
+        }));
+        armed.store(false, Ordering::SeqCst);
+        assert!(
+            result.is_err(),
+            "the batch must expose the injected clone panic"
+        );
+
+        let after = map.memory_report();
+        assert_eq!(
+            after.reusable, before.reusable,
+            "reusable slots drifted after a discarded plan"
+        );
+        assert_eq!(
+            after.allocated, before.allocated,
+            "allocated slots drifted after a discarded plan"
+        );
+        assert!(
+            after.dead_tracking_bytes.nodes <= before.dead_tracking_bytes.nodes,
+            "dead_tracking_bytes.nodes must never rise across a discarded plan"
+        );
+        if let Some(previous) = previous {
+            assert_eq!(
+                after.dead_tracking_bytes, previous,
+                "repetition {repetition}: dead_tracking_bytes must be stable \
+                 from the second failing repetition on"
+            );
+        }
+        previous = Some(after.dead_tracking_bytes);
+        assert_eq!(
+            map.len(),
+            3,
+            "content must be unchanged by a discarded plan"
+        );
+    }
+
+    // A successful batch now reuses the node a thousand discarded plans
+    // only claimed and lost.
+    let before_success = map.memory_report();
+    map.batch_extend([
+        (batch_a, ArmedValue::new(20)),
+        (batch_b, ArmedValue::new(21)),
+    ]);
+    let after_success = map.memory_report();
+    assert_eq!(
+        after_success.reusable.nodes,
+        before_success.reusable.nodes - 1,
+        "the successful batch must reuse the node every discarded plan only claimed and lost"
+    );
+    assert_eq!(
+        after_success.allocated.nodes, before_success.allocated.nodes,
+        "reusing the node must not grow the nodes arena"
+    );
+}

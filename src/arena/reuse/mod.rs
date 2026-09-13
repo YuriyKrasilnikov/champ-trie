@@ -122,10 +122,21 @@ struct DeadBlock<H> {
 /// or the dead deque, on loan to the plan that claimed it until that plan
 /// either commits, settling the claim into the persistent reuse journal with
 /// [`ReuseState::settle_claim`], or discards, returning the handle to
-/// exactly where it came from with [`ReuseState::restore_claim`]. Neither
-/// the free list, the dead deque, nor the journal reflects a claim in
-/// between: an operation that never reaches either call leaves this state
-/// exactly as it read it.
+/// exactly where it came from with [`ReuseState::restore_claim`].
+///
+/// Discarding undoes the claim itself: the
+/// [`reusable`](crate::MemoryReport::reusable) and
+/// [`allocated`](crate::MemoryReport::allocated) slots a memory report
+/// counts end exactly where they started. It does not undo [`try_reuse`]'s
+/// own reclassification of the other candidates it inspected in the same
+/// call — a still-dead one promoted to the free list, or a still-protected
+/// one rotated to the back of the dead deque — since neither one is this
+/// claim.
+/// [`dead_tracking_bytes`](crate::MemoryReport::dead_tracking_bytes) can
+/// therefore come out of a discarded plan lower than it went in, never
+/// higher, and repeating the same failing operation settles it: unchanged
+/// from the second repetition on, once every reachable candidate the first
+/// repetition could reclassify already has been.
 #[derive(Clone, Copy)]
 pub(super) struct Claim<H> {
     handle: H,
@@ -299,11 +310,11 @@ impl<H: Handle> ReuseState<H> {
     /// and checked against `registry` — one no longer protected becomes
     /// free and, if its width matches, is returned directly instead of
     /// round-tripping through the free list; one still protected is rotated
-    /// to the back for a later attempt. The returned [`Claim`] is on loan:
-    /// neither the free list, the dead deque, nor the reuse journal changes
-    /// again until the caller settles or restores it. Returns `None` when
-    /// neither source has a usable candidate, leaving the caller to
-    /// allocate fresh.
+    /// to the back for a later attempt. A candidate promoted or rotated this
+    /// way, rather than matched, is not part of the returned [`Claim`]: see
+    /// its documentation for what [`restore_claim`](Self::restore_claim)
+    /// does and does not undo. Returns `None` when neither source has a
+    /// usable candidate, leaving the caller to allocate fresh.
     pub(super) fn try_reuse(
         &mut self,
         width: usize,
@@ -384,7 +395,9 @@ impl<H: Handle> ReuseState<H> {
     /// window, or the front of the dead deque, under its original window,
     /// when it came from there — the same end [`try_reuse`]'s bounded
     /// inspection window reaches first. Used when the plan that claimed it
-    /// discards instead of committing.
+    /// discards instead of committing. Reverses exactly this one claim; see
+    /// [`Claim`]'s documentation for what the same [`try_reuse`] call may
+    /// also have done to other candidates, which this does not touch.
     pub(super) fn restore_claim(&mut self, claim: Claim<H>, budget: usize) {
         match claim.window {
             None => self.push_free(claim.handle, budget),
