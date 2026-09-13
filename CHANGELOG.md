@@ -81,11 +81,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running maximum carried over from an earlier one — driven by the entry
   buffer, the plan's entry targets and node fingerprint patches; measured
   on one host with `examples/memprobe.rs`.
-- `MemoryReport` gains `scratch: ScratchCounts`: the
-  capacity and per-item byte size of each scratch buffer a map's memory
-  policy governs (the entry buffer, entry targets, node fingerprint
-  patches, node record patches, child patches, and the plan's
-  distinctness scratch); `capacity_bytes` now includes it.
+- `MemoryReport` gains `scratch: ScratchCounts`, `#[non_exhaustive]` like
+  `MemoryPolicy`, of `BufferCounts` fields (also `#[non_exhaustive]`): the
+  capacity and per-item byte size of the entry buffer, entry targets, node
+  fingerprint patches, node record patches, child patches, and the plan's
+  distinctness scratch; `capacity_bytes` now includes it.
 - A node, entry or child slot no longer reachable from the
   live trie, and outside every held checkpoint's reach, is offered to the
   next allocation of matching width instead of always growing the arena.
@@ -120,19 +120,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cap disabled, since sixty-four mebibytes already covers every death
   this build produces); measured on one host with
   `examples/memprobe.rs`.
-- **Breaking:** `MemoryReport`, `ScratchCounts`, `BufferCounts`, and
-  `CheckpointCounts` are `#[non_exhaustive]`, matching `MemoryPolicy`:
-  external code can no longer build one by struct literal or match one
-  exhaustively, so a later field addition to any of them is no longer a
-  breaking change. `ArenaCounts` stays exhaustive: its three fields mirror
-  the map's fixed nodes/entries/children arena split.
-- **Breaking:** A batch or single-key write plan checks that no two
-  planned writes into the same arena name the same slot, using one bit
-  per slot: a repeat is rejected wherever it sits among interleaved
-  writes, and every bit a check sets is cleared again immediately
-  afterward — by a guard, on the success path and on a panic alike — so
-  nothing from one plan's check can affect a later plan naming the same
-  slot. `ScratchCounts`' `entry_target_bits`, `node_patch_bits`, and
+- A batch or single-key write plan checks that no two planned writes into
+  the same arena name the same slot, using one bit per slot: a repeat is
+  rejected wherever it sits among interleaved writes, and every bit a
+  check sets is cleared again immediately afterward — by a guard, on the
+  success path and on a panic alike — so nothing from one plan's check
+  can affect a later plan naming the same slot. `ScratchCounts`'
+  `entry_target_bits`, `node_patch_bits`, and
   `child_patch_bits` report each bitmap's reserved capacity.
 - A batch merge's per-depth entry and child buffers, and a freshly built
   subtree's own per-depth buffers, live on the map's storage instead of
@@ -203,11 +197,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arena that rejected it (`CheckpointArena`) and the saved and current
   lengths. `rollback` keeps its panicking contract on top of it. Both are
   available on `ChampMapSync` through its dereference.
-- `ChampMap::memory_report` returns a `MemoryReport`: allocated, live and
-  reserved slots of the three arenas (`ArenaCounts`) with the byte size of
-  one slot in each, so the storage a rebuild would reclaim can be read
-  before deciding to rebuild, and the checkpoint records the map keeps
-  (`CheckpointCounts`).
+- `ChampMap::memory_report` returns a `MemoryReport`, `#[non_exhaustive]`
+  like `MemoryPolicy`: allocated, live and reserved slots of the three
+  arenas (`ArenaCounts`) with the byte size of one slot in each, so the
+  storage a rebuild would reclaim can be read before deciding to rebuild,
+  and the checkpoint records the map keeps (`CheckpointCounts`, also
+  `#[non_exhaustive]`).
 - `examples/memprobe.rs` measures a map's footprint by allocator windows
   and prints one JSON line per workload.
 
