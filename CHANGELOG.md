@@ -126,17 +126,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exhaustively, so a later field addition to any of them is no longer a
   breaking change. `ArenaCounts` stays exhaustive: its three fields mirror
   the map's fixed nodes/entries/children arena split.
-- **Breaking:** A plan's distinctness checks cover the whole plan through
-  one generation mark per arena slot instead of a bitmap or a
-  sort-and-clear scratch buffer: each slot records the id of the last
-  plan that touched it, so a repeat is rejected wherever it sits among
-  interleaved writes, and a mark left by a rejected or already-applied
-  plan is inert with no separate clearing pass. A rejected plan used to
-  leave its bitmap or scratch buffer set, so a later legitimate write to
-  the same slot was rejected in turn; a mark's generation makes that
-  impossible. `ScratchCounts` drops `distinct_scratch` and
-  `entry_target_bitmap` for `entry_target_marks`, `node_patch_marks`, and
-  `child_patch_marks`.
+- **Breaking:** A batch or single-key write plan checks that no two
+  planned writes into the same arena name the same slot, using one bit
+  per slot: a repeat is rejected wherever it sits among interleaved
+  writes, and every bit a check sets is cleared again immediately
+  afterward — by a guard, on the success path and on a panic alike — so
+  nothing from one plan's check can affect a later plan naming the same
+  slot. `ScratchCounts`' `entry_target_marks`, `node_patch_marks`, and
+  `child_patch_marks` report each bitmap's reserved capacity.
 - A batch merge's per-depth entry and child buffers, and a freshly built
   subtree's own per-depth buffers, live on the map's storage instead of
   being rebuilt for every `batch_extend` or bulk build; the subtree-build
@@ -149,41 +146,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `safe-bump` dependency raised to `0.3.3`: `Arena::alloc_block` writes
   each item straight into the arena under a drop guard instead of
   collecting the iterator into a vector of its own first, so a panicking
-  iterator leaves the arena exactly as it was. `alloc_entries`,
-  `alloc_children`, and a full-hash collision merge now collect a fresh
-  block's values into buffers that stay warm across calls instead of a
-  new one every time. Measured with `examples/opsprobe.rs` on one host,
-  allocations per operation: a 100 000-entry direct build 0.373 to 0.001,
-  a 100 000-entry full-overlap overwrite batch 0.0009 to 0.0007, and a
-  warmed single-key overwrite stays at 0; a 100 000-entry disjoint extend
-  against an existing map 0.864 to 0.563, a batch under a held checkpoint
-  0.941 to 0.770, and a batch of forced full-hash collisions 0.379 to
-  0.128 — these three still allocate roughly once per fragment landing on
-  unoccupied trie space or a still-colliding bucket rather than once per
-  key, keeping them above 0.1 allocations per operation.
-- `adopt_entries` drains any entry an earlier commit's interrupted cleanup
-  left in the entry buffer before adopting a new batch, instead of
-  appending the batch behind it: every `take_prepared_entry` call a batch
-  makes is now O(1) regardless of how large that leftover was, rather than
-  O(leftover) per call. A 100 000-key full-overlap overwrite whose
-  predecessor left a 99 999-entry leftover measured 17.24 s before this
-  change; overwrites of 25 000, 50 000, and 100 000 keys under the same
-  leftover condition now grow wall time within 2.5x per doubling.
-- A collision-node merge's own share of the batch, an inner node's rebuilt
-  inline-entry block when its data map grows, and the entries a batch
-  bucket contributes to a freshly built subtree all route through
-  `MergeScratch` pools instead of a fresh `Vec` per node;
-  `tree_builder::build_prepared_node` now drains its caller's buffer in
-  place instead of taking ownership of it, so the pooled buffer comes back
+  iterator leaves the arena exactly as it was. `alloc_entries` and
+  `alloc_children` collect a fresh block's values into buffers that stay
+  warm across calls instead of a new one every time; the copy-on-write
+  arm of a same-length entry or child block replacement stages into
+  those same two buffers, and a batch merge's list of actually changed
+  child pointers, a full-hash collision merge's matched entries and
+  rebuilt block, an inner node's rebuilt inline-entry block, and the
+  entries a batch bucket contributes to a freshly built subtree each get
+  their own pool on `MergeScratch` instead of a fresh `Vec` per node.
+  `tree_builder::build_prepared_node` drains its caller's buffer in place
+  instead of taking ownership of it, so the pooled buffer comes back
   empty for the next node. Measured with `examples/opsprobe.rs` on one
-  host, allocations per operation: a 100 000-entry disjoint extend against
-  an existing map 0.563 to 0.003, and a batch of forced full-hash
-  collisions 0.128 to 0.004, both now under the 0.1 target; a batch under
-  a held checkpoint 0.770 to 0.279, still above it — every touched node,
-  entry and child block there is a required copy-on-write copy or a fresh
-  subtree allocation under the held checkpoint, not pooled scratch. The
-  100 000-entry direct build and full-overlap overwrite batch figures are
-  unchanged.
+  host, allocations per operation: a 100 000-entry direct build 0.373 to
+  0.001, a 100 000-entry full-overlap overwrite batch 0.0009 to 0.0008,
+  a 100 000-entry disjoint extend against an existing map 0.864 to
+  0.003, a batch of forced full-hash collisions 0.379 to 0.004, a
+  50 000-entry batch half overlapping an existing map under one held
+  checkpoint 0.941 to 0.006, and a warmed single-key overwrite stays at
+  0 up to a 1 000 000-key map under the default memory policy.
+- `batch_extend` drains any entry an earlier commit's interrupted
+  cleanup left in the entry buffer as its first step, before it builds
+  its own batch, so a leftover value's panicking destructor can never
+  run alongside a freshly prepared batch on the same unwind.
+  `adopt_entries` is O(1) unconditionally, checked by a debug assertion
+  that the buffer is already empty, so every `take_prepared_entry` call
+  a batch makes stays O(1) regardless of how large a leftover was rather
+  than O(leftover) per call. Overwrites of 25 000, 50 000, and 100 000
+  keys under a same-size leftover from an earlier interrupted overwrite
+  grow wall time within 2.5x per doubling, measured on one host with
+  `tests/batch/leftover_scaling.rs`.
 
 ### Added
 
