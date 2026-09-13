@@ -9,6 +9,10 @@ use crate::store::ChampStore;
 
 use super::PendingInlineEntry;
 
+/// A collision-node merge's two scratch buffers, borrowed independently so
+/// one can be drained while the other is pushed into.
+type CollisionScratch<'a, K, V> = (&'a mut Vec<(usize, Entry<K, V>)>, &'a mut Vec<Entry<K, V>>);
+
 /// Fragment scratch for one trie depth, reused by every node visited at that
 /// depth: a depth-first merge rebuilds at most one node per depth at a time,
 /// so the whole operation needs one buffer pair per trie level rather than a
@@ -26,12 +30,26 @@ pub(super) struct LevelScratch<K, V> {
 /// time.
 pub struct MergeScratch<K, V> {
     levels: Vec<LevelScratch<K, V>>,
+    /// Old positions a collision-node merge has matched to an incoming
+    /// entry, in ascending position order: at most one collision merge ever
+    /// runs at a time, since it visits no child of its own, so one pool
+    /// serves every collision node the whole operation touches. Empty
+    /// between merges; absent until the first collision merge ever needs
+    /// one.
+    collision_changes: Vec<(usize, Entry<K, V>)>,
+    /// A collision-node merge's full replacement block, built survivor by
+    /// survivor and then handed to
+    /// [`ChampStore::alloc_entries`](crate::store::ChampStore::alloc_entries)
+    /// by the drain, the same lifetime and pooling rule as
+    /// `collision_changes`.
+    collision_rebuilt: Vec<Entry<K, V>>,
 }
 
 impl<K, V> MergeScratch<K, V> {
     /// Returns a scratch pool sized for every live trie depth, each level's
     /// buffers pre-sized to 32, the most an inner node's bitmap can ever
-    /// hold, so neither buffer ever regrows.
+    /// hold, so neither buffer ever regrows. The collision-merge buffers
+    /// start empty: most operations touch no collision node at all.
     #[must_use]
     pub fn new() -> Self {
         let levels = node::MAX_SHIFT / node::BITS_PER_LEVEL + 1;
@@ -43,6 +61,8 @@ impl<K, V> MergeScratch<K, V> {
                     children: Vec::with_capacity(32),
                 })
                 .collect(),
+            collision_changes: Vec::new(),
+            collision_rebuilt: Vec::new(),
         }
     }
 
@@ -51,7 +71,20 @@ impl<K, V> MergeScratch<K, V> {
         &mut self.levels[index]
     }
 
-    /// Bytes reserved by every level's inline-entry and child buffers.
+    /// Returns the collision-merge matched-position buffer, on its own so a
+    /// caller that only needs it does not also borrow `collision_rebuilt`.
+    const fn collision_changes_mut(&mut self) -> &mut Vec<(usize, Entry<K, V>)> {
+        &mut self.collision_changes
+    }
+
+    /// Returns both collision-merge buffers as independent borrows, so a
+    /// caller can drain one while pushing into the other.
+    const fn collision_scratch_mut(&mut self) -> CollisionScratch<'_, K, V> {
+        (&mut self.collision_changes, &mut self.collision_rebuilt)
+    }
+
+    /// Bytes reserved by every level's inline-entry and child buffers, and
+    /// by the collision-merge buffers.
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {
         self.levels
@@ -60,7 +93,9 @@ impl<K, V> MergeScratch<K, V> {
                 level.inline_entries.capacity() * mem::size_of::<PendingInlineEntry<K, V>>()
                     + level.children.capacity() * mem::size_of::<Idx<Node<K, V>>>()
             })
-            .sum()
+            .sum::<usize>()
+            + self.collision_changes.capacity() * mem::size_of::<(usize, Entry<K, V>)>()
+            + self.collision_rebuilt.capacity() * mem::size_of::<Entry<K, V>>()
     }
 }
 
@@ -143,6 +178,16 @@ impl<K, V> MergeCtx<K, V> {
     /// Returns this depth's reusable [`LevelScratch`].
     pub(super) fn level_mut(&mut self, shift: u32) -> &mut LevelScratch<K, V> {
         self.scratch.level_mut(shift)
+    }
+
+    /// Returns the collision-merge matched-position buffer.
+    pub(super) const fn collision_changes_mut(&mut self) -> &mut Vec<(usize, Entry<K, V>)> {
+        self.scratch.collision_changes_mut()
+    }
+
+    /// Returns both collision-merge buffers as independent borrows.
+    pub(super) const fn collision_scratch_mut(&mut self) -> CollisionScratch<'_, K, V> {
+        self.scratch.collision_scratch_mut()
     }
 
     /// Returns this merge's per-depth scratch to `store` for a later merge

@@ -139,7 +139,15 @@ where
             adhash,
         } => {
             let incoming = ctx.prepared.take(store, count);
-            merge_collision(store, node_idx, route_hash, old_entries, adhash, incoming)
+            merge_collision(
+                store,
+                node_idx,
+                route_hash,
+                old_entries,
+                adhash,
+                incoming,
+                ctx,
+            )
         }
     }
 }

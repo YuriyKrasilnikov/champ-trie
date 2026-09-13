@@ -8,16 +8,26 @@ use crate::node::{self, Entry, Node};
 use crate::ops::blocks::{clone_entry, replace_entries};
 use crate::store::ChampStore;
 
-use super::BatchMergeOutcome;
+use super::{BatchMergeOutcome, MergeCtx};
 
 /// Merges a non-empty batch bucket into a full-hash collision node.
+///
+/// `incoming` carries this bucket's own entries; each old position is
+/// checked against whatever remains of it, and a match is
+/// [`Vec::swap_remove`]d in place — order among the still-unmatched
+/// candidates does not matter, since every one of them carries a distinct
+/// key. Whatever is left once every old position has been checked is exactly
+/// the bucket's own additions to this node. Both scratch buffers this merge
+/// uses come from `ctx`, on loan for the whole operation, so a full-hash
+/// collision never allocates its own working storage.
 pub fn merge_collision<K, V, S>(
     store: &mut S,
     idx: Idx<Node<K, V>>,
     node_hash: u64,
     old_entries: Block<Entry<K, V>>,
     adhash: u64,
-    incoming: Vec<Entry<K, V>>,
+    mut incoming: Vec<Entry<K, V>>,
+    ctx: &mut MergeCtx<K, V>,
 ) -> BatchMergeOutcome<K, V>
 where
     K: Eq + Clone,
@@ -26,66 +36,64 @@ where
 {
     debug_assert!(incoming.iter().all(|entry| entry.route_hash == node_hash));
     let len = old_entries.len();
-    let mut pending: Vec<Option<Entry<K, V>>> = incoming.into_iter().map(Some).collect();
-    let mut replacements: Vec<Option<Entry<K, V>>> = (0..len).map(|_| None).collect();
     let mut adhash_delta = 0_u64;
 
-    for (i, replacement_slot) in replacements.iter_mut().enumerate() {
-        let old_entry_idx = node::block_index(old_entries, i);
+    let matched = ctx.collision_changes_mut();
+    debug_assert!(
+        matched.is_empty(),
+        "collision scratch starts each merge empty"
+    );
+    for old_position in 0..len {
+        let old_entry_idx = node::block_index(old_entries, old_position);
         let old_contribution = store.get_entry(old_entry_idx).contribution;
         store.tracer_mut().read_entry();
-        let mut replacement = None;
-        for (pending_idx, entry) in pending.iter_mut().enumerate() {
-            let Some(candidate) = entry.as_ref() else {
-                continue;
-            };
+        let mut matched_at = None;
+        for (candidate_index, candidate) in incoming.iter().enumerate() {
             store.tracer_mut().compare_key();
-            let matches_old = {
-                let old_entry = store.get_entry(old_entry_idx);
-                candidate.route_hash == old_entry.route_hash && candidate.key == old_entry.key
-            };
-            if matches_old {
-                replacement = Some(pending_idx);
+            let old_entry = store.get_entry(old_entry_idx);
+            if candidate.route_hash == old_entry.route_hash && candidate.key == old_entry.key {
+                matched_at = Some(candidate_index);
                 break;
             }
         }
-
-        if let Some(pending_idx) = replacement {
-            let entry = pending[pending_idx].take().expect("replacement entry");
-            adhash_delta =
-                adhash_delta.wrapping_add(entry.contribution.wrapping_sub(old_contribution));
-            *replacement_slot = Some(entry);
-        }
+        let Some(candidate_index) = matched_at else {
+            continue;
+        };
+        let entry = incoming.swap_remove(candidate_index);
+        adhash_delta = adhash_delta.wrapping_add(entry.contribution.wrapping_sub(old_contribution));
+        matched.push((old_position, entry));
     }
 
-    let new_entries: Vec<Entry<K, V>> = pending.into_iter().flatten().collect();
-    let added = new_entries.len();
-    for entry in &new_entries {
+    let added = incoming.len();
+    for entry in &incoming {
         adhash_delta = adhash_delta.wrapping_add(entry.contribution);
     }
 
     // A collision node only grows when the batch carries a key absent from
     // it; whenever it stays the same length, one `replace_entries` call
     // places every replaced position instead of rebuilding the whole block.
-    let (entries, changed) = if new_entries.is_empty() {
-        let changes = replacements
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, replacement)| replacement.map(|entry| (i, entry)));
-        replace_entries(store, old_entries, changes)
+    let (entries, changed) = if incoming.is_empty() {
+        let matched = ctx.collision_changes_mut();
+        replace_entries(store, old_entries, matched.drain(..))
     } else {
-        let mut merged = Vec::with_capacity(len + added);
-        for (i, replacement) in replacements.into_iter().enumerate() {
-            match replacement {
-                Some(entry) => merged.push(entry),
-                None => merged.push(clone_entry(store, node::block_index(old_entries, i))),
-            }
-        }
-        merged.extend(new_entries);
         let _serialized_len =
-            u32::try_from(merged.len()).expect("collision node length exceeds u32 capacity");
+            u32::try_from(len + added).expect("collision node length exceeds u32 capacity");
         store.tracer_mut().copy_entry_block();
-        (store.alloc_entries(merged), true)
+        let (matched, rebuilt) = ctx.collision_scratch_mut();
+        debug_assert!(
+            rebuilt.is_empty(),
+            "collision scratch starts each merge empty"
+        );
+        let mut matched = matched.drain(..).peekable();
+        for old_position in 0..len {
+            let entry = match matched.next_if(|&(pos, _)| pos == old_position) {
+                Some((_, entry)) => entry,
+                None => clone_entry(store, node::block_index(old_entries, old_position)),
+            };
+            rebuilt.push(entry);
+        }
+        rebuilt.append(&mut incoming);
+        (store.alloc_entries(rebuilt.drain(..)), true)
     };
 
     if !changed && adhash_delta == 0 {
