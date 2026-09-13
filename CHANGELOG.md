@@ -55,8 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sequence numbers and, per arena, an index of the same records ordered by
   saved length; the newest held, undiscarded record bounds the slots
   mutations may write in place, and a copied node or block below that
-  bound checks its own protection against that length index in O(log H) —
-  a range probe, not a walk from the oldest held checkpoint — so a
+  bound checks its own protection against that length index in O(log H),
+  one range probe over the held checkpoints ordered by that length, so a
   mutation's own registry work is O(D log H) for the D nodes and blocks it
   copies. `rollback` is O(q + k + log H) for q discarded checkpoints, k
   truncated items, and one split of the ordered set and the length index.

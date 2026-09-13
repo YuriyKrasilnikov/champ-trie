@@ -28,7 +28,7 @@ pub(super) struct Slots {
     /// membership as the `head`..`tail` list, ordered for a range query.
     pub(super) held_seqs: BTreeSet<Seq>,
     /// The same membership again, ordered by saved length per arena, so
-    /// `protection_at` answers by range query instead of a linear walk.
+    /// `protection_at` answers by range query.
     pub(super) by_len: LenIndices,
     /// Records touched by releases and rollbacks.
     #[cfg(test)]
@@ -46,8 +46,8 @@ pub(super) struct Slots {
 /// A held record's saved length is nondecreasing in sequence order (see the
 /// module doc one level up), so for any one arena this order coincides with
 /// sequence order: the entry with the smallest saved length exceeding a
-/// position is the oldest held record reaching it, found by one range probe
-/// instead of walking from the oldest record forward.
+/// position is the oldest held record reaching it, found by one range
+/// probe.
 pub(super) struct LenIndices {
     nodes: BTreeSet<(usize, Seq)>,
     entries: BTreeSet<(usize, Seq)>,

@@ -245,9 +245,9 @@ impl<H: Handle> ReuseState<H> {
 
     /// Adds `handle` to the free list, grouped by width, unless doing so
     /// would push this state's tracking bytes past `budget`. Filling a width
-    /// bucket [`try_reuse`] had emptied and kept warm counts against
-    /// `empty_free_buckets`, the same as a fresh bucket for a new width
-    /// never did.
+    /// bucket [`try_reuse`] had kept warm, mapped to an empty `Vec`,
+    /// decrements `empty_free_buckets`; a bucket freshly created for a width
+    /// with no existing entry does not touch that count.
     fn push_free(&mut self, handle: H, budget: usize) {
         if self.tracked_bytes + size_of::<H>() > budget {
             return;
@@ -377,10 +377,9 @@ impl<H: Handle> ReuseState<H> {
     }
 
     /// Settles a claim [`try_reuse`] handed out once the plan that claimed it
-    /// has published: the reuse is journaled, within `budget`, exactly as
-    /// [`record_reuse`](Self::record_reuse) always journaled it before a
-    /// claim was on loan, so a later rollback to a checkpoint created before
-    /// this moment can undo it.
+    /// has published: the reuse is journaled through
+    /// [`record_reuse`](Self::record_reuse), within `budget`, so a later
+    /// rollback to a checkpoint created before this moment can undo it.
     pub(super) fn settle_claim(
         &mut self,
         claim: Claim<H>,

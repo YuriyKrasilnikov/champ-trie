@@ -298,9 +298,8 @@ impl Registry {
     /// the oldest one already exceeds it, O(H) when none does.
     ///
     /// Exercised directly by the schedule model in the test suite;
-    /// production code composes the same records through
-    /// [`protection_at`](Self::protection_at) instead, which answers under
-    /// one lock rather than two.
+    /// production code answers the same question through
+    /// [`protection_at`](Self::protection_at), under one lock acquisition.
     #[cfg(test)]
     pub fn oldest_held_with_lens_above(&self, arena: CheckpointArena, idx: usize) -> Option<Seq> {
         self.locked(|slots| {

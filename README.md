@@ -291,8 +291,7 @@ block it copies below the checkpoint front the same way a single-key
 mutation does, so its own D — the count of those copies — scales with the
 batch's own footprint rather than with a single key's route; each still
 settles against the registry in O(log H), by a range probe of held
-checkpoints ordered by saved length per arena rather than a walk from the
-oldest one.
+checkpoints ordered by saved length per arena.
 
 ### Trait bounds
 
