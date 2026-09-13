@@ -77,10 +77,24 @@ fn overwriting_a_million_keys_stays_within_the_registered_scratch_budget() {
     map.batch_extend((0..count).map(|key| (key, key + 1)));
     let peak = PEAK.load(Ordering::Relaxed);
 
-    // Entry buffer (32 B/entry) plus entry targets (16 B/entry), the
-    // dominant terms of the write plan's own pre-registered scratch, plus a
-    // 16 MiB allowance for fingerprint patches and distinct scratch.
-    let registered_budget = count * 48 + 16 * 1024 * 1024;
+    let entry_bytes = bytes(map.memory_report().slot_bytes.entries);
+    let (_, entries_arena_len, _) = map.arena_len();
+
+    // Entry buffer (one entry slot per key) plus entry targets (half an
+    // entry slot per key), the dominant terms of the write plan's own
+    // pre-registered scratch.
+    let entries_and_targets = (count + count / 2) * entry_bytes;
+    // Fingerprint patches, node and child patches, and their distinctness
+    // scratch, each reserved at the next power-of-two capacity: 16 MiB
+    // covers all of them together.
+    let patch_scratch = 16 * 1024 * 1024;
+    // Entry-target distinctness bitmap: one bit per slot of the entries
+    // arena, correctness scratch rather than plan-sized scratch.
+    let bitmap = bytes(entries_arena_len).div_ceil(8);
+    // First allocation of the batch merge's per-depth entry and child
+    // pools, warmed once and reused by later batches.
+    let merge_pools = 64 * 1024;
+    let registered_budget = entries_and_targets + patch_scratch + bitmap + merge_pools;
     let over = peak
         .saturating_sub(live_before)
         .saturating_sub(registered_budget);
