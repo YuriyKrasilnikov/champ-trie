@@ -16,9 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same `insert` call when they were rewritten in place; previously every
   displaced entry stayed in the arena until a rollback, a rebuild or the
   map's drop. Below a live checkpoint nothing changes. One million single
-  inserts of `u64` pairs peak at 327 MiB resident against 2031 MiB on
-  0.3.0, measured on one host with `examples/memprobe.rs`, and overwriting
-  existing keys afterwards allocates nothing.
+  inserts of `u64` pairs peak at 68 MiB resident against 2031 MiB on
+  0.3.0 — the in-place rewrite alone accounts for 2031 to 327 MiB, the
+  dead-block reuse described below for the rest — measured on one host
+  with `examples/memprobe.rs`, and overwriting existing keys afterwards
+  allocates nothing.
 - **Breaking:** `batch_extend` follows the same rule: it prepares the whole
   merge — hashing, duplicate collapsing, cloning, allocating — before it
   writes, then rewrites the touched nodes, child pointers and entries in
@@ -113,18 +115,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   way, only the bookkeeping for it is skipped. `MemoryReport` gains
   `dead_tracking_bytes: ArenaCounts`, included in `capacity_bytes`. A
   build of 1 000 000 single inserts holding every one of 1000 checkpoints
-  to the end peaks at 771 MiB resident under the eight-mebibyte default,
-  against 887 MiB with the cap disabled; a build releasing each
+  to the end peaks at 783 MiB resident under the eight-mebibyte default,
+  against 924 MiB with the cap disabled; a build releasing each
   checkpoint before the next one peaks at 72 MiB either way, since a
   journal entry is discarded as soon as no held checkpoint could still
   need it, well before any cap is reached; measured on one host with
   `examples/memprobe.rs`. The eight-mebibyte default is the largest of
   three per-arena ceilings measured on the same held-checkpoint build
-  whose resident peak stays at or under 807 MiB: 771 MiB at eight
-  mebibytes, 855 MiB at thirty-two, 887 MiB at sixty-four (level with the
-  cap disabled, since sixty-four mebibytes already covers every death
-  this build produces); measured on one host with
-  `examples/memprobe.rs`.
+  whose resident peak stays at or under 807 MiB: 783 MiB at eight
+  mebibytes, 884 MiB at thirty-two, 924 MiB at sixty-four (level with the
+  cap disabled: only the nodes arena's bookkeeping reaches sixty-four
+  mebibytes on this build, the other two arenas' stays under it); measured
+  on one host with `examples/memprobe.rs`. The free lists and a plan's
+  dying blocks group handles by width; at most 32 emptied width buckets
+  stay allocated for the next handle of the same width, so a collision
+  bucket's history of widths never leaves more than 32 empty keys behind.
 - A batch or single-key write plan checks that no two planned writes into
   the same arena name the same slot, using one bit per slot: a repeat is
   rejected wherever it sits among interleaved writes, and every bit a

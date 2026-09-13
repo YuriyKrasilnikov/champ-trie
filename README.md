@@ -272,8 +272,8 @@ their structural canonicality is modulo collision-entry permutation.
 | Operation | Time | Notes |
 |-----------|------|-------|
 | `get` | O(d + c) | `d ≤ 13` routed inner levels; `c` entries inspected in a selected full-hash collision bucket |
-| `insert` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; collision-bucket scan; each of the D nodes or entry/child blocks copied below the front settles against the checkpoint registry in O(log H); D ≤ d + 2 for a single key |
-| `remove` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; inlining; collision-bucket scan; same per-block registry settlement as `insert`, D ≤ d + 2 for a single key |
+| `insert` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; collision-bucket scan; each of the D nodes or entry/child blocks copied below the front settles against the checkpoint registry in O(log H); D ≤ 2d + 1 for a single key |
+| `remove` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; inlining; collision-bucket scan; same per-block registry settlement as `insert`, D ≤ 2d + 1 for a single key |
 | `adhash` | O(1) | incrementally maintained |
 | `checkpoint` | O(log H) | saves three arena cursors and fixed map metadata, appends one registry record and one entry to its ordered set of held sequence numbers; H = checkpoints currently held |
 | checkpoint handle drop | O(log H) | releases the registry record; removes its sequence number from the ordered set when the record leaves the held list |
@@ -333,11 +333,11 @@ cloned into the new block, and an overwritten value is returned as a clone.
   again. A checkpoint taken and released every 1000 inserts raises the
   peak to 72 MiB, since each release lets the blocks it alone protected be
   reused again; one held for the whole build instead forces every node
-  touched after it to stay copied and never reused, peaking at 771 MiB
+  touched after it to stay copied and never reused, peaking at 783 MiB
   under the default `MemoryPolicy::dead_tracking_bytes` ceiling on that
-  bookkeeping, or 887 MiB with the ceiling disabled.
+  bookkeeping, or 924 MiB with the ceiling disabled.
   The arenas' reserved capacity is larger than their resident pages: the
-  allocator holds 108 MiB for the million-insert map, of which 63 MiB are
+  allocator holds 110 MiB for the million-insert map, of which 63 MiB are
   allocated slots. Build in bulk with `build_from_iter` or `batch_extend`;
   use checkpoint/rollback for speculative operations and
   `extend_rebuild_whole_map` for long-lived maps; `memory_report` shows the

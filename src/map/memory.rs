@@ -57,7 +57,9 @@ impl<K, V> ChampMap<K, V> {
     /// with the byte size of one slot in each.
     ///
     /// Allocated, capacity and checkpoint counts are read in O(1); live
-    /// counts walk the trie, O(n) in the number of entries. Every count is
+    /// counts walk the trie, O(n) in the number of entries, and the reusable
+    /// count validates each tracked dead or free handle against its arena,
+    /// O(T) in their number. Every count is
     /// exact at the moment of the call. Bytes are the slot sizes of this
     /// map's key and value types times the counts, without the arenas' fixed
     /// headers and without heap memory the keys and values own themselves.
