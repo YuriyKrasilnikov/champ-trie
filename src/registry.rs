@@ -18,15 +18,17 @@
 //! record, and a rollback walks only the records it discards.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex, PoisonError};
 
 use crate::ArenaCounts;
 use crate::checkpoint_error::CheckpointArena;
 
 mod handle;
+mod slots;
 
 pub use handle::Registration;
+use slots::{Front, Record, Slots};
 
 /// Checkpoints issued in one storage epoch of a map.
 ///
@@ -57,46 +59,6 @@ impl Ticket {
 
 /// Link value of a record that has no neighbour, and of an empty list end.
 const NONE: usize = usize::MAX;
-
-/// Record slots kept allocated after the last handle is gone.
-const RETAINED_RECORDS: usize = 64;
-
-struct Slots {
-    next_seq: u64,
-    /// Records with at least one handle, discarded or not.
-    held: usize,
-    records: Vec<Record>,
-    /// Slots whose record has no handle left, reused before `records` grows.
-    free: Vec<usize>,
-    /// Oldest and newest record of the list of held, undiscarded records.
-    head: usize,
-    tail: usize,
-    /// Sequence numbers of the held, undiscarded records — the same
-    /// membership as the `head`..`tail` list, ordered for a range query.
-    held_seqs: BTreeSet<u64>,
-    /// Records touched by releases and rollbacks.
-    #[cfg(test)]
-    visited: u64,
-}
-
-/// One registered checkpoint.
-struct Record {
-    seq: u64,
-    lens: ArenaCounts,
-    handles: u32,
-    pruned: bool,
-    /// Neighbours in the list of held, undiscarded records.
-    prev: usize,
-    next: usize,
-}
-
-/// Lengths saved by the newest held, undiscarded checkpoint; zero when there
-/// is none.
-struct Front {
-    nodes: AtomicUsize,
-    entries: AtomicUsize,
-    children: AtomicUsize,
-}
 
 impl Registry {
     pub const fn new() -> Self {
@@ -400,99 +362,6 @@ impl Registry {
         // poisoned lock is therefore sound to keep using.
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut slots)
-    }
-}
-
-impl Slots {
-    fn record(&self, ticket: Ticket) -> &Record {
-        let record = &self.records[ticket.slot];
-        assert_eq!(
-            record.seq, ticket.seq,
-            "checkpoint ticket names a record the registry has replaced"
-        );
-        record
-    }
-
-    fn record_mut(&mut self, ticket: Ticket) -> &mut Record {
-        let record = &mut self.records[ticket.slot];
-        assert_eq!(
-            record.seq, ticket.seq,
-            "checkpoint ticket names a record the registry has replaced"
-        );
-        record
-    }
-
-    /// Appends `slot` as the newest member of the list.
-    fn link_tail(&mut self, slot: usize) {
-        let tail = self.tail;
-        self.records[slot].prev = tail;
-        self.records[slot].next = NONE;
-        if tail == NONE {
-            self.head = slot;
-        } else {
-            self.records[tail].next = slot;
-        }
-        self.tail = slot;
-    }
-
-    /// Removes `slot` from the list, wherever it is.
-    fn unlink(&mut self, slot: usize) {
-        let Record { prev, next, .. } = self.records[slot];
-        if prev == NONE {
-            self.head = next;
-        } else {
-            self.records[prev].next = next;
-        }
-        if next == NONE {
-            self.tail = prev;
-        } else {
-            self.records[next].prev = prev;
-        }
-        self.records[slot].prev = NONE;
-        self.records[slot].next = NONE;
-    }
-
-    /// Lengths saved by the newest member, or zero when the list is empty.
-    fn tail_lens(&self) -> ArenaCounts {
-        if self.tail == NONE {
-            ArenaCounts::default()
-        } else {
-            self.records[self.tail].lens
-        }
-    }
-
-    /// Empties the record storage once no handle is left, keeping room for
-    /// a few records so that a checkpoint taken and dropped in a loop does
-    /// not allocate every time, and giving a larger peak back. Sequence
-    /// numbers keep counting, so a ticket of a released record can never
-    /// match a record created afterwards.
-    fn reclaim(&mut self) {
-        self.records.clear();
-        self.records.shrink_to(RETAINED_RECORDS);
-        self.free.clear();
-        self.free.shrink_to(RETAINED_RECORDS);
-        self.head = NONE;
-        self.tail = NONE;
-        debug_assert!(
-            self.held_seqs.is_empty(),
-            "every held record released its sequence number before the count reached zero"
-        );
-    }
-}
-
-impl Front {
-    fn load(&self) -> ArenaCounts {
-        ArenaCounts {
-            nodes: self.nodes.load(Ordering::Relaxed),
-            entries: self.entries.load(Ordering::Relaxed),
-            children: self.children.load(Ordering::Relaxed),
-        }
-    }
-
-    fn store(&self, lens: ArenaCounts) {
-        self.nodes.store(lens.nodes, Ordering::Relaxed);
-        self.entries.store(lens.entries, Ordering::Relaxed);
-        self.children.store(lens.children, Ordering::Relaxed);
     }
 }
 
