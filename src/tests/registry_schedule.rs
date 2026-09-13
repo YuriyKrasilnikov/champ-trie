@@ -167,13 +167,35 @@ fn check(run: &Run, history: &[Step]) {
             );
         }
     }
+    let newest = run
+        .model
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.handles > 0 && !r.pruned)
+        .map(|(k, _)| run.tickets[k].seq())
+        .max();
+
     for arena in [
         CheckpointArena::Nodes,
         CheckpointArena::Entries,
         CheckpointArena::Children,
     ] {
-        for idx in 0..=5 {
-            let expected = run
+        // Every fixed small index, plus the exact boundary of each held
+        // record's saved length and of the current length: the positions
+        // where an off-by-one in the by-length index would show up.
+        let mut indices: Vec<usize> = (0..=5).collect();
+        for record in &run.model {
+            let len = arena_component(record.lens, arena);
+            if let Some(boundary) = len.checked_sub(1) {
+                indices.push(boundary);
+            }
+        }
+        if let Some(boundary) = arena_component(run.current, arena).checked_sub(1) {
+            indices.push(boundary);
+        }
+
+        for idx in indices {
+            let oldest_above = run
                 .model
                 .iter()
                 .enumerate()
@@ -183,18 +205,27 @@ fn check(run: &Run, history: &[Step]) {
                 .min();
             assert_eq!(
                 run.registry.oldest_held_with_lens_above(arena, idx),
-                expected,
+                oldest_above,
                 "oldest_held_with_lens_above({arena:?}, {idx}) after {history:?}"
+            );
+            // `protection_at`'s own answer, brute forced from the same
+            // model: the oldest and newest held record reaching `idx`, and
+            // the registry's own next sequence number (not itself in
+            // question here).
+            let expected_protection = oldest_above.map(|first| {
+                (
+                    first,
+                    newest.expect("a record above idx implies some held record exists"),
+                    run.registry.next_seq(),
+                )
+            });
+            assert_eq!(
+                run.registry.protection_at(arena, idx),
+                expected_protection,
+                "protection_at({arena:?}, {idx}) after {history:?}"
             );
         }
     }
-    let newest = run
-        .model
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.handles > 0 && !r.pruned)
-        .map(|(k, _)| run.tickets[k].seq())
-        .max();
     assert_eq!(
         run.registry.newest_held_seq(),
         newest,
