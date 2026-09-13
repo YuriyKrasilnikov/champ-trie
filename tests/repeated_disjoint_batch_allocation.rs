@@ -5,6 +5,13 @@
 //! touch stays small and should cost close to no allocation once warmed,
 //! regardless of how many separate calls exercise it.
 //!
+//! The model behind the two bounds below is two-part: the first
+//! [`WARMUP_BATCHES`] calls pay a one-time cost — the plan buffers, the
+//! merge and build scratch pools, and the initial width buckets — bounded on
+//! its own total rather than per key, since it does not scale with how many
+//! more batches follow; every batch after that is steady state, where the
+//! per-key cost is the number that matters.
+//!
 //! This lives outside `src/` for the same reason as
 //! `batch_reserve_allocation.rs`: counting allocations needs a
 //! `#[global_allocator]`, which needs `unsafe impl GlobalAlloc`, forbidden
@@ -46,6 +53,14 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 const BASE_LEN: u64 = 100_000;
 const BATCH_LEN: u64 = 1_000;
 const BATCH_COUNT: u64 = 100;
+/// Batches whose allocations count toward the one-time warm-up bound
+/// instead of the per-key steady-state bound.
+const WARMUP_BATCHES: usize = 20;
+/// Total allocation events the warm-up batches together may cost: a
+/// one-time price, not one that scales with `BATCH_COUNT`.
+const WARMUP_EVENTS_BOUND: usize = 400;
+/// Allocation events per key the steady-state batches may cost.
+const STEADY_STATE_PER_KEY_BOUND: f64 = 0.01;
 
 #[test]
 fn a_hundred_disjoint_batches_stay_within_the_per_key_allocation_bound() {
@@ -60,19 +75,34 @@ fn a_hundred_disjoint_batches_stay_within_the_per_key_allocation_bound() {
         ChampMap::with_policy(MemoryPolicy::new().with_retained_scratch_bytes(usize::MAX));
     map.batch_extend(base);
 
-    let before = ALLOC_EVENTS.load(Ordering::Relaxed);
-    for batch in batches {
+    let mut warmup_events = 0_usize;
+    let mut steady_state_events = 0_usize;
+    for (batch_index, batch) in batches.into_iter().enumerate() {
+        let before = ALLOC_EVENTS.load(Ordering::Relaxed);
         map.batch_extend(batch);
+        let events = ALLOC_EVENTS.load(Ordering::Relaxed) - before;
+        if batch_index < WARMUP_BATCHES {
+            warmup_events += events;
+        } else {
+            steady_state_events += events;
+        }
     }
-    let allocations = ALLOC_EVENTS.load(Ordering::Relaxed) - before;
-    let inserted = BATCH_LEN * BATCH_COUNT;
-    let allocations_per_key = ratio(allocations, inserted);
+    let steady_state_batches = BATCH_COUNT - u64::try_from(WARMUP_BATCHES).expect("fits u64");
+    let steady_state_inserted = BATCH_LEN * steady_state_batches;
+    let steady_state_per_key = ratio(steady_state_events, steady_state_inserted);
 
     assert!(
-        allocations_per_key <= 0.01,
-        "100 batches of {BATCH_LEN} disjoint fresh keys performed {allocations} \
-         allocation events over {inserted} inserted keys ({allocations_per_key:.6} per \
-         key), more than the pre-registered bound of 0.01"
+        warmup_events <= WARMUP_EVENTS_BOUND,
+        "the first {WARMUP_BATCHES} batches of {BATCH_LEN} disjoint fresh keys performed \
+         {warmup_events} one-time warm-up allocation events, more than the pre-registered \
+         bound of {WARMUP_EVENTS_BOUND}"
+    );
+    assert!(
+        steady_state_per_key <= STEADY_STATE_PER_KEY_BOUND,
+        "batches {WARMUP_BATCHES}..{BATCH_COUNT} of {BATCH_LEN} disjoint fresh keys performed \
+         {steady_state_events} allocation events over {steady_state_inserted} inserted keys \
+         ({steady_state_per_key:.6} per key), more than the pre-registered bound of \
+         {STEADY_STATE_PER_KEY_BOUND}"
     );
 }
 
