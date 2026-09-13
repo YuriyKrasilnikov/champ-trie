@@ -279,15 +279,15 @@ impl<K, V> ChampArena<K, V> {
                 capacity: self.child_patches.capacity(),
                 item_bytes: mem::size_of::<ChildPatch<K, V>>(),
             },
-            entry_target_marks: BufferCounts {
+            entry_target_bits: BufferCounts {
                 capacity: self.entry_target_bits.capacity(),
                 item_bytes: mem::size_of::<u64>(),
             },
-            node_patch_marks: BufferCounts {
+            node_patch_bits: BufferCounts {
                 capacity: self.node_patch_bits.capacity(),
                 item_bytes: mem::size_of::<u64>(),
             },
-            child_patch_marks: BufferCounts {
+            child_patch_bits: BufferCounts {
                 capacity: self.child_patch_bits.capacity(),
                 item_bytes: mem::size_of::<u64>(),
             },

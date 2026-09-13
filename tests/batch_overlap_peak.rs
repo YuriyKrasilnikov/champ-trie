@@ -1,7 +1,7 @@
 //! Peak memory of one batch overwrite against a budget derived from the
 //! write plan's own reported scratch: the entry buffer and entry targets,
 //! the fingerprint/node/child patch buffers, the entry-target/node-patch/
-//! child-patch distinctness marks, and the per-depth merge and build
+//! child-patch distinctness bits, and the per-depth merge and build
 //! pools, plus one stated 5% headroom multiplier over their sum.
 //!
 //! Release-only and ignored by default: measuring a process-wide allocator
@@ -96,16 +96,16 @@ fn overwriting_a_million_keys_stays_within_the_registered_scratch_budget() {
     let patch_scratch = bytes(scratch.fingerprint_patches.bytes())
         + bytes(scratch.node_patches.bytes())
         + bytes(scratch.child_patches.bytes());
-    // Per-slot distinctness marks for entry targets, node patches and
+    // Per-slot distinctness bits for entry targets, node patches and
     // child patches, at their reserved capacities.
-    let distinctness_marks = bytes(scratch.entry_target_marks.bytes())
-        + bytes(scratch.node_patch_marks.bytes())
-        + bytes(scratch.child_patch_marks.bytes());
+    let distinctness_bits = bytes(scratch.entry_target_bits.bytes())
+        + bytes(scratch.node_patch_bits.bytes())
+        + bytes(scratch.child_patch_bits.bytes());
     // Per-depth batch-merge and subtree-build pools, warmed once on first
     // use and reused by later batches.
     let pools = bytes(scratch.merge_scratch_bytes) + bytes(scratch.build_scratch_bytes);
 
-    let structural = entries_and_targets + patch_scratch + distinctness_marks + pools;
+    let structural = entries_and_targets + patch_scratch + distinctness_bits + pools;
     // One stated 5% headroom over the structural sum: allocator and `Vec`
     // growth rounding, not an unexplained margin.
     let registered_budget = structural + structural / 20;
@@ -117,14 +117,14 @@ fn overwriting_a_million_keys_stays_within_the_registered_scratch_budget() {
         peak - live_before <= registered_budget,
         "overwrite peak {} B over live_before {} B ({} B above the {} B \
          registered budget: entries_and_targets={} patch_scratch={} \
-         distinctness_marks={} pools={})",
+         distinctness_bits={} pools={})",
         peak - live_before,
         live_before,
         over,
         registered_budget,
         entries_and_targets,
         patch_scratch,
-        distinctness_marks,
+        distinctness_bits,
         pools,
     );
 }

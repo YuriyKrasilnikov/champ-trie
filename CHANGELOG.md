@@ -132,8 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes, and every bit a check sets is cleared again immediately
   afterward — by a guard, on the success path and on a panic alike — so
   nothing from one plan's check can affect a later plan naming the same
-  slot. `ScratchCounts`' `entry_target_marks`, `node_patch_marks`, and
-  `child_patch_marks` report each bitmap's reserved capacity.
+  slot. `ScratchCounts`' `entry_target_bits`, `node_patch_bits`, and
+  `child_patch_bits` report each bitmap's reserved capacity.
 - A batch merge's per-depth entry and child buffers, and a freshly built
   subtree's own per-depth buffers, live on the map's storage instead of
   being rebuilt for every `batch_extend` or bulk build; the subtree-build
