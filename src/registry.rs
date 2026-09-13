@@ -105,6 +105,8 @@ impl Registry {
                 by_len: LenIndices::new(),
                 #[cfg(test)]
                 visited: 0,
+                #[cfg(test)]
+                probes: 0,
             }),
         }
     }
@@ -333,6 +335,10 @@ impl Registry {
     /// the sequence numbers alone.
     pub fn protection_at(&self, arena: CheckpointArena, idx: usize) -> Option<(Seq, Seq, Seq)> {
         self.locked(|slots| {
+            #[cfg(test)]
+            {
+                slots.probes += 1;
+            }
             if idx >= arena_lens(slots.tail_lens(), arena) {
                 return None;
             }
@@ -406,11 +412,17 @@ impl Registry {
         std::mem::size_of::<Record>()
     }
 
-    /// Records touched so far by releases, rollbacks, and `protection_at`
-    /// walks.
+    /// Records touched so far by releases and rollbacks.
     #[cfg(test)]
     pub fn visited(&self) -> u64 {
         self.locked(|slots| slots.visited)
+    }
+
+    /// Calls to [`protection_at`](Self::protection_at) so far, one per
+    /// call regardless of how many held records it answers for.
+    #[cfg(test)]
+    pub fn probes(&self) -> u64 {
+        self.locked(|slots| slots.probes)
     }
 
     /// Runs `f` on the records under the lock.

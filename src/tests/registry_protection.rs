@@ -3,7 +3,10 @@
 //! held checkpoints, taken at strictly increasing arena lengths. The
 //! by-length index answers this with one range probe, so settling such a
 //! death touches no registry record at all — `registry_visits()`, which
-//! `release` and rollback still advance, stays flat regardless of H.
+//! `release` and rollback still advance, stays flat regardless of H — while
+//! `registry_protection_probes()`, the number of `protection_at` calls the
+//! settlement makes, is nonzero at every H: a witness distinct from
+//! `registry_visits()`, which `protection_at` does not touch at all.
 
 use crate::ChampMap;
 
@@ -27,14 +30,20 @@ fn a_single_late_block_s_death_touches_no_registry_record() {
             held.push(map.checkpoint());
         }
 
-        let before = map.registry_visits();
+        let before_visited = map.registry_visits();
+        let before_probes = map.registry_protection_probes();
         map.insert(u64::MAX, 1);
-        let visited = map.registry_visits() - before;
+        let visited = map.registry_visits() - before_visited;
+        let probes = map.registry_protection_probes() - before_probes;
 
-        eprintln!("single_late_block H={count} visited={visited}");
+        eprintln!("single_late_block H={count} visited={visited} probes={probes}");
         assert_eq!(
             visited, 0,
             "H={count}: settling this death must not walk any registry record"
+        );
+        assert!(
+            probes > 0,
+            "H={count}: settling this death must probe protection_at at least once"
         );
         drop(held);
     }
@@ -56,14 +65,20 @@ fn a_batch_of_32_late_blocks_dying_touches_no_registry_record() {
             held.push(map.checkpoint());
         }
 
-        let before = map.registry_visits();
+        let before_visited = map.registry_visits();
+        let before_probes = map.registry_protection_probes();
         map.batch_extend(late_keys.iter().map(|&k| (k, 1)));
-        let visited = map.registry_visits() - before;
+        let visited = map.registry_visits() - before_visited;
+        let probes = map.registry_protection_probes() - before_probes;
 
-        eprintln!("batch32_late_blocks H={count} visited={visited}");
+        eprintln!("batch32_late_blocks H={count} visited={visited} probes={probes}");
         assert_eq!(
             visited, 0,
             "H={count}: settling these 32 deaths must not walk any registry record"
+        );
+        assert!(
+            probes > 0,
+            "H={count}: settling these 32 deaths must probe protection_at at least once"
         );
         drop(held);
     }

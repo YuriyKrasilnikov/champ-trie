@@ -97,6 +97,14 @@ impl<K, V> ChampMap<K, V> {
             .map_or(0, |registry| registry.visited())
     }
 
+    /// Calls the registry's `protection_at` has answered so far.
+    #[cfg(test)]
+    pub(crate) fn registry_protection_probes(&self) -> u64 {
+        self.store
+            .live_registry()
+            .map_or(0, |registry| registry.probes())
+    }
+
     /// Number of checkpoint records this map's registry holds storage for,
     /// free ones included; zero before the first checkpoint and again once
     /// the last handle is gone.

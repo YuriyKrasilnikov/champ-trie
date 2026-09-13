@@ -33,6 +33,10 @@ pub(super) struct Slots {
     /// Records touched by releases and rollbacks.
     #[cfg(test)]
     pub(super) visited: u64,
+    /// Calls to `protection_at`, one per probe regardless of how many
+    /// records it would have touched by a linear walk.
+    #[cfg(test)]
+    pub(super) probes: u64,
 }
 
 /// Held, undiscarded records ordered by their saved length in each arena,
