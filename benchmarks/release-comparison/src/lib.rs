@@ -2,6 +2,12 @@
 
 use std::collections::BTreeSet;
 
+pub mod participant;
+
+pub use participant::{
+    CandidateMap, CandidateSync, Participant, V2Map, V2Sync, V3Map, V3Sync,
+};
+
 pub const WORKLOAD_MANIFEST: &str = include_str!("../workloads.tsv");
 
 pub fn parameters(group: &str) -> Vec<usize> {

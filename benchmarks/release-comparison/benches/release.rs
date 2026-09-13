@@ -3,15 +3,37 @@ mod support;
 
 use std::hint::black_box;
 
-use champ_trie_current::{ChampMap as CurrentMap, ChampMapSync as CurrentSync};
-use champ_trie_release_comparison::parameters;
-use champ_trie_v2::{ChampMap as PreviousMap, ChampMapSync as PreviousSync};
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use champ_trie_release_comparison::{
+    CandidateMap, CandidateSync, Participant, V2Map, V2Sync, V3Map, V3Sync, parameters,
+};
+use criterion::measurement::WallTime;
+use criterion::{
+    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+};
 
 use support::{
     CollidingKey, colliding_entries, disjoint_entries, overlapping_entries, unique_entries,
     usize_to_u64,
 };
+
+type V2MapU64 = V2Map<u64, u64>;
+type V2SyncU64 = V2Sync<u64, u64>;
+type V3MapU64 = V3Map<u64, u64>;
+type V3SyncU64 = V3Sync<u64, u64>;
+type CandidateMapU64 = CandidateMap<u64, u64>;
+type CandidateSyncU64 = CandidateSync<u64, u64>;
+type V2Collision = V2Map<CollidingKey, u64>;
+type V3Collision = V3Map<CollidingKey, u64>;
+type CandidateCollision = CandidateMap<CollidingKey, u64>;
+
+fn bench_construct<P>(group: &mut BenchmarkGroup<'_, WallTime>, size: usize, entries: &[(u64, u64)])
+where
+    P: Participant<u64, u64>,
+{
+    group.bench_with_input(BenchmarkId::new(P::VERSION, size), &size, |b, _| {
+        b.iter(|| black_box(P::build(black_box(entries).iter().copied())));
+    });
+}
 
 fn construction(c: &mut Criterion) {
     let mut group = c.benchmark_group("release/construction");
@@ -20,21 +42,9 @@ fn construction(c: &mut Criterion) {
         let entries = unique_entries(size);
         group.throughput(Throughput::Elements(usize_to_u64(size)));
 
-        group.bench_with_input(BenchmarkId::new("v0.2.0", size), &size, |b, _| {
-            b.iter(|| {
-                black_box(PreviousMap::from_iter(
-                    black_box(entries.as_slice()).iter().copied(),
-                ))
-            });
-        });
-
-        group.bench_with_input(BenchmarkId::new("v0.3.0", size), &size, |b, _| {
-            b.iter(|| {
-                black_box(CurrentMap::from_iter(
-                    black_box(entries.as_slice()).iter().copied(),
-                ))
-            });
-        });
+        bench_construct::<V2MapU64>(&mut group, size, &entries);
+        bench_construct::<V3MapU64>(&mut group, size, &entries);
+        bench_construct::<CandidateMapU64>(&mut group, size, &entries);
     }
 
     group.finish();
@@ -47,24 +57,32 @@ fn sync_construction(c: &mut Criterion) {
         let entries = unique_entries(size);
         group.throughput(Throughput::Elements(usize_to_u64(size)));
 
-        group.bench_with_input(BenchmarkId::new("v0.2.0", size), &size, |b, _| {
-            b.iter(|| {
-                black_box(PreviousSync::from_iter(
-                    black_box(entries.as_slice()).iter().copied(),
-                ))
-            });
-        });
-
-        group.bench_with_input(BenchmarkId::new("v0.3.0", size), &size, |b, _| {
-            b.iter(|| {
-                black_box(CurrentSync::from_iter(
-                    black_box(entries.as_slice()).iter().copied(),
-                ))
-            });
-        });
+        bench_construct::<V2SyncU64>(&mut group, size, &entries);
+        bench_construct::<V3SyncU64>(&mut group, size, &entries);
+        bench_construct::<CandidateSyncU64>(&mut group, size, &entries);
     }
 
     group.finish();
+}
+
+fn bench_lookup<P>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    size: usize,
+    entries: &[(u64, u64)],
+    queries: &[u64],
+) where
+    P: Participant<u64, u64>,
+{
+    let map = P::build(entries.iter().copied());
+    group.bench_with_input(BenchmarkId::new(P::VERSION, size), &size, |b, _| {
+        b.iter(|| {
+            let checksum = black_box(queries)
+                .iter()
+                .map(|key| *map.get(key).expect("key is present"))
+                .fold(0_u64, u64::wrapping_add);
+            black_box(checksum)
+        });
+    });
 }
 
 fn lookup(c: &mut Criterion) {
@@ -72,33 +90,43 @@ fn lookup(c: &mut Criterion) {
 
     for size in parameters("release/lookup_present") {
         let entries = unique_entries(size);
-        let previous = PreviousMap::from_iter(entries.iter().copied());
-        let current = CurrentMap::from_iter(entries.iter().copied());
         let queries: Vec<_> = (0..size).map(usize_to_u64).collect();
         group.throughput(Throughput::Elements(usize_to_u64(size)));
 
-        group.bench_with_input(BenchmarkId::new("v0.2.0", size), &size, |b, _| {
-            b.iter(|| {
-                let checksum = black_box(queries.as_slice())
-                    .iter()
-                    .map(|key| *previous.get(key).expect("key is present"))
-                    .fold(0_u64, u64::wrapping_add);
-                black_box(checksum)
-            });
-        });
+        bench_lookup::<V2MapU64>(&mut group, size, &entries, &queries);
+        bench_lookup::<V3MapU64>(&mut group, size, &entries, &queries);
+        bench_lookup::<CandidateMapU64>(&mut group, size, &entries, &queries);
+    }
 
-        group.bench_with_input(BenchmarkId::new("v0.3.0", size), &size, |b, _| {
+    group.finish();
+}
+
+fn bench_build_and_extend(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    size: usize,
+    base: &[(u64, u64)],
+    batch: &[(u64, u64)],
+) {
+    fn run<P>(
+        group: &mut BenchmarkGroup<'_, WallTime>,
+        size: usize,
+        base: &[(u64, u64)],
+        batch: &[(u64, u64)],
+    ) where
+        P: Participant<u64, u64>,
+    {
+        group.bench_with_input(BenchmarkId::new(P::VERSION, size), &size, |b, _| {
             b.iter(|| {
-                let checksum = black_box(queries.as_slice())
-                    .iter()
-                    .map(|key| *current.get(key).expect("key is present"))
-                    .fold(0_u64, u64::wrapping_add);
-                black_box(checksum)
+                let mut map = P::build(black_box(base).iter().copied());
+                map.extend_batch(black_box(batch).iter().copied());
+                black_box(map)
             });
         });
     }
 
-    group.finish();
+    run::<V2MapU64>(group, size, base, batch);
+    run::<V3MapU64>(group, size, base, batch);
+    run::<CandidateMapU64>(group, size, base, batch);
 }
 
 fn build_and_extend(c: &mut Criterion) {
@@ -109,24 +137,41 @@ fn build_and_extend(c: &mut Criterion) {
         let batch = disjoint_entries(size, size);
         group.throughput(Throughput::Elements(usize_to_u64(size)));
 
-        group.bench_with_input(BenchmarkId::new("v0.2.0", size), &size, |b, _| {
-            b.iter(|| {
-                let mut map = PreviousMap::from_iter(black_box(base.as_slice()).iter().copied());
-                map.extend(black_box(batch.as_slice()).iter().copied());
-                black_box(map)
-            });
-        });
-
-        group.bench_with_input(BenchmarkId::new("v0.3.0", size), &size, |b, _| {
-            b.iter(|| {
-                let mut map = CurrentMap::from_iter(black_box(base.as_slice()).iter().copied());
-                map.extend(black_box(batch.as_slice()).iter().copied());
-                black_box(map)
-            });
-        });
+        bench_build_and_extend(&mut group, size, &base, &batch);
     }
 
     group.finish();
+}
+
+fn bench_extend_only(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    size: usize,
+    base: &[(u64, u64)],
+    batch: &[(u64, u64)],
+) {
+    fn run<P>(
+        group: &mut BenchmarkGroup<'_, WallTime>,
+        size: usize,
+        base: &[(u64, u64)],
+        batch: &[(u64, u64)],
+    ) where
+        P: Participant<u64, u64>,
+    {
+        group.bench_with_input(BenchmarkId::new(P::VERSION, size), &size, |b, _| {
+            b.iter_batched(
+                || P::build(base.iter().copied()),
+                |mut map| {
+                    map.extend_batch(black_box(batch).iter().copied());
+                    black_box(map)
+                },
+                BatchSize::LargeInput,
+            );
+        });
+    }
+
+    run::<V2MapU64>(group, size, base, batch);
+    run::<V3MapU64>(group, size, base, batch);
+    run::<CandidateMapU64>(group, size, base, batch);
 }
 
 fn extend_disjoint_update_only(c: &mut Criterion) {
@@ -137,27 +182,7 @@ fn extend_disjoint_update_only(c: &mut Criterion) {
         let batch = disjoint_entries(size, size);
         group.throughput(Throughput::Elements(usize_to_u64(size)));
 
-        group.bench_with_input(BenchmarkId::new("v0.2.0", size), &size, |b, _| {
-            b.iter_batched(
-                || PreviousMap::from_iter(black_box(base.as_slice()).iter().copied()),
-                |mut map| {
-                    map.extend(black_box(batch.as_slice()).iter().copied());
-                    black_box(map)
-                },
-                BatchSize::LargeInput,
-            );
-        });
-
-        group.bench_with_input(BenchmarkId::new("v0.3.0", size), &size, |b, _| {
-            b.iter_batched(
-                || CurrentMap::from_iter(black_box(base.as_slice()).iter().copied()),
-                |mut map| {
-                    map.extend(black_box(batch.as_slice()).iter().copied());
-                    black_box(map)
-                },
-                BatchSize::LargeInput,
-            );
-        });
+        bench_extend_only(&mut group, size, &base, &batch);
     }
 
     group.finish();
@@ -171,27 +196,7 @@ fn extend_full_overlap_update_only(c: &mut Criterion) {
         let batch = overlapping_entries(size);
         group.throughput(Throughput::Elements(usize_to_u64(size)));
 
-        group.bench_with_input(BenchmarkId::new("v0.2.0", size), &size, |b, _| {
-            b.iter_batched(
-                || PreviousMap::from_iter(black_box(base.as_slice()).iter().copied()),
-                |mut map| {
-                    map.extend(black_box(batch.as_slice()).iter().copied());
-                    black_box(map)
-                },
-                BatchSize::LargeInput,
-            );
-        });
-
-        group.bench_with_input(BenchmarkId::new("v0.3.0", size), &size, |b, _| {
-            b.iter_batched(
-                || CurrentMap::from_iter(black_box(base.as_slice()).iter().copied()),
-                |mut map| {
-                    map.extend(black_box(batch.as_slice()).iter().copied());
-                    black_box(map)
-                },
-                BatchSize::LargeInput,
-            );
-        });
+        bench_extend_only(&mut group, size, &base, &batch);
     }
 
     group.finish();
@@ -200,30 +205,32 @@ fn extend_full_overlap_update_only(c: &mut Criterion) {
 fn rollback(c: &mut Criterion) {
     let mut group = c.benchmark_group("release/speculative_insert_rollback");
 
+    fn run<P>(
+        group: &mut BenchmarkGroup<'_, WallTime>,
+        batch_len: usize,
+        base: &[(u64, u64)],
+        batch: &[(u64, u64)],
+    ) where
+        P: Participant<u64, u64>,
+    {
+        let mut map = P::build(base.iter().copied());
+        group.bench_with_input(BenchmarkId::new(P::VERSION, batch_len), &batch_len, |b, _| {
+            b.iter(|| {
+                let checkpoint = map.checkpoint();
+                map.extend_batch(black_box(batch).iter().copied());
+                map.rollback(checkpoint);
+                black_box((map.len(), map.adhash()))
+            });
+        });
+    }
+
     for batch_len in parameters("release/speculative_insert_rollback") {
         let base = unique_entries(1_024);
         let batch = disjoint_entries(1_024, batch_len);
-        let mut previous = PreviousMap::from_iter(base.iter().copied());
-        let mut current = CurrentMap::from_iter(base.iter().copied());
-        group.throughput(Throughput::Elements(usize_to_u64(batch_len)));
 
-        group.bench_with_input(BenchmarkId::new("v0.2.0", batch_len), &batch_len, |b, _| {
-            b.iter(|| {
-                let checkpoint = previous.checkpoint();
-                previous.extend(black_box(batch.as_slice()).iter().copied());
-                previous.rollback(checkpoint);
-                black_box((previous.len(), previous.adhash()))
-            });
-        });
-
-        group.bench_with_input(BenchmarkId::new("v0.3.0", batch_len), &batch_len, |b, _| {
-            b.iter(|| {
-                let checkpoint = current.checkpoint();
-                current.extend(black_box(batch.as_slice()).iter().copied());
-                current.rollback(checkpoint);
-                black_box((current.len(), current.adhash()))
-            });
-        });
+        run::<V2MapU64>(&mut group, batch_len, &base, &batch);
+        run::<V3MapU64>(&mut group, batch_len, &base, &batch);
+        run::<CandidateMapU64>(&mut group, batch_len, &base, &batch);
     }
 
     group.finish();
@@ -232,22 +239,26 @@ fn rollback(c: &mut Criterion) {
 fn collision_lookup(c: &mut Criterion) {
     let mut group = c.benchmark_group("release/full_collision_lookup_last");
 
+    fn run<P>(group: &mut BenchmarkGroup<'_, WallTime>, size: usize, entries: &[(CollidingKey, u64)])
+    where
+        P: Participant<CollidingKey, u64>,
+    {
+        let map = P::build(entries.iter().cloned());
+        let key = CollidingKey::new(usize_to_u64(size - 1));
+        group.bench_with_input(BenchmarkId::new(P::VERSION, size), &size, |b, _| {
+            b.iter(|| black_box(map.get(black_box(&key))));
+        });
+    }
+
     // v0.2 stores collision length in u8 and panics above 255. Keep the
     // timing comparison inside the shared valid domain; the expanded v0.3
-    // domain has a separate deterministic quality witness.
+    // and candidate domain has a separate deterministic quality witness.
     for size in parameters("release/full_collision_lookup_last") {
         let entries = colliding_entries(size);
-        let previous = PreviousMap::from_iter(entries.iter().cloned());
-        let current = CurrentMap::from_iter(entries.iter().cloned());
-        let key = CollidingKey::new(usize_to_u64(size - 1));
 
-        group.bench_with_input(BenchmarkId::new("v0.2.0", size), &size, |b, _| {
-            b.iter(|| black_box(previous.get(black_box(&key))));
-        });
-
-        group.bench_with_input(BenchmarkId::new("v0.3.0", size), &size, |b, _| {
-            b.iter(|| black_box(current.get(black_box(&key))));
-        });
+        run::<V2Collision>(&mut group, size, &entries);
+        run::<V3Collision>(&mut group, size, &entries);
+        run::<CandidateCollision>(&mut group, size, &entries);
     }
 
     group.finish();

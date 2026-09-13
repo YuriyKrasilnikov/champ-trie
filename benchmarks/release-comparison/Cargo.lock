@@ -79,7 +79,16 @@ dependencies = [
 name = "champ-trie"
 version = "0.3.0"
 dependencies = [
- "safe-bump 0.3.1",
+ "safe-bump 0.3.3",
+]
+
+[[package]]
+name = "champ-trie"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "daa8da48bfe62489e86be3102b3e366545a940836729609893c5e3375ca81a03"
+dependencies = [
+ "safe-bump 0.3.3",
 ]
 
 [[package]]
@@ -88,6 +97,7 @@ version = "0.0.0"
 dependencies = [
  "champ-trie 0.2.0",
  "champ-trie 0.3.0",
+ "champ-trie 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "criterion",
 ]
 
@@ -440,9 +450,9 @@ checksum = "031ac0abb11387b0c05b911412b63881cdb6f7db9b8952b7ee515d21fd3b175a"
 
 [[package]]
 name = "safe-bump"
-version = "0.3.1"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "873990e29d3c8f9c7afdf8997ee4a0a7f2bb44a640eb3796abfef4b765afd754"
+checksum = "63af44c1104308c789b2916aad4decc1ae6bdeb05885ebe7f4b95a9b138a45e3"
 
 [[package]]
 name = "same-file"
