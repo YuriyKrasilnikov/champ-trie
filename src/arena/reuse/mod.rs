@@ -22,12 +22,16 @@
 //! checkpoint created before that reuse must undo it — the restored version
 //! never asked for the new content — so every reuse is journaled in the
 //! order it happened, and [`undo_reuses_after`](ReuseState::undo_reuses_after)
-//! replays that journal backward: a handle that was free before its reuse
-//! goes back to the free list unconditionally, since nothing ever protected
-//! it; one that came from the dead deque returns there with the window it
-//! had at its original death, unless that death itself postdates the
-//! rollback target — in which case the target's own version already held
-//! the handle live, and the ordinary live-trie count already reports it.
+//! replays that journal backward. A handle whose original death postdates
+//! the rollback target is simply dropped from the journal: the target's own
+//! version already held it live, and the ordinary live-trie count already
+//! reports it. Otherwise, once the registry has pruned every checkpoint the
+//! rollback discards, a checkpoint that survives with a sequence number at
+//! or after the reuse's may still reference the content the reuse wrote, so
+//! the handle returns to the dead deque under a window rebuilt from the
+//! surviving checkpoints; when none of them reaches that far, the handle
+//! returns to the free list regardless of where it came from — no
+//! checkpoint held at the moment of its original claim can reappear.
 //!
 //! Tracking a death or a reuse costs bytes of its own — the dead deque, the
 //! free lists and the journal are all bookkeeping, logically sized entries

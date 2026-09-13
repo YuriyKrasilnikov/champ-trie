@@ -288,6 +288,13 @@ impl Registry {
         self.locked(|slots| slots.held_seqs.range(first..=last).next().is_some())
     }
 
+    /// Sequence number of the oldest held, undiscarded checkpoint with a
+    /// sequence number at or after `seq`, or `None` when none does. O(log
+    /// H): one range probe of the ordered set of held sequence numbers.
+    pub fn oldest_held_at_or_after(&self, seq: Seq) -> Option<Seq> {
+        self.locked(|slots| slots.held_seqs.range(seq..).next().copied())
+    }
+
     /// Sequence number of the oldest held, undiscarded checkpoint whose
     /// saved length in `arena` exceeds `idx`, or `None` when none does.
     ///

@@ -5,7 +5,8 @@
 
 use std::mem::size_of;
 
-use crate::registry::Seq;
+use crate::CheckpointArena;
+use crate::registry::{Registry, Seq};
 
 use super::journal::ReuseRecord;
 use super::{DeadBlock, Handle, ReuseState};
@@ -32,39 +33,76 @@ impl<H: Handle> ReuseState<H> {
     /// Undoes every reuse this state journaled after `target_seq`: a
     /// rollback to that checkpoint discards every mutation made since, and a
     /// reuse is exactly that — a slot's new content, once part of the live
-    /// trie, is no longer reachable from the restored root.
+    /// trie, is no longer reachable from the restored root. `arena` names
+    /// which of the registry's three per-arena lengths this state's own
+    /// handles are positions into, and `registry` must be the one the undone
+    /// reuses were journaled against, already pruned of every checkpoint
+    /// this rollback discards.
     ///
     /// Popped from the back, newest first, and [`try_reuse`] only ever
     /// appends with a nondecreasing `reuse_seq`, so the walk stops at the
     /// first entry this rollback does not need to undo: O(reuses since
     /// `target_seq`), not the journal's full length.
     ///
-    /// A handle that was free before its reuse (no window) goes back to the
-    /// free list unconditionally — nothing ever protected it, so nothing
-    /// protects it now either. One that came from the dead deque returns
-    /// there with its original window when its original death predates
-    /// `target_seq` — the restored version never held it live, so the
-    /// checkpoints that protected it then may still need it now. When that
-    /// original death postdates `target_seq` instead, the restored version's
-    /// own root already reaches the handle, the ordinary live-trie count
-    /// already reports it, and the entry is simply dropped. Either addition
-    /// is checked against `budget` the same as every other one: a rollback
-    /// that would have restored an entry past the ceiling instead leaves it
-    /// allocated and untracked, the same safe direction as a death or a
-    /// reuse the ceiling turns away when it first happens.
-    pub(in crate::arena) fn undo_reuses_after(&mut self, target_seq: Seq, budget: usize) {
+    /// A handle whose original death postdates `target_seq` is simply
+    /// dropped from the journal: the restored version's own root already
+    /// reaches it, and the ordinary live-trie count already reports it.
+    /// Otherwise — a handle that was free before its reuse, or one whose
+    /// original death predates `target_seq` — a checkpoint that survived the
+    /// prune with a sequence number at or after this reuse's was created no
+    /// earlier than the reuse itself and may still reference the content it
+    /// wrote, so the handle returns to the dead deque under a window rebuilt
+    /// from the surviving checkpoints: the oldest of them at or after the
+    /// reuse, combined with `arena`'s protecting range at the handle's
+    /// position. When no surviving checkpoint reaches that far, the handle
+    /// returns to the free list regardless of where it came from — no
+    /// checkpoint held at the moment of its original claim can reappear.
+    /// Either addition is checked against `budget` the same as every other
+    /// one: a rollback that would have restored an entry past the ceiling
+    /// instead leaves it allocated and untracked, the same safe direction as
+    /// a death or a reuse the ceiling turns away when it first happens.
+    ///
+    /// A window rebuilt this way carries the registry's current sequence
+    /// number as its own death marker, standing in for a moment this handle
+    /// never actually died at, so that a later rollback all the way forward
+    /// to the checkpoint that motivated protecting it correctly finds the
+    /// handle live rather than still dead. Rolling back past that same
+    /// target a second time without ever reaching that checkpoint can then
+    /// find the marker already stale and drop the entry rather than
+    /// resurrecting or re-protecting it — the same safe undercount a reached
+    /// `budget` already allows elsewhere, never a slot counted both live and
+    /// reusable at once.
+    pub(in crate::arena) fn undo_reuses_after(
+        &mut self,
+        target_seq: Seq,
+        arena: CheckpointArena,
+        registry: Option<&Registry>,
+        budget: usize,
+    ) {
         while let Some(record) = self.reused.back() {
             if record.reuse_seq <= target_seq {
                 break;
             }
             let record = self.reused.pop_back().expect("the peek above found one");
             self.tracked_bytes -= size_of::<ReuseRecord<H>>();
-            match record.window {
+
+            if let Some((_, _, death_seq)) = record.window
+                && death_seq > target_seq
+            {
+                continue;
+            }
+
+            let idx = record.handle.probe().slot();
+            let still_protecting = registry.and_then(|registry| {
+                let protecting_seq = registry.oldest_held_at_or_after(record.reuse_seq)?;
+                let (first, last, next_seq) = registry
+                    .protection_at(arena, idx)
+                    .expect("a checkpoint at or after the reuse still reaches this position");
+                Some((first.max(protecting_seq), last, next_seq))
+            });
+            match still_protecting {
+                Some(window) => self.push_dead(record.handle, window, budget),
                 None => self.push_free(record.handle, budget),
-                Some(window @ (_, _, death_seq)) if death_seq <= target_seq => {
-                    self.push_dead(record.handle, window, budget);
-                }
-                Some(_) => {}
             }
         }
     }

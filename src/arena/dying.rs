@@ -190,12 +190,24 @@ impl<K, V> ChampArena<K, V> {
     /// never asked for what a later reuse wrote.
     pub fn discard_dead_after_rollback(&mut self, target_seq: Seq) {
         let budget = self.policy.dead_tracking_bytes;
+        let registry = self.registry.get().map(|registry| &**registry);
         self.reuse_nodes.discard_deaths_after(target_seq);
         self.reuse_entries.discard_deaths_after(target_seq);
         self.reuse_children.discard_deaths_after(target_seq);
-        self.reuse_nodes.undo_reuses_after(target_seq, budget);
-        self.reuse_entries.undo_reuses_after(target_seq, budget);
-        self.reuse_children.undo_reuses_after(target_seq, budget);
+        self.reuse_nodes
+            .undo_reuses_after(target_seq, CheckpointArena::Nodes, registry, budget);
+        self.reuse_entries.undo_reuses_after(
+            target_seq,
+            CheckpointArena::Entries,
+            registry,
+            budget,
+        );
+        self.reuse_children.undo_reuses_after(
+            target_seq,
+            CheckpointArena::Children,
+            registry,
+            budget,
+        );
     }
 
     /// Moves every handle the running operation's plan found unreachable

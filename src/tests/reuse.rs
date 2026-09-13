@@ -346,3 +346,102 @@ fn a_within_plan_entry_block_reuse_is_not_dropped_while_its_write_window_is_open
         "an internal failure during publication leaves the map refusing reads"
     );
 }
+
+/// A checkpoint taken after a reuse, at the same lengths as an older
+/// checkpoint later rolled back to, is not pruned by that rollback — a
+/// rollback only discards checkpoints whose saved lengths exceed the
+/// target's. Rolling further back and forward across the reuse must still
+/// restore what each checkpoint actually saw: undoing the reuse on the way
+/// to the older checkpoint must not hand the reused slot back for the next
+/// allocation to overwrite while the newer, equal-length checkpoint still
+/// needs it. This exercises the free-list origin: the slot was free, with no
+/// held checkpoint reaching it, at the moment it was first reused.
+#[test]
+fn a_free_origin_reuse_undone_past_a_surviving_equal_length_checkpoint_keeps_its_content() {
+    let mut map: ChampMap<u64, u64> = ChampMap::new();
+    map.insert(7, 10);
+    map.remove(&7);
+    let empty = map.checkpoint();
+    map.insert(7, 20);
+    let occupied = map.checkpoint();
+
+    map.rollback(empty);
+    assert!(
+        map.validate_checkpoint(&occupied).is_ok(),
+        "an equal-length checkpoint is not pruned by a rollback to an older one"
+    );
+
+    map.insert(7, 30);
+    map.rollback(occupied);
+    assert_eq!(
+        map.get(&7),
+        Some(&20),
+        "the checkpoint taken after the reuse must restore its own content, \
+         not a later write into the slot the undone reuse released"
+    );
+}
+
+/// The same hazard as
+/// [`a_free_origin_reuse_undone_past_a_surviving_equal_length_checkpoint_keeps_its_content`],
+/// exercising the dead-deque origin instead: the slot was dead, protected by
+/// an outer checkpoint, at the moment it was first reused, so undoing that
+/// reuse must return it to the dead deque rather than the free list once a
+/// surviving, later checkpoint still needs it.
+#[test]
+fn a_dead_origin_reuse_undone_past_a_surviving_equal_length_checkpoint_keeps_its_content() {
+    let mut map: ChampMap<u64, u64> = ChampMap::new();
+    map.insert(7, 10);
+    let outer = map.checkpoint();
+    map.remove(&7);
+    let empty = map.checkpoint();
+    drop(outer);
+    map.insert(7, 20);
+    let occupied = map.checkpoint();
+
+    map.rollback(empty);
+    assert!(
+        map.validate_checkpoint(&occupied).is_ok(),
+        "an equal-length checkpoint is not pruned by a rollback to an older one"
+    );
+
+    map.insert(7, 30);
+    map.rollback(occupied);
+    assert_eq!(
+        map.get(&7),
+        Some(&20),
+        "the checkpoint taken after the reuse must restore its own content, \
+         not a later write into the slot the undone reuse released"
+    );
+}
+
+/// However a reuse is undone, the slot it releases must never be double
+/// counted: a slot the live trie still references through the checkpoint
+/// just restored can never also sit in `reusable`, offered to the next
+/// allocation.
+#[test]
+fn a_repeated_rollback_across_a_reuse_never_counts_a_live_slot_reusable() {
+    let mut map: ChampMap<u64, u64> = ChampMap::new();
+    map.insert(7, 10);
+    map.remove(&7);
+    let empty = map.checkpoint();
+    map.insert(7, 20);
+    let occupied = map.checkpoint();
+
+    map.rollback(empty);
+    map.rollback(occupied);
+    assert_eq!(map.get(&7), Some(&20));
+
+    let report = map.memory_report();
+    assert!(
+        report.reusable.nodes + report.live.nodes <= report.allocated.nodes,
+        "a live node must not also be counted reusable"
+    );
+    assert!(
+        report.reusable.entries + report.live.entries <= report.allocated.entries,
+        "a live entry must not also be counted reusable"
+    );
+    assert!(
+        report.reusable.children + report.live.children <= report.allocated.children,
+        "a live child block must not also be counted reusable"
+    );
+}

@@ -2,6 +2,7 @@ use std::mem::size_of;
 
 use safe_bump::{Arena, Block, Idx};
 
+use crate::CheckpointArena;
 use crate::arena::EMPTY_BUCKET_RETENTION;
 use crate::registry::Seq;
 
@@ -178,7 +179,12 @@ fn reuse_state_counters_match_a_recount_after_every_step() {
                 state.discard_deaths_after(Seq(rng.below_u64(next_seq)));
             }
             6 => {
-                state.undo_reuses_after(Seq(rng.below_u64(next_seq)), budget);
+                state.undo_reuses_after(
+                    Seq(rng.below_u64(next_seq)),
+                    CheckpointArena::Nodes,
+                    None,
+                    budget,
+                );
             }
             _ => {
                 state.trim_to_budget(budget);
