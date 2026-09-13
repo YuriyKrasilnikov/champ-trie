@@ -67,6 +67,9 @@ pub struct ScratchCounts {
     pub child_patches: BufferCounts,
     /// Scratch for the plan's node and child distinctness checks.
     pub distinct_scratch: BufferCounts,
+    /// Bitmap for the plan's entry-target distinctness check: one `u64` word
+    /// per 64 entries-arena slots.
+    pub entry_target_bitmap: BufferCounts,
 }
 
 impl ScratchCounts {
@@ -79,6 +82,7 @@ impl ScratchCounts {
             + self.node_patches.bytes()
             + self.child_patches.bytes()
             + self.distinct_scratch.bytes()
+            + self.entry_target_bitmap.bytes()
     }
 }
 

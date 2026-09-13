@@ -21,6 +21,15 @@ use crate::node::{Entry, Node};
 use super::CommandKind;
 use super::{ChampArena, ChildPatch, FingerprintPatch, NodePatch, assert_distinct_scratch};
 
+/// Bits per word of [`ChampArena::entry_target_bitmap`], one per `u64`.
+const BITMAP_WORD_BITS: usize = 64;
+
+/// Word index and single-bit mask for `slot` within a bitmap of
+/// [`BITMAP_WORD_BITS`]-bit words.
+const fn bitmap_position(slot: usize) -> (usize, u64) {
+    (slot / BITMAP_WORD_BITS, 1_u64 << (slot % BITMAP_WORD_BITS))
+}
+
 impl<K, V> ChampArena<K, V> {
     /// Checks everything about the plan that can be checked before a write:
     /// every index is live, every node record is well formed, and every
@@ -31,12 +40,10 @@ impl<K, V> ChampArena<K, V> {
     /// sorted and scanned for adjacent duplicates: the node arena's scan
     /// covers the `AdHash`-only and full-record patches together, since both
     /// write into it, then the child arena gets its own scan. Entry targets
-    /// are checked without that buffer: every target this operation's plan
-    /// names for one block is produced in ascending slot order as that
-    /// block is built (see [`champ_store`](super::champ_store) and
-    /// [`blocks`](crate::ops::blocks)), so scanning adjacent pairs in the
-    /// order the plan already holds them in catches a repeated slot without
-    /// sorting a copy of up to one entry per planned write.
+    /// are checked by [`entry_target_bitmap`](super::ChampArena::entry_target_bitmap)
+    /// instead: one bit per slot lets a repeat be caught wherever it sits in
+    /// the plan, not only between adjacent targets, without sorting a copy
+    /// of up to one entry per planned write.
     pub(super) fn check_plan(&mut self) {
         for &idx in &self.entry_targets {
             assert!(
@@ -48,12 +55,21 @@ impl<K, V> ChampArena<K, V> {
             self.entry_targets.len() <= self.entry_buffer.len(),
             "every entry command has a prepared entry"
         );
-        assert!(
-            self.entry_targets
-                .windows(2)
-                .all(|pair| pair[0].slot() != pair[1].slot()),
-            "planned entry writes must name distinct slots"
-        );
+        for &idx in &self.entry_targets {
+            let (word, bit) = bitmap_position(idx.slot());
+            if word >= self.entry_target_bitmap.len() {
+                self.entry_target_bitmap.resize(word + 1, 0);
+            }
+            assert!(
+                self.entry_target_bitmap[word] & bit == 0,
+                "planned entry writes must name distinct slots"
+            );
+            self.entry_target_bitmap[word] |= bit;
+        }
+        for &idx in &self.entry_targets {
+            let (word, bit) = bitmap_position(idx.slot());
+            self.entry_target_bitmap[word] &= !bit;
+        }
 
         for &(idx, _) in &self.fingerprint_patches {
             assert!(
@@ -189,6 +205,10 @@ impl<K, V> ChampArena<K, V> {
                 capacity: self.distinct_scratch.capacity(),
                 item_bytes: mem::size_of::<usize>(),
             },
+            entry_target_bitmap: BufferCounts {
+                capacity: self.entry_target_bitmap.capacity(),
+                item_bytes: mem::size_of::<u64>(),
+            },
         }
     }
 
@@ -203,6 +223,7 @@ impl<K, V> ChampArena<K, V> {
             self.child_patches = Vec::new();
             self.entry_buffer = VecDeque::new();
             self.distinct_scratch = Vec::new();
+            self.entry_target_bitmap = Vec::new();
         }
     }
 }

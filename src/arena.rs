@@ -70,9 +70,18 @@ pub struct ChampArena<K, V> {
     /// node and child distinctness scans: filled with one arena's touched
     /// slots, sorted, checked for adjacent duplicates and cleared, so a plan
     /// of already-touched slots checks without allocating. Entry targets are
-    /// checked directly, without this buffer (see `check_plan`). Capacity is
-    /// bounded by the plan length and never shrunk.
+    /// checked through [`entry_target_bitmap`](Self::entry_target_bitmap)
+    /// instead (see `check_plan`). Capacity is bounded by the plan length and
+    /// never shrunk.
     distinct_scratch: Vec<usize>,
+    /// Reused scratch bitmap for [`check_plan`](ChampArena::check_plan)'s
+    /// entry-target distinctness scan: one bit per entries-arena slot,
+    /// grown one `u64` word at a time as a plan touches a slot past its
+    /// current length, set while scanning targets and cleared by walking
+    /// the same targets again, so distinctness across the whole plan —
+    /// not just between adjacent targets — checks in a pass over the plan
+    /// with no allocation once it has grown to cover the arena.
+    entry_target_bitmap: Vec<u64>,
     /// The entry buffer, front to back: entries an earlier commit displaced
     /// that [`drop_displaced`](Self::drop_displaced) has not yet reached;
     /// the running operation's own adopted batch, the entries still waiting
@@ -186,6 +195,7 @@ impl<K, V> ChampArena<K, V> {
             node_patches: Vec::new(),
             child_patches: Vec::new(),
             distinct_scratch: Vec::new(),
+            entry_target_bitmap: Vec::new(),
             entry_buffer: VecDeque::new(),
             entry_buffer_floor: 0,
             dying_nodes: Vec::new(),

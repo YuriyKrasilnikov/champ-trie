@@ -287,3 +287,75 @@ fn a_planned_write_that_repeats_an_entry_slot_is_rejected() {
     );
     store.commit();
 }
+
+#[test]
+#[should_panic(expected = "distinct")]
+fn a_planned_write_that_repeats_a_non_adjacent_entry_slot_is_rejected() {
+    let mut store: ChampArena<u64, u64> = ChampArena::new();
+    let mut root = None;
+    for key in keys(64) {
+        let entry = prepare_entry(&mut store, key, key);
+        store.begin_operation();
+        root = Some(insert_root(&mut store, root, entry).node);
+        store.commit();
+        store.end_write();
+    }
+    let root = root.expect("64 keys build a root");
+    let (entry_a, entry_b) = match *store.get_node(root) {
+        Node::Inner { data, .. } => {
+            assert!(
+                data.len() >= 2,
+                "64 inserts leave at least two inline entries at the root"
+            );
+            (node::block_index(data, 0), node::block_index(data, 1))
+        }
+        Node::Collision { .. } => panic!("root unexpectedly a collision node"),
+    };
+    let stored_a = store.get_entry(entry_a);
+    let (a_route_hash, a_key, a_value, a_contribution) = (
+        stored_a.route_hash,
+        stored_a.key,
+        stored_a.value,
+        stored_a.contribution,
+    );
+    let stored_b = store.get_entry(entry_b);
+    let (b_route_hash, b_key, b_value, b_contribution) = (
+        stored_b.route_hash,
+        stored_b.key,
+        stored_b.value,
+        stored_b.contribution,
+    );
+
+    // Slot `a` repeats, but only after an unrelated write to slot `b` lands
+    // between the two: a scan that only compares adjacent targets misses
+    // this, and would silently drop one of the two writes to `a`.
+    store.begin_operation();
+    let _ = store.patch_entry(
+        entry_a,
+        Entry {
+            route_hash: a_route_hash,
+            key: a_key,
+            value: a_value,
+            contribution: a_contribution,
+        },
+    );
+    let _ = store.patch_entry(
+        entry_b,
+        Entry {
+            route_hash: b_route_hash,
+            key: b_key,
+            value: b_value,
+            contribution: b_contribution,
+        },
+    );
+    let _ = store.patch_entry(
+        entry_a,
+        Entry {
+            route_hash: a_route_hash,
+            key: a_key,
+            value: a_value,
+            contribution: a_contribution,
+        },
+    );
+    store.commit();
+}

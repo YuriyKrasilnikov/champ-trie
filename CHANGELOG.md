@@ -126,6 +126,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exhaustively, so a later field addition to any of them is no longer a
   breaking change. `ArenaCounts` stays exhaustive: its three fields mirror
   the map's fixed nodes/entries/children arena split.
+- A plan's entry-target distinctness check covers the whole plan instead
+  of only adjacent targets: a bitmap over the entries arena, one bit per
+  slot, is set while scanning targets and cleared by walking them again,
+  so a repeated slot is rejected wherever it sits among interleaved
+  blocks rather than only when it sits next to its own earlier write.
+  `ScratchCounts` gains `entry_target_bitmap: BufferCounts` for the
+  bitmap's own capacity.
 
 ### Added
 
