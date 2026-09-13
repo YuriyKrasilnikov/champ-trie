@@ -1,11 +1,10 @@
 //! A warmed single-key overwrite on a one-million-key map, under the
 //! default memory policy, must not touch the heap allocator.
 //!
-//! The plan's per-arena distinctness bitmaps retain one bit per slot ever
-//! touched, so a million-key map's worth of them stays well under the
-//! default `retained_scratch_bytes` ceiling; a wider per-slot structure
-//! could push that ceiling past its bound at this size and drop every warm
-//! buffer after every call. Release-only and ignored by default: a
+//! The retention ceiling governs only plan-proportional scratch; the
+//! plan's per-arena distinctness bitmaps stay warm regardless of the
+//! map's size (see `warmed_overwrite_scratch_ceiling.rs` for a ceiling set
+//! well below their own size). Release-only and ignored by default: a
 //! million-entry build is too slow for the default `cargo test` run.
 //!
 //! This lives outside `src/` for the same reason as

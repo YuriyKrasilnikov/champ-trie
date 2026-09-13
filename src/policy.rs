@@ -9,10 +9,17 @@
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryPolicy {
-    /// Ceiling, in bytes, on the combined capacity of a map's scratch
-    /// buffers. A mutation or a rollback that leaves them over this bound
-    /// drops every one of those allocations instead of keeping it warm for
-    /// the next call.
+    /// Ceiling, in bytes, on the combined capacity of a map's
+    /// plan-proportional scratch buffers: the entry buffer, the write
+    /// plan's four typed buffers (entry targets, node fingerprint patches,
+    /// node record patches, child patches), the two allocation staging
+    /// buffers, and the per-depth merge and build pools. A mutation or a
+    /// rollback that leaves them over this bound drops every one of those
+    /// buffers instead of keeping it warm for the next call. The three
+    /// per-arena distinctness bitmaps are not governed by this ceiling:
+    /// their size follows the arena's own highest touched slot, at most
+    /// `⌈len / 8⌉` bytes each, not any one plan, so they stay warm
+    /// regardless of how this field is set.
     pub retained_scratch_bytes: usize,
     /// Ceiling, in bytes, on each arena's own dead-block and reuse
     /// bookkeeping — the dead deque, the free lists and the reuse journal —

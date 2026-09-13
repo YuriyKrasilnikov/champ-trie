@@ -126,8 +126,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check sets is cleared again immediately afterward — by a guard, on the
   success path and on a panic alike — so nothing from one plan's check
   can affect a later plan naming the same slot. `ScratchCounts`'
-  `entry_target_bits`, `node_patch_bits`, and
-  `child_patch_bits` report each bitmap's reserved capacity.
+  `entry_target_bits`, `node_patch_bits`, and `child_patch_bits` report
+  each bitmap's reserved capacity; sized per arena rather than per plan,
+  they are the one part of `ScratchCounts` that
+  `MemoryPolicy::retained_scratch_bytes` does not bound.
 - A batch merge's per-depth entry and child buffers, and a freshly built
   subtree's own per-depth buffers, live on the map's storage instead of
   being rebuilt for every `batch_extend` or bulk build; the subtree-build
@@ -157,8 +159,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a 100 000-entry disjoint extend against an existing map 0.864 to
   0.003, a batch of forced full-hash collisions 0.379 to 0.004, a
   50 000-entry batch half overlapping an existing map under one held
-  checkpoint 0.941 to 0.006, and a warmed single-key overwrite stays at
-  0 up to a 1 000 000-key map under the default memory policy.
+  checkpoint 0.941 to 0.006, and a warmed single-key overwrite allocates
+  nothing under the default memory policy, at any map size: the
+  retention ceiling governs only plan-proportional scratch, never the
+  per-arena distinctness bitmaps.
 - `batch_extend` drains any entry an earlier commit's interrupted
   cleanup left in the entry buffer as its first step, before it builds
   its own batch, so a leftover value's panicking destructor can never
@@ -174,16 +178,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `MemoryPolicy` controls how much of a map's scratch — its write plan's
-  typed buffers, its entry buffer, and its distinctness scratch — a
-  mutation or a rollback keeps warm for the next call; a call that leaves
-  the combined capacity over `retained_scratch_bytes` drops every one of
-  those buffers instead of keeping it warm, one mebibyte by default. A
-  1 000 000-key batch overwrite under the default policy leaves scratch at
-  zero and the process's live bytes unchanged from before the batch;
-  `retained_scratch_bytes = usize::MAX` keeps the batch's peak instead,
-  visible in `MemoryReport.scratch`, and `0` frees every buffer after
-  every operation. `ChampMap::with_policy`, `set_memory_policy` and
+- `MemoryPolicy` controls how much of a map's plan-proportional scratch —
+  its write plan's typed buffers and its entry buffer — a mutation or a
+  rollback keeps warm for the next call; a call that leaves their
+  combined capacity over `retained_scratch_bytes` drops every one of
+  those buffers instead of keeping it warm, one mebibyte by default. The
+  three per-arena distinctness bitmaps are not governed by this ceiling:
+  their size follows the arena, not the plan, so they stay warm
+  regardless of the map's size. A 1 000 000-key batch overwrite under the
+  default policy leaves plan-proportional scratch at zero and the
+  process's live bytes unchanged from before the batch;
+  `retained_scratch_bytes = usize::MAX` keeps the batch's own peak
+  instead, visible in `MemoryReport.scratch`, and `0` frees every
+  plan-proportional buffer after every operation.
+  `ChampMap::with_policy`, `set_memory_policy` and
   `memory_policy` construct, set and read the policy; `ChampMapSync`
   mirrors `with_policy`. `dead_tracking_bytes` and `with_dead_tracking_bytes`
   govern the same ceiling for each arena's dead-block and reuse

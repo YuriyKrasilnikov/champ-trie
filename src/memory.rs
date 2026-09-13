@@ -50,7 +50,14 @@ impl BufferCounts {
     }
 }
 
-/// Capacity of every scratch buffer a map's memory policy governs.
+/// Capacity of every scratch buffer a map keeps between calls.
+///
+/// Two groups: the plan-proportional buffers
+/// `MemoryPolicy::retained_scratch_bytes` governs — the entry buffer, the
+/// four typed plan buffers, the two allocation staging buffers, and the
+/// per-depth merge and build pools — and the three per-arena distinctness
+/// bitmaps, which follow the arena's own size instead and are not governed
+/// by that ceiling.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScratchCounts {
@@ -93,21 +100,41 @@ pub struct ScratchCounts {
 }
 
 impl ScratchCounts {
-    /// Bytes reserved by every scratch buffer's backing storage.
+    /// Bytes reserved by every scratch buffer's backing storage: the
+    /// plan-proportional buffers and the distinctness bitmaps together.
     #[must_use]
     pub const fn scratch_bytes(self) -> usize {
+        self.plan_scratch_bytes() + self.distinctness_bitmap_bytes()
+    }
+
+    /// Bytes reserved by the buffers whose size follows the write plan
+    /// rather than the arena: the entry buffer, the four typed plan
+    /// buffers, the two allocation staging buffers, and the per-depth merge
+    /// and build pools. This is the sum `MemoryPolicy::retained_scratch_bytes`
+    /// bounds.
+    #[must_use]
+    pub const fn plan_scratch_bytes(self) -> usize {
         self.entry_buffer.bytes()
             + self.entry_targets.bytes()
             + self.fingerprint_patches.bytes()
             + self.node_patches.bytes()
             + self.child_patches.bytes()
-            + self.entry_target_bits.bytes()
-            + self.node_patch_bits.bytes()
-            + self.child_patch_bits.bytes()
             + self.entry_alloc_scratch.bytes()
             + self.child_alloc_scratch.bytes()
             + self.merge_scratch_bytes
             + self.build_scratch_bytes
+    }
+
+    /// Bytes reserved by the three per-arena distinctness bitmaps: at most
+    /// `⌈len / 8⌉` bytes per arena, where `len` is the highest slot a plan
+    /// has ever named there. Their size follows the arena, not any one
+    /// plan, so `MemoryPolicy::retained_scratch_bytes` does not bound this
+    /// sum.
+    #[must_use]
+    pub const fn distinctness_bitmap_bytes(self) -> usize {
+        self.entry_target_bits.bytes()
+            + self.node_patch_bits.bytes()
+            + self.child_patch_bits.bytes()
     }
 }
 

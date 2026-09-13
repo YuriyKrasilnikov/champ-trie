@@ -14,6 +14,12 @@ fn scratch_bytes(map: &ChampMap<u64, u64>) -> usize {
     map.memory_report().scratch.scratch_bytes()
 }
 
+/// Bytes of the buffers `retained_scratch_bytes` actually governs, excluding
+/// the three per-arena distinctness bitmaps.
+fn plan_scratch_bytes(map: &ChampMap<u64, u64>) -> usize {
+    map.memory_report().scratch.plan_scratch_bytes()
+}
+
 #[test]
 fn the_default_policy_keeps_a_one_mebibyte_ceiling() {
     let policy = MemoryPolicy::default();
@@ -58,24 +64,31 @@ fn usize_max_retention_keeps_the_batch_peak() {
 }
 
 #[test]
-fn zero_retention_frees_every_scratch_buffer_after_every_operation() {
+fn zero_retention_frees_every_plan_scratch_buffer_after_every_operation() {
     let mut map: ChampMap<u64, u64> =
         ChampMap::with_policy(MemoryPolicy::new().with_retained_scratch_bytes(0));
     map.insert(1, 10);
-    assert_eq!(scratch_bytes(&map), 0);
+    assert_eq!(plan_scratch_bytes(&map), 0);
     map.insert(1, 11);
-    assert_eq!(scratch_bytes(&map), 0);
+    assert_eq!(plan_scratch_bytes(&map), 0);
 
     let keys: Vec<(u64, u64)> = (0..1_000_u64).map(|k| (k, k)).collect();
     map.extend(keys);
-    assert_eq!(scratch_bytes(&map), 0);
+    assert_eq!(plan_scratch_bytes(&map), 0);
     map.batch_extend(overwrite_batch(1_000));
-    assert_eq!(scratch_bytes(&map), 0);
+    assert_eq!(plan_scratch_bytes(&map), 0);
 
     let held = map.checkpoint();
     map.insert(2_000, 1);
     map.rollback(held);
-    assert_eq!(scratch_bytes(&map), 0);
+    assert_eq!(plan_scratch_bytes(&map), 0);
+
+    // The distinctness bitmaps are the one part of `scratch_bytes` a zero
+    // ceiling never frees: their size follows the arena, not the plan.
+    assert!(
+        map.memory_report().scratch.distinctness_bitmap_bytes() > 0,
+        "the distinctness bitmaps must survive a zero-retention ceiling"
+    );
 }
 
 #[test]
@@ -99,10 +112,11 @@ fn with_policy_through_the_sync_facade_is_observed_in_its_report() {
     map.extend(keys);
     map.batch_extend(overwrite_batch(1_000));
     assert_eq!(
-        map.memory_report().scratch.scratch_bytes(),
+        map.memory_report().scratch.plan_scratch_bytes(),
         0,
         "a zero-retention policy set through the sync facade's constructor \
-         frees scratch after every mutation, same as the primary facade"
+         frees plan-proportional scratch after every mutation, same as the \
+         primary facade"
     );
 }
 

@@ -310,19 +310,20 @@ impl<K, V> ChampArena<K, V> {
         }
     }
 
-    /// Drops every scratch buffer's allocation when their combined capacity
-    /// exceeds the memory policy's retained-scratch ceiling, one full reset
-    /// rather than a partial shrink of each.
+    /// Drops every plan-proportional scratch buffer's allocation when their
+    /// combined capacity exceeds the memory policy's retained-scratch
+    /// ceiling, one full reset rather than a partial shrink of each. The
+    /// three per-arena distinctness bitmaps are never reset here: their
+    /// size follows the arena, not this plan, so counting them toward the
+    /// ceiling would drop every warm buffer on a large arena regardless of
+    /// how small the plan itself was.
     pub fn enforce_scratch_retention(&mut self) {
-        if self.scratch_counts().scratch_bytes() > self.policy.retained_scratch_bytes {
+        if self.scratch_counts().plan_scratch_bytes() > self.policy.retained_scratch_bytes {
             self.entry_targets = Vec::new();
             self.fingerprint_patches = Vec::new();
             self.node_patches = Vec::new();
             self.child_patches = Vec::new();
             self.entry_buffer = VecDeque::new();
-            self.entry_target_bits = SlotBits::new();
-            self.node_patch_bits = SlotBits::new();
-            self.child_patch_bits = SlotBits::new();
             self.entry_alloc_scratch = Vec::new();
             self.child_alloc_scratch = Vec::new();
             self.merge_scratch = None;
