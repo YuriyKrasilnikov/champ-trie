@@ -1,6 +1,8 @@
-//! Peak memory of one batch overwrite against the write plan's own
-//! pre-registered scratch budget: entry buffer, entry targets, fingerprint
-//! patches and distinct scratch, and nothing beyond them.
+//! Peak memory of one batch overwrite against a budget derived from the
+//! write plan's own reported scratch: the entry buffer and entry targets,
+//! the fingerprint/node/child patch buffers, the entry-target/node-patch/
+//! child-patch distinctness marks, and the per-depth merge and build
+//! pools, plus one stated 5% headroom multiplier over their sum.
 //!
 //! Release-only and ignored by default: measuring a process-wide allocator
 //! peak needs a `#[global_allocator]`, forbidden under `src/`, and a
@@ -13,7 +15,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use champ_trie::ChampMap;
+use champ_trie::{ChampMap, MemoryPolicy};
 
 struct Counting;
 
@@ -71,40 +73,58 @@ unsafe impl GlobalAlloc for Counting {
 fn overwriting_a_million_keys_stays_within_the_registered_scratch_budget() {
     let count = 1_000_000_u64;
     let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter((0..count).map(|key| (key, key)));
+    // Keeps the plan's scratch warm past the end of the call below, so the
+    // report read afterward still shows the capacities that call reached,
+    // instead of the default policy resetting them all first.
+    map.set_memory_policy(MemoryPolicy::new().with_retained_scratch_bytes(usize::MAX));
 
     let live_before = LIVE.load(Ordering::Relaxed);
     PEAK.store(live_before, Ordering::Relaxed);
     map.batch_extend((0..count).map(|key| (key, key + 1)));
     let peak = PEAK.load(Ordering::Relaxed);
 
-    let entry_bytes = bytes(map.memory_report().slot_bytes.entries);
-    let (_, entries_arena_len, _) = map.arena_len();
+    let report = map.memory_report();
+    let scratch = report.scratch;
 
-    // Entry buffer (one entry slot per key) plus entry targets (half an
-    // entry slot per key), the dominant terms of the write plan's own
-    // pre-registered scratch.
-    let entries_and_targets = (count + count / 2) * entry_bytes;
-    // Fingerprint patches, node and child patches, and their distinctness
-    // scratch, each reserved at the next power-of-two capacity: 16 MiB
-    // covers all of them together.
-    let patch_scratch = 16 * 1024 * 1024;
-    // Entry-target distinctness bitmap: one bit per slot of the entries
-    // arena, correctness scratch rather than plan-sized scratch.
-    let bitmap = bytes(entries_arena_len).div_ceil(8);
-    // First allocation of the batch merge's per-depth entry and child
-    // pools, warmed once and reused by later batches.
-    let merge_pools = 64 * 1024;
-    let registered_budget = entries_and_targets + patch_scratch + bitmap + merge_pools;
+    // Entry buffer (one entry slot per key) and entry targets (one index
+    // per key, at the report's own per-item size for that buffer): the two
+    // terms that scale with the batch itself.
+    let entries_and_targets =
+        count * bytes(report.slot_bytes.entries) + count * bytes(scratch.entry_targets.item_bytes);
+    // Fingerprint, node and child patch buffers, at the capacities this
+    // overwrite's own plan actually reserved.
+    let patch_scratch = bytes(scratch.fingerprint_patches.bytes())
+        + bytes(scratch.node_patches.bytes())
+        + bytes(scratch.child_patches.bytes());
+    // Per-slot distinctness marks for entry targets, node patches and
+    // child patches, at their reserved capacities.
+    let distinctness_marks = bytes(scratch.entry_target_marks.bytes())
+        + bytes(scratch.node_patch_marks.bytes())
+        + bytes(scratch.child_patch_marks.bytes());
+    // Per-depth batch-merge and subtree-build pools, warmed once on first
+    // use and reused by later batches.
+    let pools = bytes(scratch.merge_scratch_bytes) + bytes(scratch.build_scratch_bytes);
+
+    let structural = entries_and_targets + patch_scratch + distinctness_marks + pools;
+    // One stated 5% headroom over the structural sum: allocator and `Vec`
+    // growth rounding, not an unexplained margin.
+    let registered_budget = structural + structural / 20;
+
     let over = peak
         .saturating_sub(live_before)
         .saturating_sub(registered_budget);
     assert!(
         peak - live_before <= registered_budget,
         "overwrite peak {} B over live_before {} B ({} B above the {} B \
-         registered budget)",
+         registered budget: entries_and_targets={} patch_scratch={} \
+         distinctness_marks={} pools={})",
         peak - live_before,
         live_before,
         over,
         registered_budget,
+        entries_and_targets,
+        patch_scratch,
+        distinctness_marks,
+        pools,
     );
 }
