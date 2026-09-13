@@ -127,6 +127,14 @@ fn typed_plan_retains_few_bytes_per_overwritten_entry() {
         per_entry <= 40,
         "the typed plan retains at most 40 B per overwritten entry, got {per_entry} B/entry"
     );
+
+    let with_entry_buffer = plan_bytes + scratch.entry_buffer.bytes();
+    let per_entry_with_buffer = with_entry_buffer / batch_len;
+    assert!(
+        per_entry_with_buffer <= 60,
+        "the typed plan plus the entry buffer retain at most 60 B per overwritten \
+         entry, got {per_entry_with_buffer} B/entry"
+    );
 }
 
 #[test]
