@@ -15,9 +15,35 @@ use support::unique_entries;
 const HELD: [usize; 3] = [1, 1_000, 10_000];
 const HELD_STAGGERED: [usize; 4] = [1, 1_000, 10_000, 100_000];
 const BASE_LEN: usize = 1_024;
+/// Live key count the `_decoupled` benches hold fixed while H grows.
+const DECOUPLED_LIVE_KEYS: usize = 64;
+/// A key outside `0..DECOUPLED_LIVE_KEYS` and the late keys `_decoupled`
+/// benches insert afterward, inserted, checkpointed and removed once per
+/// staggered checkpoint so it never adds to the live map those benches
+/// measure over.
+const DECOUPLED_THROWAWAY_KEY: u64 = u64::MAX - 1_000;
 
 fn held(map: &ChampMap<u64, u64>, count: usize) -> Vec<ChampCheckpoint<u64, u64>> {
     (0..count).map(|_| map.checkpoint()).collect()
+}
+
+/// Builds `count` checkpoints with strictly increasing saved lengths
+/// without growing `map`'s live key count: each one follows an insert of
+/// [`DECOUPLED_THROWAWAY_KEY`] and precedes that key's own removal, so the
+/// checkpoint's saved length reaches the insert and protects the removal's
+/// death from reuse — the arena grows every iteration, but the throwaway
+/// key is gone again before the next one starts.
+fn decoupled_staggered(
+    map: &mut ChampMap<u64, u64>,
+    count: usize,
+) -> Vec<ChampCheckpoint<u64, u64>> {
+    let mut staggered = Vec::with_capacity(count);
+    for _ in 0..count {
+        map.insert(black_box(DECOUPLED_THROWAWAY_KEY), 0);
+        staggered.push(map.checkpoint());
+        map.remove(&DECOUPLED_THROWAWAY_KEY);
+    }
+    staggered
 }
 
 /// Creating one more checkpoint while R are held.
@@ -114,6 +140,10 @@ fn churn_none_held(c: &mut Criterion) {
 /// checkpoint is the only held one reaching its position — then releases
 /// that checkpoint, so H stays the same for the next iteration; both the
 /// checkpoint and its release are timed along with the overwrite itself.
+///
+/// Building H this way also grows the live map to H keys, so the curve
+/// mixes the registry's own cost with the cost of a wider, deeper trie —
+/// [`mutation_late_block_decoupled`] holds the live map fixed instead.
 fn mutation_late_block(c: &mut Criterion) {
     let mut group = c.benchmark_group("registry/mutation_late_block");
     for count in HELD_STAGGERED {
@@ -138,7 +168,9 @@ fn mutation_late_block(c: &mut Criterion) {
 
 /// The same staggered-checkpoint shape as [`mutation_late_block`], but one
 /// batch overwrites 32 late keys at once: the per-commit total of
-/// `protection_at`'s walk across every block the batch kills.
+/// `protection_at`'s walk across every block the batch kills. Grows the
+/// live map to H keys for the same reason as [`mutation_late_block`]; see
+/// [`mutation_late_block_batch32_decoupled`] for H isolated from map size.
 fn mutation_late_block_batch32(c: &mut Criterion) {
     let mut group = c.benchmark_group("registry/mutation_late_block_batch32");
     let late_keys: Vec<u64> = (0..32).map(|offset| u64::MAX - offset).collect();
@@ -162,6 +194,57 @@ fn mutation_late_block_batch32(c: &mut Criterion) {
     group.finish();
 }
 
+/// A live map of [`DECOUPLED_LIVE_KEYS`] keys plus one late key, held fixed
+/// while H grows: building each of the H checkpoints inserts one throwaway
+/// key, takes the checkpoint, then removes that key again, so the death the
+/// removal causes is reachable from the checkpoint just taken and stays
+/// protected for as long as every staggered checkpoint stays held — the
+/// arena keeps growing and every checkpoint's saved length is strictly
+/// greater than the last, exactly as in [`mutation_late_block`], but the
+/// live map never grows past `DECOUPLED_LIVE_KEYS + 1` keys. Isolates the
+/// registry's own H-dependence from route depth and cache effects a wider
+/// trie would add.
+fn mutation_late_block_decoupled(c: &mut Criterion) {
+    let mut group = c.benchmark_group("registry/mutation_late_block_decoupled");
+    for count in HELD_STAGGERED {
+        let mut map = ChampMap::build_from_iter(unique_entries(DECOUPLED_LIVE_KEYS));
+        let staggered = decoupled_staggered(&mut map, count);
+        map.insert(u64::MAX, 0);
+        group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, _| {
+            b.iter(|| {
+                let protecting = map.checkpoint();
+                map.insert(black_box(u64::MAX), black_box(1));
+                drop(protecting);
+            });
+        });
+        drop(staggered);
+    }
+    group.finish();
+}
+
+/// The same decoupled shape as [`mutation_late_block_decoupled`], but one
+/// batch overwrites 32 late keys at once, matching
+/// [`mutation_late_block_batch32`] with the live map held fixed instead of
+/// growing to H keys.
+fn mutation_late_block_batch32_decoupled(c: &mut Criterion) {
+    let mut group = c.benchmark_group("registry/mutation_late_block_batch32_decoupled");
+    let late_keys: Vec<u64> = (0..32).map(|offset| u64::MAX - offset).collect();
+    for count in HELD_STAGGERED {
+        let mut map = ChampMap::build_from_iter(unique_entries(DECOUPLED_LIVE_KEYS));
+        let staggered = decoupled_staggered(&mut map, count);
+        map.extend(late_keys.iter().map(|&k| (k, 0)));
+        group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, _| {
+            b.iter(|| {
+                let protecting = map.checkpoint();
+                map.batch_extend(late_keys.iter().map(|&k| (k, black_box(1))));
+                drop(protecting);
+            });
+        });
+        drop(staggered);
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     create,
@@ -170,6 +253,8 @@ criterion_group!(
     rollback_tiny,
     churn_none_held,
     mutation_late_block,
-    mutation_late_block_batch32
+    mutation_late_block_batch32,
+    mutation_late_block_decoupled,
+    mutation_late_block_batch32_decoupled
 );
 criterion_main!(benches);
