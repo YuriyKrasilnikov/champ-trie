@@ -63,8 +63,9 @@ const WARMUP_BATCHES: usize = 20;
 /// per-key steady-state rate would predict (0.01 per key over the extra
 /// 20 000 warm-up keys is 200 events on its own). The bound carries a
 /// two-fold allowance over the measured 392 to absorb allocator and
-/// toolchain differences while still catching a hidden per-key term of
-/// that size.
+/// toolchain differences; the 408 events of slack would hide a per-key
+/// term up to 0.02 per key, twice the steady-state rate, and expose any
+/// larger one.
 const WARMUP_EVENTS_BOUND: usize = 800;
 /// Allocation events per key the steady-state batches may cost.
 const STEADY_STATE_PER_KEY_BOUND: f64 = 0.01;
