@@ -170,13 +170,19 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     where
         I: IntoIterator<Item = (K, V)>,
     {
+        self.store.assert_usable();
+        // Drains any entry an earlier commit displaced and left undropped
+        // before anything below builds this call's own batch: preparation
+        // runs arbitrary `Hash`/`Eq`/`Clone` user code, and adopting the
+        // fresh batch afterward must never put it behind a leftover
+        // destructor on the unwind path.
+        self.store.drop_displaced();
         // Hashing and duplicate-key collapsing (`bulk::prepare_entries` /
         // `batch::collect_batch`) touch only the input iterator and plain
         // scratch space (a `Vec`, plus a `HashMap` for a first build), never
         // the arena, so a panic there has nothing to unwind. Only the
         // construction/merge step that follows allocates and needs
         // `rollback_allocations_on_unwind`.
-        self.store.assert_usable();
         let Some(old_root) = self.root else {
             let prepared = bulk::prepare_entries(&mut self.store, iter);
             if prepared.entries.is_empty() {

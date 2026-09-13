@@ -223,13 +223,18 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn adopt_entries(&mut self, entries: Vec<Entry<K, V>>) -> usize {
-        // Anything still here is a leftover from an earlier commit's
-        // displaced values that a panicking destructor left undropped, not
-        // part of any plan: dropping it now, once, rather than leaving it
-        // ahead of the batch, keeps every `take_prepared_entry` call below
-        // O(1) regardless of how large a leftover an interrupted cleanup
-        // left behind. A no-op when the buffer is already empty.
-        self.drop_displaced();
+        // The caller drains any leftover from an earlier commit's
+        // interrupted cleanup before calling this, and before it builds
+        // `entries`: draining here instead, while this call owns a freshly
+        // prepared batch, would run a leftover destructor with that batch
+        // on the unwind path, and a second panicking destructor during that
+        // unwind would abort the process instead of leaving one panic to
+        // propagate.
+        debug_assert!(
+            self.entry_buffer.is_empty(),
+            "a leftover from an earlier commit's interrupted cleanup must be \
+             drained before adopting a new batch"
+        );
         self.entry_buffer_floor = 0;
         self.entry_buffer = VecDeque::from(entries);
         0
