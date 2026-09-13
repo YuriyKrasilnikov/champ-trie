@@ -338,9 +338,11 @@ cloned into the new block, and an overwritten value is returned as a clone.
   `extend_rebuild_whole_map` for long-lived maps; `memory_report` shows the
   allocated, live, reusable and dead slots of each arena, the bytes their
   bookkeeping occupies, and the checkpoint records at any moment.
-- **Scratch retention**: a batch's write plan, its entry buffer and its
-  distinctness scratch stay warm between calls so a later mutation of
-  similar shape need not reallocate them, but a call that leaves their
+- **Scratch retention**: a batch's write plan, its entry buffer, its
+  distinctness scratch, its per-depth merge scratch and its subtree-build
+  scratch stay warm between calls so a later mutation of similar shape need
+  not reallocate them — the build scratch only once some call has actually
+  needed to build a fresh subtree — but a call that leaves their
   combined capacity over `MemoryPolicy::retained_scratch_bytes` (one
   mebibyte by default) drops every one of them instead. A 1 000 000-key
   batch overwrite under the default policy leaves that scratch at zero and

@@ -209,6 +209,14 @@ impl<K, V> ChampArena<K, V> {
                 capacity: self.entry_target_bitmap.capacity(),
                 item_bytes: mem::size_of::<u64>(),
             },
+            merge_scratch_bytes: self
+                .merge_scratch
+                .as_ref()
+                .map_or(0, super::MergeScratch::capacity_bytes),
+            build_scratch_bytes: self
+                .build_scratch
+                .as_ref()
+                .map_or(0, super::BuildScratch::capacity_bytes),
         }
     }
 
@@ -224,6 +232,8 @@ impl<K, V> ChampArena<K, V> {
             self.entry_buffer = VecDeque::new();
             self.distinct_scratch = Vec::new();
             self.entry_target_bitmap = Vec::new();
+            self.merge_scratch = None;
+            self.build_scratch = None;
         }
     }
 }

@@ -19,7 +19,9 @@ use safe_bump::{Arena, Block, Idx};
 
 use crate::ArenaCounts;
 use crate::node::{Entry, Node};
+use crate::ops::batch::MergeScratch;
 use crate::ops::trace::TraceCounters;
+use crate::ops::tree_builder::BuildScratch;
 use crate::policy::MemoryPolicy;
 use crate::registry::Registry;
 use crate::store::StoreCheckpoint;
@@ -117,6 +119,15 @@ pub struct ChampArena<K, V> {
     reuse_entries: ReuseState<Block<Entry<K, V>>>,
     /// Child blocks available for reuse below the front.
     reuse_children: ReuseState<Block<Idx<Node<K, V>>>>,
+    /// Per-depth batch-merge scratch, on loan to at most one running merge
+    /// at a time; absent until the first merge that ever needs one, and
+    /// warm across every later call once allocated.
+    merge_scratch: Option<MergeScratch<K, V>>,
+    /// Per-depth subtree-build scratch, on loan to at most one running build
+    /// at a time; absent until the first caller that ever needs one — a
+    /// batch whose plan never builds a fresh subtree leaves this `None` for
+    /// its whole run — and warm across every later call once allocated.
+    build_scratch: Option<BuildScratch<K, V>>,
     /// A value prepared for the caller, kept here across the write window so
     /// that an internal failure inside it cannot drop the value while
     /// unwinding.
@@ -204,6 +215,8 @@ impl<K, V> ChampArena<K, V> {
             reuse_nodes: ReuseState::new(),
             reuse_entries: ReuseState::new(),
             reuse_children: ReuseState::new(),
+            merge_scratch: None,
+            build_scratch: None,
             parked: None,
             window: WriteWindow::Closed,
             policy: MemoryPolicy::new(),

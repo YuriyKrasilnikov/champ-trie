@@ -19,7 +19,7 @@ mod scratch;
 use collision::merge_collision;
 use inline::{merge_child_position, merge_empty_position, merge_inline_position};
 pub use prepare::collect_batch;
-pub use scratch::MergeCtx;
+pub use scratch::{MergeCtx, MergeScratch};
 
 /// Outcome of merging a non-empty batch into an existing subtree.
 pub struct BatchMergeOutcome<K, V> {

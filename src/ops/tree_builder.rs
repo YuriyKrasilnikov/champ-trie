@@ -185,6 +185,18 @@ impl<K, V> BuildScratch<K, V> {
         let index = usize::try_from(shift / node::BITS_PER_LEVEL).expect("trie depth fits usize");
         &mut self.levels[index]
     }
+
+    /// Bytes reserved by every level's inline-entry and child buffers.
+    #[must_use]
+    pub fn capacity_bytes(&self) -> usize {
+        self.levels
+            .iter()
+            .map(|level| {
+                level.inline_entries.capacity() * std::mem::size_of::<Entry<K, V>>()
+                    + level.children.capacity() * std::mem::size_of::<Idx<Node<K, V>>>()
+            })
+            .sum()
+    }
 }
 
 impl<K, V> Default for BuildScratch<K, V> {

@@ -133,6 +133,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocks rather than only when it sits next to its own earlier write.
   `ScratchCounts` gains `entry_target_bitmap: BufferCounts` for the
   bitmap's own capacity.
+- A batch merge's per-depth entry and child buffers, and a freshly built
+  subtree's own per-depth buffers, live on the map's storage instead of
+  being rebuilt for every `batch_extend` or bulk build; the subtree-build
+  buffers are allocated only once some call actually builds a fresh
+  subtree, and both are governed by the same
+  `MemoryPolicy::retained_scratch_bytes` ceiling as the plan's other
+  scratch. A warmed, full-overlap 100 000-entry overwrite batch performs 3
+  allocation events against 57 before this change; measured on one host.
+  `ScratchCounts` gains `merge_scratch_bytes` and `build_scratch_bytes`.
 
 ### Added
 

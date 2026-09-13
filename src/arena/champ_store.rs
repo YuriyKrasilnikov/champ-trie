@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use safe_bump::{Block, Idx};
 
 use crate::node::{Entry, Node};
+use crate::ops::batch::MergeScratch;
 use crate::ops::trace::TraceCounters;
+use crate::ops::tree_builder::BuildScratch;
 use crate::store::{ChampStore, StoreCheckpoint};
 use crate::{ChampCheckpointError, CheckpointArena};
 
@@ -288,5 +290,21 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
 
     fn tracer_mut(&mut self) -> &mut TraceCounters {
         &mut self.tracer
+    }
+
+    fn take_merge_scratch(&mut self) -> MergeScratch<K, V> {
+        self.merge_scratch.take().unwrap_or_default()
+    }
+
+    fn return_merge_scratch(&mut self, scratch: MergeScratch<K, V>) {
+        self.merge_scratch = Some(scratch);
+    }
+
+    fn take_build_scratch(&mut self) -> BuildScratch<K, V> {
+        self.build_scratch.take().unwrap_or_default()
+    }
+
+    fn return_build_scratch(&mut self, scratch: BuildScratch<K, V>) {
+        self.build_scratch = Some(scratch);
     }
 }

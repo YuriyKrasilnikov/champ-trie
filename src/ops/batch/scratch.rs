@@ -1,9 +1,10 @@
 //! Reusable per-depth scratch for one batch merge.
 
+use std::mem;
+
 use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
-use crate::ops::tree_builder::BuildScratch;
 use crate::store::ChampStore;
 
 use super::PendingInlineEntry;
@@ -18,13 +19,21 @@ pub(super) struct LevelScratch<K, V> {
     pub(super) children: Vec<Idx<Node<K, V>>>,
 }
 
-/// Per-depth [`LevelScratch`] pool for one batch merge.
-struct MergeScratch<K, V> {
+/// Per-depth [`LevelScratch`] pool for one batch merge, sourced from the
+/// store's own policy-governed scratch (see
+/// [`ChampStore::take_merge_scratch`](crate::store::ChampStore::take_merge_scratch))
+/// so its buffers stay warm across calls instead of being rebuilt every
+/// time.
+pub struct MergeScratch<K, V> {
     levels: Vec<LevelScratch<K, V>>,
 }
 
 impl<K, V> MergeScratch<K, V> {
-    fn new() -> Self {
+    /// Returns a scratch pool sized for every live trie depth, each level's
+    /// buffers pre-sized to 32, the most an inner node's bitmap can ever
+    /// hold, so neither buffer ever regrows.
+    #[must_use]
+    pub fn new() -> Self {
         let levels = node::MAX_SHIFT / node::BITS_PER_LEVEL + 1;
         let levels = usize::try_from(levels).expect("trie depth count fits usize");
         Self {
@@ -40,6 +49,24 @@ impl<K, V> MergeScratch<K, V> {
     fn level_mut(&mut self, shift: u32) -> &mut LevelScratch<K, V> {
         let index = usize::try_from(shift / node::BITS_PER_LEVEL).expect("trie depth fits usize");
         &mut self.levels[index]
+    }
+
+    /// Bytes reserved by every level's inline-entry and child buffers.
+    #[must_use]
+    pub fn capacity_bytes(&self) -> usize {
+        self.levels
+            .iter()
+            .map(|level| {
+                level.inline_entries.capacity() * mem::size_of::<PendingInlineEntry<K, V>>()
+                    + level.children.capacity() * mem::size_of::<Idx<Node<K, V>>>()
+            })
+            .sum()
+    }
+}
+
+impl<K, V> Default for MergeScratch<K, V> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -89,24 +116,27 @@ impl Prepared {
 }
 
 /// One batch merge's shared, mutable state: the cursor over the entries not
-/// yet placed, the per-depth fragment scratch every visited node reuses, and
-/// the scratch a freshly built subtree's own construction reuses.
+/// yet placed, and the per-depth fragment scratch every visited node reuses,
+/// on loan from the store for the merge's duration (see
+/// [`finish`](Self::finish)). A freshly built subtree's own construction
+/// borrows its scratch directly from the store at the point it is needed
+/// (see [`ChampStore::take_build_scratch`](crate::store::ChampStore::take_build_scratch)),
+/// so a merge that builds no fresh subtree never allocates one.
 pub struct MergeCtx<K, V> {
     pub(super) prepared: Prepared,
     scratch: MergeScratch<K, V>,
-    build_scratch: BuildScratch<K, V>,
 }
 
 impl<K, V> MergeCtx<K, V> {
     /// Starts a merge over `count` entries already adopted into the store's
     /// entry buffer at `base`, sorted by [`node::trie_order_key`] and
-    /// deduplicated by key.
+    /// deduplicated by key: takes the store's own per-depth merge scratch on
+    /// loan, allocating it only on the first call that ever needs one.
     #[must_use]
-    pub fn new(base: usize, count: usize) -> Self {
+    pub fn new<S: ChampStore<K, V>>(store: &mut S, base: usize, count: usize) -> Self {
         Self {
             prepared: Prepared::new(base, count),
-            scratch: MergeScratch::new(),
-            build_scratch: BuildScratch::new(),
+            scratch: store.take_merge_scratch(),
         }
     }
 
@@ -115,9 +145,9 @@ impl<K, V> MergeCtx<K, V> {
         self.scratch.level_mut(shift)
     }
 
-    /// Returns the scratch a freshly built subtree's own construction
-    /// reuses, shared across every subtree this merge builds.
-    pub(super) const fn build_scratch_mut(&mut self) -> &mut BuildScratch<K, V> {
-        &mut self.build_scratch
+    /// Returns this merge's per-depth scratch to `store` for a later merge
+    /// to reuse, consuming the context.
+    pub fn finish<S: ChampStore<K, V>>(self, store: &mut S) {
+        store.return_merge_scratch(self.scratch);
     }
 }

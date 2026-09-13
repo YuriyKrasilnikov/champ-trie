@@ -4,7 +4,9 @@ use safe_bump::{Block, Checkpoint, Idx};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::node::{Entry, Node};
+use crate::ops::batch::MergeScratch;
 use crate::ops::trace::TraceCounters;
+use crate::ops::tree_builder::BuildScratch;
 use crate::{ArenaCounts, ChampCheckpointError};
 
 /// Saved state of the three storage arenas.
@@ -175,6 +177,29 @@ pub trait ChampStore<K, V> {
 
     /// Returns an exclusive reference to the operation counters.
     fn tracer_mut(&mut self) -> &mut TraceCounters;
+
+    /// Takes the store's per-depth batch-merge scratch on loan, allocating
+    /// it only the first time any caller ever needs one. Pair with
+    /// [`return_merge_scratch`](Self::return_merge_scratch) so its buffers
+    /// stay warm for the next call instead of being dropped with the loan.
+    fn take_merge_scratch(&mut self) -> MergeScratch<K, V>;
+
+    /// Returns a batch-merge scratch pool taken via
+    /// [`take_merge_scratch`](Self::take_merge_scratch) once its merge is
+    /// done, for a later caller to reuse.
+    fn return_merge_scratch(&mut self, scratch: MergeScratch<K, V>);
+
+    /// Takes the store's subtree-build scratch on loan, allocating it only
+    /// the first time any caller ever needs one — a caller that never builds
+    /// a fresh subtree never calls this, and so never pays for it. Pair with
+    /// [`return_build_scratch`](Self::return_build_scratch) so its buffers
+    /// stay warm for the next call instead of being dropped with the loan.
+    fn take_build_scratch(&mut self) -> BuildScratch<K, V>;
+
+    /// Returns a subtree-build scratch pool taken via
+    /// [`take_build_scratch`](Self::take_build_scratch) once its build is
+    /// done, for a later caller to reuse.
+    fn return_build_scratch(&mut self, scratch: BuildScratch<K, V>);
 }
 
 /// Runs the preparation of one mutation — every read, allocation and planned

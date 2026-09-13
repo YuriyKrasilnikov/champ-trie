@@ -1,7 +1,9 @@
 //! `batch_extend` reserves its entry buffers once, from the deduplicated
-//! batch size, instead of growing them one push at a time, and a warmed
-//! batch that only overwrites existing keys allocates a bounded, small
-//! number of times regardless of how many nodes it visits.
+//! batch size, instead of growing them one push at a time; its per-depth
+//! merge and subtree-build scratch live on the map's own storage instead of
+//! a fresh pool per call, so a warmed batch that only overwrites existing
+//! keys allocates only a handful of times regardless of how many nodes it
+//! visits or how large the batch is.
 //!
 //! This lives outside `src/` for the same reason as
 //! `warmed_overwrite_allocation.rs`: counting allocations needs a
@@ -14,7 +16,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use champ_trie::ChampMap;
+use champ_trie::{ChampMap, MemoryPolicy};
 
 struct CountingAllocator;
 
@@ -48,16 +50,22 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 fn a_first_batch_costs_close_to_no_more_than_a_repeat() {
     // A fresh key is irreducibly new storage: even on the most warmed map,
     // inserting one allocates at least its own entry, so no batch shape
-    // drives total allocations to zero — the batch's own deduplication
-    // scratch and its per-depth build scratch allocate on every call,
-    // warmed or not, and dominate the count at this size. `reserve_plan`
-    // reserves the entry buffer and entry_targets once, from the
-    // deduplicated batch size, so growing them from empty on the first of
-    // two otherwise identical 10 000-entry overwrite batches costs only a
-    // few more allocation events than the repeat; the other, unreserved
-    // plan buffers warm up the same way on both calls.
-    let keys: Vec<(u64, u64)> = (0..10_000_u64).map(|k| (k, k)).collect();
-    let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys.clone());
+    // drives total allocations to zero. `reserve_plan` reserves the entry
+    // buffer and entry_targets once, from the deduplicated batch size, and
+    // the batch's per-depth merge scratch is allocated only on the first
+    // call that ever needs one — so growing everything from empty on the
+    // first of two otherwise identical 100 000-entry overwrite batches
+    // costs more allocation events than the repeat, which finds every one
+    // of those pools already warm. A 100 000-entry batch's own typed plan
+    // buffers exceed the one-mebibyte default retention ceiling on their
+    // own, which would otherwise drop every scratch buffer — this one
+    // included — at the end of each call regardless of how warm it was;
+    // raising the ceiling isolates what this test measures from that
+    // already separately tested behavior.
+    let keys: Vec<(u64, u64)> = (0..100_000_u64).map(|k| (k, k)).collect();
+    let mut map: ChampMap<u64, u64> =
+        ChampMap::with_policy(MemoryPolicy::new().with_retained_scratch_bytes(usize::MAX));
+    map.extend(keys.clone());
 
     let before = ALLOC_EVENTS.load(Ordering::Relaxed);
     map.batch_extend(keys.iter().map(|&(k, v)| (k, v + 1)));
@@ -69,19 +77,21 @@ fn a_first_batch_costs_close_to_no_more_than_a_repeat() {
 
     let cold_start_tax = first.saturating_sub(repeat);
     assert!(
-        cold_start_tax <= 40,
-        "the first of two identical 10 000-entry batches performed {cold_start_tax} \
+        cold_start_tax <= 80,
+        "the first of two identical 100 000-entry batches performed {cold_start_tax} \
          more allocation events than the repeat, more than the pre-registered bound \
          (first={first}, repeat={repeat})"
     );
 
-    // The repeat call is a warmed 10 000-entry overwrite batch: every key
-    // already exists, so grouping the input and rebuilding each touched node
-    // in place should not scale allocation events with how many nodes the
-    // batch happens to visit.
+    // The repeat call is a warmed, full-overlap 100 000-entry overwrite
+    // batch: every key already exists and every pool it needs — the plan's
+    // typed buffers, its per-depth merge scratch, and its distinctness
+    // scratch — is already warm, so grouping the input and rebuilding each
+    // touched node in place costs only a handful of allocation events
+    // regardless of how many nodes the batch visits or how large it is.
     assert!(
-        repeat <= 200,
-        "a warmed 10 000-entry overwrite batch performed {repeat} allocation \
-         events, more than the pre-registered bound of 200"
+        repeat <= 5,
+        "a warmed 100 000-entry full-overlap overwrite batch performed {repeat} \
+         allocation events, more than the pre-registered bound of 5"
     );
 }

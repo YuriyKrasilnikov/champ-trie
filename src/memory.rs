@@ -70,6 +70,14 @@ pub struct ScratchCounts {
     /// Bitmap for the plan's entry-target distinctness check: one `u64` word
     /// per 64 entries-arena slots.
     pub entry_target_bitmap: BufferCounts,
+    /// Bytes reserved by a batch merge's per-depth entry and child buffers,
+    /// one pair per trie level; zero until the first batch that ever needs
+    /// one.
+    pub merge_scratch_bytes: usize,
+    /// Bytes reserved by a freshly built subtree's per-depth entry and child
+    /// buffers, one pair per trie level; zero until the first build that
+    /// ever needs one.
+    pub build_scratch_bytes: usize,
 }
 
 impl ScratchCounts {
@@ -83,6 +91,8 @@ impl ScratchCounts {
             + self.child_patches.bytes()
             + self.distinct_scratch.bytes()
             + self.entry_target_bitmap.bytes()
+            + self.merge_scratch_bytes
+            + self.build_scratch_bytes
     }
 }
 

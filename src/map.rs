@@ -209,11 +209,11 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         self.store.reserve_plan(count);
         self.store.begin_operation();
         let base = self.store.adopt_entries(entries);
-        let mut ctx = batch::MergeCtx::new(base, count);
+        let mut ctx = batch::MergeCtx::new(&mut self.store, base, count);
         let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
             batch::merge_node(store, old_root, &mut ctx, 0, count)
         });
-        drop(ctx);
+        ctx.finish(&mut self.store);
         self.store.commit();
 
         self.root = Some(outcome.node);
