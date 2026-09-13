@@ -417,9 +417,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "safe-bump"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f1734b4ce6c85937d4f6c8294f110e54ac00188f5f75f9b798f8199724a3510"
+checksum = "63af44c1104308c789b2916aad4decc1ae6bdeb05885ebe7f4b95a9b138a45e3"
 
 [[package]]
 name = "same-file"
