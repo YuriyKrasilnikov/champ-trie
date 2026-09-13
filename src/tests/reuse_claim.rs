@@ -301,3 +301,157 @@ fn a_discarded_plan_stabilizes_dead_tracking_bytes() {
         "reusing the node must not grow the nodes arena"
     );
 }
+
+/// Builds a live width-three child at each of `fragments`, then grows every
+/// one of them to width four under one checkpoint taken in between: each
+/// growth rebuilds that fragment's entries block, leaving the width-three
+/// one dead and, once the checkpoint drops, unprotected.
+fn die_width_three_children_under_one_checkpoint(
+    map: &mut ChampMap<ForcedKey, ArmedValue>,
+    buckets: &HashMap<u32, Vec<ForcedKey>>,
+    fragments: &[u32],
+) {
+    for &fragment in fragments {
+        let group = &buckets[&fragment];
+        map.batch_extend(
+            group[..3]
+                .iter()
+                .cloned()
+                .map(|key| (key, ArmedValue::new(0))),
+        );
+    }
+    let cp_hist = map.checkpoint();
+    for &fragment in fragments {
+        map.insert(buckets[&fragment][3].clone(), ArmedValue::new(0));
+    }
+    drop(cp_hist);
+}
+
+/// Same discard mechanics as [`a_discarded_plan_stabilizes_dead_tracking_bytes`],
+/// with a dead deque longer than one `try_reuse` inspection window: 30
+/// width-3 entries blocks die under one held checkpoint, at fragments
+/// distinct from the one a repeated failing batch later forks for real
+/// (width 2), so every inspected candidate is the wrong width for that
+/// fork's own claim and none of them settle into it. `dead_tracking_bytes`
+/// falls on four successive repetitions (30 candidates, 8 inspected per
+/// call) before it holds, not on the second.
+#[test]
+fn a_discarded_plan_drains_a_long_dead_deque_in_bounded_steps() {
+    const NOISE_GROUPS: usize = 30;
+    // Mirrors `arena::reuse::DEAD_INSPECTION_BUDGET`, private to that module.
+    const INSPECTION_BUDGET: usize = 8;
+
+    let buckets = fragment_buckets(20_000);
+    let mut forkable: Vec<u32> = buckets
+        .iter()
+        .filter(|(_, keys)| keys.len() >= 4)
+        .map(|(&fragment, _)| fragment)
+        .collect();
+    forkable.sort_unstable();
+    // `NOISE_GROUPS` fragments build the wrong-width noise, one more
+    // (`claim_fragment`) is the fork the batch actually completes, and one
+    // more still (`fork_fragment`) is the fork that panics; ascending order
+    // guarantees `claim_fragment` is processed before `fork_fragment`.
+    assert!(
+        forkable.len() >= NOISE_GROUPS + 2,
+        "need {} disjoint fragments with at least four colliding keys",
+        NOISE_GROUPS + 2
+    );
+
+    let mut map: ChampMap<ForcedKey, ArmedValue> = ChampMap::new();
+
+    // `claim_fragment`'s survivor and `fork_fragment`'s victim go in first,
+    // each a lone key at a fragment the noise below never touches, so their
+    // own entries allocations run while the dead deque is still empty and
+    // never disturb the noise this witness is about to build.
+    let claim_fragment = forkable[NOISE_GROUPS];
+    let claim_survivor = buckets[&claim_fragment][0].clone();
+    let claim_attacker = buckets[&claim_fragment][1].clone();
+    map.insert(claim_survivor, ArmedValue::new(0));
+
+    let fork_fragment = forkable[NOISE_GROUPS + 1];
+    let victim_value = ArmedValue::new(1);
+    let armed = victim_value.armed_handle();
+    map.insert(buckets[&fork_fragment][0].clone(), victim_value);
+    let attacker = buckets[&fork_fragment][1].clone();
+
+    die_width_three_children_under_one_checkpoint(&mut map, &buckets, &forkable[..NOISE_GROUPS]);
+
+    let before = map.memory_report();
+    assert!(
+        before.dead_tracking_bytes.entries > 0,
+        "the width-three entries blocks must still be tracked as dead, unprotected"
+    );
+    let content_len = map.len();
+
+    // At most this many repetitions are needed before every one of the
+    // `NOISE_GROUPS` candidates has passed through the inspection window
+    // once; zero-indexed, so the doc's "repetition n + 1" is `repetition ==
+    // SETTLE_AT` here.
+    let settle_at = NOISE_GROUPS.div_ceil(INSPECTION_BUDGET);
+
+    let mut sequence = Vec::new();
+    let mut previous: Option<usize> = None;
+    let mut settled: Option<usize> = None;
+    for repetition in 0..(settle_at + 6) {
+        armed.store(true, Ordering::SeqCst);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            map.batch_extend([
+                (claim_attacker.clone(), ArmedValue::new(10)),
+                (attacker.clone(), ArmedValue::new(11)),
+            ]);
+        }));
+        armed.store(false, Ordering::SeqCst);
+        assert!(
+            result.is_err(),
+            "the batch must expose the injected clone panic"
+        );
+
+        let after = map.memory_report();
+        assert_eq!(
+            after.reusable, before.reusable,
+            "reusable slots drifted after a discarded plan"
+        );
+        assert_eq!(
+            after.allocated, before.allocated,
+            "allocated slots drifted after a discarded plan"
+        );
+        assert_eq!(
+            map.len(),
+            content_len,
+            "content must be unchanged by a discarded plan"
+        );
+
+        let entries_bytes = after.dead_tracking_bytes.entries;
+        if let Some(previous) = previous {
+            assert!(
+                entries_bytes <= previous,
+                "repetition {repetition}: dead_tracking_bytes.entries rose from {previous} to {entries_bytes}"
+            );
+        }
+        if repetition == settle_at {
+            settled = Some(entries_bytes);
+        }
+        if let Some(settled) = settled {
+            assert_eq!(
+                entries_bytes,
+                settled,
+                "repetition {repetition}: dead_tracking_bytes must be stable \
+                 from repetition {} on",
+                settle_at + 1
+            );
+        }
+        sequence.push(entries_bytes);
+        previous = Some(entries_bytes);
+    }
+    // Measured: [1248, 1056, 864, 720, 720, 720, ...] — deltas of 192, 192,
+    // 144 bytes, i.e. 8, 8, 6 promotions of 24 bytes each, draining the
+    // 30-candidate deque eight at a time before it holds at 720. In
+    // particular the second repetition still falls, unlike the two-candidate
+    // shape above.
+    assert_ne!(
+        sequence[0], sequence[1],
+        "a dead deque of {NOISE_GROUPS} candidates must still be falling on the second \
+         repetition, {INSPECTION_BUDGET} candidates inspected per call"
+    );
+}

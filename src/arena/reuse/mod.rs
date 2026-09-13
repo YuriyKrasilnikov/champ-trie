@@ -134,9 +134,11 @@ struct DeadBlock<H> {
 /// claim.
 /// [`dead_tracking_bytes`](crate::MemoryReport::dead_tracking_bytes) can
 /// therefore come out of a discarded plan lower than it went in, never
-/// higher, and repeating the same failing operation settles it: unchanged
-/// from the second repetition on, once every reachable candidate the first
-/// repetition could reclassify already has been.
+/// higher. Repeating the same failing operation reclassifies up to
+/// [`DEAD_INSPECTION_BUDGET`] more candidates per arena each time, so the
+/// count stops falling once every candidate that operation can reach has
+/// been reclassified: at most `⌈dead entries / DEAD_INSPECTION_BUDGET⌉`
+/// repetitions for a dead deque of that length.
 #[derive(Clone, Copy)]
 pub(super) struct Claim<H> {
     handle: H,
