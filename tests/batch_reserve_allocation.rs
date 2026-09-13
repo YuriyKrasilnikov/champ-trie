@@ -77,7 +77,7 @@ fn a_first_batch_costs_close_to_no_more_than_a_repeat() {
 
     let cold_start_tax = first.saturating_sub(repeat);
     assert!(
-        cold_start_tax <= 93,
+        cold_start_tax <= 80,
         "the first of two identical 100 000-entry batches performed {cold_start_tax} \
          more allocation events than the repeat, more than the pre-registered bound \
          (first={first}, repeat={repeat})"
