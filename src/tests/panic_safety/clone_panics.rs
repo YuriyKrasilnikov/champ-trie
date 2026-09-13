@@ -226,6 +226,77 @@ impl Hash for ForcedKey {
     }
 }
 
+/// A user `Clone` panicking while `alloc_entries`/`alloc_children` collect a
+/// fresh block's values must leave every arena exactly as it was: the
+/// adapter's own collection scratch sits beside the arenas, never inside
+/// them, and [`rollback_allocations_on_unwind`] discards it along with the
+/// rest of the interrupted plan.
+mod alloc_scratch_clone_panic {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::arena::ChampArena;
+    use crate::node::Entry;
+    use crate::store::{ChampStore, rollback_allocations_on_unwind};
+
+    fn entry(id: u64) -> Entry<u64, u64> {
+        Entry {
+            route_hash: id,
+            key: id,
+            value: id,
+            contribution: id,
+        }
+    }
+
+    /// Stands in for a user `Clone` invoked while a fresh block's values are
+    /// read off the caller's iterator: panics on the `panic_at`-th item
+    /// instead of producing it.
+    struct PanicOnNth {
+        next: u64,
+        panic_at: u64,
+    }
+
+    impl Iterator for PanicOnNth {
+        type Item = Entry<u64, u64>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            assert!(self.next != self.panic_at, "injected clone panic");
+            let item = entry(self.next);
+            self.next += 1;
+            Some(item)
+        }
+    }
+
+    #[test]
+    fn alloc_entries_clone_panic_leaves_every_arena_unchanged() {
+        let mut store: ChampArena<u64, u64> = ChampArena::new();
+        store.alloc_entries([entry(100)]);
+        let before = store.arena_len();
+
+        let iter = PanicOnNth {
+            next: 0,
+            panic_at: 3,
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            rollback_allocations_on_unwind(&mut store, |store| store.alloc_entries(iter))
+        }));
+
+        assert!(result.is_err(), "the injected panic must propagate");
+        assert_eq!(
+            store.arena_len(),
+            before,
+            "a clone panic mid-block must leave every arena unchanged"
+        );
+
+        let block = store.alloc_entries([entry(200)]);
+        assert_eq!(
+            block.len(),
+            1,
+            "the collection scratch must not corrupt a later call"
+        );
+        assert_eq!(store.arena_len().1, before.1 + 1);
+    }
+}
+
 fn late_batch_clone_panic_keys() -> (ForcedKey, ForcedKey, ForcedKey, ForcedKey) {
     let mut first: [Option<ForcedKey>; 32] = std::array::from_fn(|_| None);
     let mut second: [Option<ForcedKey>; 32] = std::array::from_fn(|_| None);

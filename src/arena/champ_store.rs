@@ -81,10 +81,14 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn alloc_entries(&mut self, iter: impl IntoIterator<Item = Entry<K, V>>) -> Block<Entry<K, V>> {
-        let values: Vec<Entry<K, V>> = iter.into_iter().collect();
-        let len = values.len();
+        debug_assert!(
+            self.entry_alloc_scratch.is_empty(),
+            "the entry allocation scratch starts every call empty"
+        );
+        self.entry_alloc_scratch.extend(iter);
+        let len = self.entry_alloc_scratch.len();
         if len == 0 {
-            return self.entries.alloc_block(values);
+            return self.entries.alloc_block(self.entry_alloc_scratch.drain(..));
         }
         self.tracer.alloc_entry_block();
         let block = self.take_plan_dying_entries(len).or_else(|| {
@@ -94,7 +98,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
                 .try_reuse(len, &self.entries, registry, budget)
         });
         if let Some(block) = block {
-            for (offset, entry) in values.into_iter().enumerate() {
+            for (offset, entry) in self.entry_alloc_scratch.drain(..).enumerate() {
                 let target = block
                     .get(offset)
                     .expect("a reused block covers exactly `len` slots");
@@ -103,7 +107,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             }
             return block;
         }
-        self.entries.alloc_block(values)
+        self.entries.alloc_block(self.entry_alloc_scratch.drain(..))
     }
 
     fn get_entry(&self, idx: Idx<Entry<K, V>>) -> &Entry<K, V> {
@@ -116,10 +120,16 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         &mut self,
         iter: impl IntoIterator<Item = Idx<Node<K, V>>>,
     ) -> Block<Idx<Node<K, V>>> {
-        let values: Vec<Idx<Node<K, V>>> = iter.into_iter().collect();
-        let len = values.len();
+        debug_assert!(
+            self.child_alloc_scratch.is_empty(),
+            "the child allocation scratch starts every call empty"
+        );
+        self.child_alloc_scratch.extend(iter);
+        let len = self.child_alloc_scratch.len();
         if len == 0 {
-            return self.children.alloc_block(values);
+            return self
+                .children
+                .alloc_block(self.child_alloc_scratch.drain(..));
         }
         self.tracer.alloc_child_block();
         let block = self.take_plan_dying_children(len).or_else(|| {
@@ -129,7 +139,7 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
                 .try_reuse(len, &self.children, registry, budget)
         });
         if let Some(block) = block {
-            for (offset, child) in values.into_iter().enumerate() {
+            for (offset, child) in self.child_alloc_scratch.drain(..).enumerate() {
                 let target = block
                     .get(offset)
                     .expect("a reused block covers exactly `len` slots");
@@ -137,7 +147,8 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             }
             return block;
         }
-        self.children.alloc_block(values)
+        self.children
+            .alloc_block(self.child_alloc_scratch.drain(..))
     }
 
     fn get_child(&self, idx: Idx<Idx<Node<K, V>>>) -> &Idx<Node<K, V>> {
@@ -238,6 +249,14 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.dying_nodes.clear();
         self.dying_entries.clear();
         self.dying_children.clear();
+        // A panicking iterator can leave `alloc_entries`/`alloc_children`'s
+        // own scratch buffers holding whatever they collected before the
+        // panic, even though neither arena was ever touched; dropping that
+        // remainder here, rather than on the next call's own overwrite,
+        // keeps both buffers empty for the debug assertion at the top of
+        // every allocation.
+        self.entry_alloc_scratch.clear();
+        self.child_alloc_scratch.clear();
         #[cfg(test)]
         {
             self.reused_in_plan_nodes.clear();

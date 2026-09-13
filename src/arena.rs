@@ -119,6 +119,18 @@ pub struct ChampArena<K, V> {
     reuse_entries: ReuseState<Block<Entry<K, V>>>,
     /// Child blocks available for reuse below the front.
     reuse_children: ReuseState<Block<Idx<Node<K, V>>>>,
+    /// Reused scratch buffer for [`alloc_entries`](crate::store::ChampStore::alloc_entries):
+    /// the caller's iterator is collected here first so its length is known
+    /// before choosing a reused block or a fresh one, then drained straight
+    /// into the target — a reused block's slots or the entries arena's own
+    /// [`alloc_block`](safe_bump::Arena::alloc_block) — leaving this empty
+    /// but still warm for the next call. Capacity is never shrunk here; see
+    /// [`enforce_scratch_retention`](Self::enforce_scratch_retention).
+    entry_alloc_scratch: Vec<Entry<K, V>>,
+    /// Reused scratch buffer for
+    /// [`alloc_children`](crate::store::ChampStore::alloc_children), the
+    /// same role as `entry_alloc_scratch` for child pointers.
+    child_alloc_scratch: Vec<Idx<Node<K, V>>>,
     /// Per-depth batch-merge scratch, on loan to at most one running merge
     /// at a time; absent until the first merge that ever needs one, and
     /// warm across every later call once allocated.
@@ -215,6 +227,8 @@ impl<K, V> ChampArena<K, V> {
             reuse_nodes: ReuseState::new(),
             reuse_entries: ReuseState::new(),
             reuse_children: ReuseState::new(),
+            entry_alloc_scratch: Vec::new(),
+            child_alloc_scratch: Vec::new(),
             merge_scratch: None,
             build_scratch: None,
             parked: None,

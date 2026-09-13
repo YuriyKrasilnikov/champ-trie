@@ -70,6 +70,13 @@ pub struct ScratchCounts {
     /// Bitmap for the plan's entry-target distinctness check: one `u64` word
     /// per 64 entries-arena slots.
     pub entry_target_bitmap: BufferCounts,
+    /// Scratch holding a fresh entry block's values between reading them
+    /// from the caller's iterator and writing them into a reused block or a
+    /// freshly allocated one.
+    pub entry_alloc_scratch: BufferCounts,
+    /// Scratch holding a fresh child block's values, the same role as
+    /// `entry_alloc_scratch` for child pointers.
+    pub child_alloc_scratch: BufferCounts,
     /// Bytes reserved by a batch merge's per-depth entry and child buffers,
     /// one pair per trie level; zero until the first batch that ever needs
     /// one.
@@ -91,6 +98,8 @@ impl ScratchCounts {
             + self.child_patches.bytes()
             + self.distinct_scratch.bytes()
             + self.entry_target_bitmap.bytes()
+            + self.entry_alloc_scratch.bytes()
+            + self.child_alloc_scratch.bytes()
             + self.merge_scratch_bytes
             + self.build_scratch_bytes
     }

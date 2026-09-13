@@ -209,6 +209,14 @@ impl<K, V> ChampArena<K, V> {
                 capacity: self.entry_target_bitmap.capacity(),
                 item_bytes: mem::size_of::<u64>(),
             },
+            entry_alloc_scratch: BufferCounts {
+                capacity: self.entry_alloc_scratch.capacity(),
+                item_bytes: mem::size_of::<Entry<K, V>>(),
+            },
+            child_alloc_scratch: BufferCounts {
+                capacity: self.child_alloc_scratch.capacity(),
+                item_bytes: mem::size_of::<Idx<Node<K, V>>>(),
+            },
             merge_scratch_bytes: self
                 .merge_scratch
                 .as_ref()
@@ -232,6 +240,8 @@ impl<K, V> ChampArena<K, V> {
             self.entry_buffer = VecDeque::new();
             self.distinct_scratch = Vec::new();
             self.entry_target_bitmap = Vec::new();
+            self.entry_alloc_scratch = Vec::new();
+            self.child_alloc_scratch = Vec::new();
             self.merge_scratch = None;
             self.build_scratch = None;
         }
