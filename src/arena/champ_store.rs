@@ -86,6 +86,14 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             "the entry allocation scratch starts every call empty"
         );
         self.entry_alloc_scratch.extend(iter);
+        self.alloc_entries_staged()
+    }
+
+    fn stage_entry(&mut self, entry: Entry<K, V>) {
+        self.entry_alloc_scratch.push(entry);
+    }
+
+    fn alloc_entries_staged(&mut self) -> Block<Entry<K, V>> {
         let len = self.entry_alloc_scratch.len();
         if len == 0 {
             return self.entries.alloc_block(self.entry_alloc_scratch.drain(..));
@@ -125,6 +133,14 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             "the child allocation scratch starts every call empty"
         );
         self.child_alloc_scratch.extend(iter);
+        self.alloc_children_staged()
+    }
+
+    fn stage_child(&mut self, child: Idx<Node<K, V>>) {
+        self.child_alloc_scratch.push(child);
+    }
+
+    fn alloc_children_staged(&mut self) -> Block<Idx<Node<K, V>>> {
         let len = self.child_alloc_scratch.len();
         if len == 0 {
             return self

@@ -55,6 +55,22 @@ pub trait ChampStore<K, V> {
     /// Allocates a contiguous block of entries.
     fn alloc_entries(&mut self, iter: impl IntoIterator<Item = Entry<K, V>>) -> Block<Entry<K, V>>;
 
+    /// Stages `entry` into the entry allocation scratch buffer that
+    /// [`alloc_entries_staged`](Self::alloc_entries_staged) later allocates
+    /// from, for a caller that builds a fresh block's contents one entry at
+    /// a time — some read from the store, some already owned — instead of
+    /// handing [`alloc_entries`](Self::alloc_entries) a ready iterator up
+    /// front. The buffer is empty before the first stage of a sequence and
+    /// after the matching `alloc_entries_staged` call.
+    fn stage_entry(&mut self, entry: Entry<K, V>);
+
+    /// Allocates a contiguous block of entries from the entry allocation
+    /// scratch buffer's current contents, staged there by
+    /// [`stage_entry`](Self::stage_entry): the same outcome as
+    /// [`alloc_entries`](Self::alloc_entries) once its argument has already
+    /// been collected there.
+    fn alloc_entries_staged(&mut self) -> Block<Entry<K, V>>;
+
     /// Returns a reference to the entry at `idx`.
     fn get_entry(&self, idx: Idx<Entry<K, V>>) -> &Entry<K, V>;
 
@@ -63,6 +79,16 @@ pub trait ChampStore<K, V> {
         &mut self,
         iter: impl IntoIterator<Item = Idx<Node<K, V>>>,
     ) -> Block<Idx<Node<K, V>>>;
+
+    /// Stages `child` into the child allocation scratch buffer, the same
+    /// role as [`stage_entry`](Self::stage_entry) for child pointers.
+    fn stage_child(&mut self, child: Idx<Node<K, V>>);
+
+    /// Allocates a contiguous block of child pointers from the child
+    /// allocation scratch buffer's current contents, the same role as
+    /// [`alloc_entries_staged`](Self::alloc_entries_staged) for child
+    /// pointers.
+    fn alloc_children_staged(&mut self) -> Block<Idx<Node<K, V>>>;
 
     /// Returns a reference to the child index at `idx`.
     fn get_child(&self, idx: Idx<Idx<Node<K, V>>>) -> &Idx<Node<K, V>>;

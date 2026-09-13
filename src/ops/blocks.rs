@@ -236,16 +236,17 @@ where
         Err(first_entry) => {
             store.tracer_mut().copy_entry_block();
             let mut next = Some((first, first_entry));
-            let materialized: Vec<Entry<K, V>> = (0..block.len())
-                .map(|at| match next.take_if(|&mut (pos, _)| pos == at) {
+            for at in 0..block.len() {
+                let entry = match next.take_if(|&mut (pos, _)| pos == at) {
                     Some((_, entry)) => {
                         next = changes.next();
                         entry
                     }
                     None => clone_entry(store, node::block_index(block, at)),
-                })
-                .collect();
-            (store.alloc_entries(materialized), true)
+                };
+                store.stage_entry(entry);
+            }
+            (store.alloc_entries_staged(), true)
         }
     }
 }
@@ -281,16 +282,17 @@ where
         Err(first_child) => {
             store.tracer_mut().copy_child_block();
             let mut next = Some((first, first_child));
-            let materialized: Vec<Idx<Node<K, V>>> = (0..block.len())
-                .map(|at| match next.take_if(|&mut (pos, _)| pos == at) {
+            for at in 0..block.len() {
+                let child = match next.take_if(|&mut (pos, _)| pos == at) {
                     Some((_, child)) => {
                         next = changes.next();
                         child
                     }
                     None => *store.get_child(node::block_index(block, at)),
-                })
-                .collect();
-            (store.alloc_children(materialized), true)
+                };
+                store.stage_child(child);
+            }
+            (store.alloc_children_staged(), true)
         }
     }
 }

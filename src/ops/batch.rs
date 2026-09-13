@@ -234,8 +234,13 @@ where
         &mut level.inline_entries,
         &mut growth_rebuild,
     );
-    let (new_children, children_changed) =
-        place_children(store, parts, node_map, &mut level.children);
+    let (new_children, children_changed) = place_children(
+        store,
+        parts,
+        node_map,
+        &mut level.children,
+        &mut level.child_changes,
+    );
     *ctx.growth_rebuild_mut() = growth_rebuild;
 
     debug_assert!(
@@ -336,25 +341,33 @@ where
 /// placed by one [`replace_children`] call instead of rebuilding the whole
 /// block one pointer at a time. Returns the block that holds the pointers
 /// after commit and whether any pointer in it actually changed.
+///
+/// `child_changes` is this rebuild's scratch, on loan from `ctx` for the
+/// call: holds the positions actually found to differ, drained straight
+/// into [`replace_children`] instead of a fresh `Vec` per node, and must
+/// start empty.
 fn place_children<K, V, S>(
     store: &mut S,
     parts: InnerParts<K, V>,
     node_map: u32,
     children: &mut Vec<Idx<Node<K, V>>>,
+    child_changes: &mut Vec<(usize, Idx<Node<K, V>>)>,
 ) -> (Block<Idx<Node<K, V>>>, bool)
 where
     S: ChampStore<K, V>,
 {
     if node_map == parts.node_map {
-        let changes: Vec<(usize, Idx<Node<K, V>>)> = children
-            .drain(..)
-            .enumerate()
-            .filter(|&(pos, new_child)| {
-                let old_child = *store.get_child(node::block_index(parts.children, pos));
-                new_child != old_child
-            })
-            .collect();
-        replace_children(store, parts.children, changes.into_iter())
+        debug_assert!(
+            child_changes.is_empty(),
+            "child-changes scratch starts each rebuild empty"
+        );
+        for (pos, new_child) in children.drain(..).enumerate() {
+            let old_child = *store.get_child(node::block_index(parts.children, pos));
+            if new_child != old_child {
+                child_changes.push((pos, new_child));
+            }
+        }
+        replace_children(store, parts.children, child_changes.drain(..))
     } else {
         store.tracer_mut().copy_child_block();
         (store.alloc_children(children.drain(..)), true)

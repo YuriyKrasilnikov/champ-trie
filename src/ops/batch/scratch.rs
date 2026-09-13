@@ -22,6 +22,11 @@ type CollisionScratch<'a, K, V> = (&'a mut Vec<(usize, Entry<K, V>)>, &'a mut Ve
 pub(super) struct LevelScratch<K, V> {
     pub(super) inline_entries: Vec<PendingInlineEntry<K, V>>,
     pub(super) children: Vec<Idx<Node<K, V>>>,
+    /// Child-pointer positions this depth's rebuild found actually changed,
+    /// drained straight into [`replace_children`](super::replace_children)
+    /// instead of a fresh `Vec` per node: capacity fixed at 32, the same
+    /// bound as `children`, so it never regrows either.
+    pub(super) child_changes: Vec<(usize, Idx<Node<K, V>>)>,
 }
 
 /// Per-depth [`LevelScratch`] pool for one batch merge, sourced from the
@@ -84,6 +89,7 @@ impl<K, V> MergeScratch<K, V> {
                 .map(|_| LevelScratch {
                     inline_entries: Vec::with_capacity(32),
                     children: Vec::with_capacity(32),
+                    child_changes: Vec::with_capacity(32),
                 })
                 .collect(),
             collision_changes: Vec::new(),
@@ -135,6 +141,7 @@ impl<K, V> MergeScratch<K, V> {
             .map(|level| {
                 level.inline_entries.capacity() * mem::size_of::<PendingInlineEntry<K, V>>()
                     + level.children.capacity() * mem::size_of::<Idx<Node<K, V>>>()
+                    + level.child_changes.capacity() * mem::size_of::<(usize, Idx<Node<K, V>>)>()
             })
             .sum::<usize>()
             + self.collision_changes.capacity() * mem::size_of::<(usize, Entry<K, V>)>()
