@@ -1,5 +1,8 @@
 //! The memory policy's retained-scratch ceiling: what a mutation keeps warm
-//! and what it releases.
+//! and what it releases; and its dead-tracking ceiling: how much of a held
+//! checkpoint's protected deaths a map's bookkeeping tracks for reuse.
+
+use std::collections::HashMap;
 
 use crate::{ChampMap, ChampMapSync, MemoryPolicy};
 
@@ -110,4 +113,104 @@ fn a_rebuild_carries_the_policy_to_its_replacement_storage() {
     map.insert(1, 10);
     map.extend_rebuild_whole_map(std::iter::empty());
     assert_eq!(map.memory_policy(), policy);
+}
+
+#[test]
+fn the_default_policy_keeps_an_eight_mebibyte_dead_tracking_ceiling() {
+    let policy = MemoryPolicy::default();
+    assert_eq!(policy.dead_tracking_bytes, 8 * 1024 * 1024);
+    assert_eq!(policy, MemoryPolicy::new());
+}
+
+#[test]
+fn with_dead_tracking_bytes_replaces_the_ceiling() {
+    let policy = MemoryPolicy::new().with_dead_tracking_bytes(256);
+    assert_eq!(policy.dead_tracking_bytes, 256);
+    assert_eq!(
+        policy.retained_scratch_bytes,
+        MemoryPolicy::default().retained_scratch_bytes,
+        "the other field is untouched"
+    );
+}
+
+#[test]
+fn a_small_dead_tracking_ceiling_undercounts_reusable_but_stays_correct() {
+    // Built in bulk so construction itself leaves no dead slots (see
+    // `bulk_construction_leaves_no_dead_slots`): every death measured below
+    // comes from the checkpoint-held overwrite loop, not from splitting
+    // colliding keys apart while the map was first built. A checkpoint held
+    // for the whole loop protects every position below the front, so each
+    // key's first overwrite dies "protected" rather than free — the capped
+    // path `ReuseState::die` guards. A 256-byte ceiling holds at most 8 node
+    // deaths (32 B each) or 6 entry/child-block deaths (40 B each) per
+    // arena, and 64 distinct keys each first-touched once comfortably
+    // exceeds both for nodes and entries.
+    let policy = MemoryPolicy::new().with_dead_tracking_bytes(256);
+    let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter((0..64_u64).map(|k| (k, k)));
+    map.set_memory_policy(policy);
+    let mut expected: HashMap<u64, u64> = (0..64_u64).map(|k| (k, k)).collect();
+    let checkpoint = map.checkpoint();
+
+    for round in 0..200_u64 {
+        let key = round % 64;
+        let value = round + 1000;
+        map.insert(key, value);
+        expected.insert(key, value);
+    }
+
+    let report = map.memory_report();
+    assert!(
+        report.dead_tracking_bytes.nodes <= policy.dead_tracking_bytes,
+        "nodes dead-tracking bytes {} exceed the ceiling {}",
+        report.dead_tracking_bytes.nodes,
+        policy.dead_tracking_bytes
+    );
+    assert!(
+        report.dead_tracking_bytes.entries <= policy.dead_tracking_bytes,
+        "entries dead-tracking bytes {} exceed the ceiling {}",
+        report.dead_tracking_bytes.entries,
+        policy.dead_tracking_bytes
+    );
+    assert!(
+        report.dead_tracking_bytes.children <= policy.dead_tracking_bytes,
+        "children dead-tracking bytes {} exceed the ceiling {}",
+        report.dead_tracking_bytes.children,
+        policy.dead_tracking_bytes
+    );
+
+    let dead = report.dead();
+    assert!(
+        report.reusable.nodes <= dead.nodes,
+        "nodes: reusable > dead"
+    );
+    assert!(
+        report.reusable.entries <= dead.entries,
+        "entries: reusable > dead"
+    );
+    assert!(
+        report.reusable.children <= dead.children,
+        "children: reusable > dead"
+    );
+    assert!(
+        report.reusable.nodes < dead.nodes
+            || report.reusable.entries < dead.entries
+            || report.reusable.children < dead.children,
+        "the ceiling never actually engaged: reusable {:?} == dead {:?}",
+        report.reusable,
+        dead
+    );
+
+    for (&key, &value) in &expected {
+        assert_eq!(map.get(&key), Some(&value), "key {key} under the cap");
+    }
+
+    map.rollback(checkpoint);
+    assert_eq!(
+        map.len(),
+        64,
+        "rollback past every capped death is unaffected"
+    );
+    for key in 0..64_u64 {
+        assert_eq!(map.get(&key), Some(&key), "key {key} after rollback");
+    }
 }

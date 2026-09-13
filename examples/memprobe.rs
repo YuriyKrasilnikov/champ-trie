@@ -22,7 +22,13 @@
 //! cargo run --release --example memprobe -- every1000 1000000
 //! cargo run --release --example memprobe -- overlap 1000000
 //! cargo run --release --example memprobe -- overlap_max 1000000
+//! cargo run --release --example memprobe -- every1000_held 1000000 32
 //! ```
+//!
+//! A third, optional argument overrides
+//! `MemoryPolicy::dead_tracking_bytes` in mebibytes for the modes that build
+//! a map (`growth`, `every1000`, `every1000_held`, `checkpoints`); omitted,
+//! those modes keep the library's own default.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
@@ -185,8 +191,8 @@ fn keys(count: u64) -> impl Iterator<Item = u64> {
 type Windows = Vec<(&'static str, Window)>;
 
 /// Builds by single inserts, then overwrites every key.
-fn growth(count: u64) -> Windows {
-    let mut map: ChampMap<u64, u64> = ChampMap::new();
+fn growth(count: u64, policy: MemoryPolicy) -> Windows {
+    let mut map: ChampMap<u64, u64> = ChampMap::with_policy(policy);
     for key in keys(count) {
         map.insert(key, key);
     }
@@ -218,8 +224,8 @@ fn bulk(count: u64) -> Windows {
 
 /// Builds by single inserts with a checkpoint every 1000 inserts; `held`
 /// keeps every checkpoint alive, otherwise only the latest one.
-fn every_1000(count: u64, held: bool) -> Windows {
-    let mut map: ChampMap<u64, u64> = ChampMap::new();
+fn every_1000(count: u64, held: bool, policy: MemoryPolicy) -> Windows {
+    let mut map: ChampMap<u64, u64> = ChampMap::with_policy(policy);
     let mut checkpoints: Vec<ChampCheckpoint<u64, u64>> = Vec::new();
     for key in keys(count) {
         if key % 1000 == 0 {
@@ -243,8 +249,9 @@ fn every_1000(count: u64, held: bool) -> Windows {
 
 /// Holds `count` checkpoints of a million-entry map, then `count` clones of
 /// one checkpoint.
-fn checkpoints(count: u64) -> Windows {
-    let map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(1_000_000).map(|k| (k, k)));
+fn checkpoints(count: u64, policy: MemoryPolicy) -> Windows {
+    let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter(keys(1_000_000).map(|k| (k, k)));
+    map.set_memory_policy(policy);
     let handles: Vec<ChampCheckpoint<u64, u64>> = keys(count).map(|_| map.checkpoint()).collect();
     let held = window(Some(&map.memory_report()));
     drop(handles);
@@ -287,13 +294,21 @@ fn main() {
     let count: u64 = args
         .next()
         .map_or(1_000_000, |value| value.parse().expect("count is a number"));
+    let dead_tracking_mib: Option<u64> = args
+        .next()
+        .map(|value| value.parse().expect("dead-tracking mebibytes is a number"));
+    let policy = dead_tracking_mib.map_or_else(MemoryPolicy::default, |mib| {
+        MemoryPolicy::new().with_dead_tracking_bytes(
+            usize::try_from(mib * 1024 * 1024).expect("dead-tracking bytes fit usize"),
+        )
+    });
     let baseline = window(None);
     let windows = match mode.as_str() {
-        "growth" => growth(count),
+        "growth" => growth(count, policy),
         "bulk" => bulk(count),
-        "every1000" => every_1000(count, false),
-        "every1000_held" => every_1000(count, true),
-        "checkpoints" => checkpoints(count),
+        "every1000" => every_1000(count, false, policy),
+        "every1000_held" => every_1000(count, true, policy),
+        "checkpoints" => checkpoints(count, policy),
         "overlap" => overlap(count, MemoryPolicy::default()),
         "overlap_max" => overlap(
             count,

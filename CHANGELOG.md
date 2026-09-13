@@ -113,6 +113,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checkpoint before the next one peaks at 72 MiB either way, since a
   journal entry is discarded as soon as no held checkpoint could still
   need it, well before any cap is reached; measured on one host with
+  `examples/memprobe.rs`. The eight-mebibyte default is the largest of
+  three per-arena ceilings measured on the same held-checkpoint build
+  whose resident peak stays at or under 807 MiB: 771 MiB at eight
+  mebibytes, 855 MiB at thirty-two, 887 MiB at sixty-four (level with the
+  cap disabled, since sixty-four mebibytes already covers every death
+  this build produces); measured on one host with
   `examples/memprobe.rs`.
 
 ### Added
