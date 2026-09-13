@@ -202,7 +202,15 @@ fn v03_rejects_a_checkpoint_from_a_discarded_branch_transactionally() {
     current.insert(2, 20);
     let current_discarded = current.checkpoint();
     let current_discarded_arena_len = current.arena_len();
-    current.rollback(current_retained);
+    // A live checkpoint still protecting a node's prefix forces the next
+    // mutation to copy it instead of rewriting it in place; cloning
+    // `current_retained` before it is consumed by rollback keeps it live
+    // across the replacement insert below, so that insert copies the root
+    // the same way the discarded branch's insert did, reaching the
+    // discarded branch's arena lengths again. Without the clone, no
+    // checkpoint stays live after this rollback, and the candidate rewrites
+    // the root in place instead of copying it.
+    current.rollback(current_retained.clone());
     // Stays inline alongside `1` under v0.3's own route hash — unlike the
     // literal `3` used on the v0.2 side above, which is free to (and does)
     // collide with `1`'s root fragment under v0.3's reworked route hash.
@@ -237,6 +245,7 @@ fn v03_rejects_a_checkpoint_from_a_discarded_branch_transactionally() {
         before,
         "a rejected rollback must leave the map untouched"
     );
+    drop(current_retained);
 }
 
 // Finds a key whose v0.2 route hash shares key `1`'s lowest 5 bits (the root
