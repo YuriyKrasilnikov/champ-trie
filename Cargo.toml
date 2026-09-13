@@ -24,7 +24,7 @@ categories = ["data-structures"]
 keywords = ["hashmap", "persistent", "immutable", "champ", "rollback"]
 
 [dependencies]
-safe-bump = "0.3.2"
+safe-bump = "0.3.3"
 
 [lib]
 bench = false

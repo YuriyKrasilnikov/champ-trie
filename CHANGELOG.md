@@ -142,6 +142,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scratch. A warmed, full-overlap 100 000-entry overwrite batch performs 3
   allocation events against 57 before this change; measured on one host.
   `ScratchCounts` gains `merge_scratch_bytes` and `build_scratch_bytes`.
+- `safe-bump` dependency raised to `0.3.3`.
 
 ### Added
 
