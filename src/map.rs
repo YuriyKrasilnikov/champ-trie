@@ -46,11 +46,13 @@ mod test_support;
 /// rollbacks, rebuilds and mutations alike; only the diagnostic accessors
 /// `arena_len` and `has_live_checkpoints` keep answering. The same holds
 /// for a rollback interrupted before the entries arena's boundary is
-/// committed. A key or value that an
-/// in-place overwrite displaced is dropped after the new state is published,
-/// at the end of the same call; a `Drop` implementation that panics there
-/// leaves the map in its new state, and the clone of the old value prepared
-/// for the caller is dropped while that panic unwinds — a destructor that
+/// committed. `insert` and `remove` drop displaced keys and values after
+/// the new state is published, at the end of the same call: an entry an
+/// in-place overwrite displaced, and any entries an earlier interrupted
+/// cleanup left buffered. A `Drop` implementation that panics there leaves
+/// the map in its new state, and the value the call returns to the caller
+/// (the clone of the old value for `insert`, the removed value for
+/// `remove`) is dropped while that panic unwinds — a destructor that
 /// panics there as well aborts the process, as any panic during unwinding
 /// does. [`batch_extend`](Self::batch_extend) instead drains any entry an
 /// earlier call's interrupted cleanup left behind as its first step, before

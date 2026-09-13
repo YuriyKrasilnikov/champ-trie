@@ -125,11 +125,12 @@ impl ScratchCounts {
             + self.build_scratch_bytes
     }
 
-    /// Bytes reserved by the three per-arena distinctness bitmaps: at most
-    /// `⌈len / 8⌉` bytes per arena, where `len` is the highest slot a plan
-    /// has ever named there. Their size follows the arena, not any one
-    /// plan, so `MemoryPolicy::retained_scratch_bytes` does not bound this
-    /// sum.
+    /// Bytes reserved by the three per-arena distinctness bitmaps: one bit
+    /// per slot up to the highest slot a plan has ever named there, rounded
+    /// up to the bitmap's word capacity, so at most `⌈reserved / 8⌉` bytes
+    /// per arena plus the vector's minimum, where `reserved` is that arena's
+    /// reserved slot count. Their size follows the arena, not any one plan,
+    /// so `MemoryPolicy::retained_scratch_bytes` does not bound this sum.
     #[must_use]
     pub const fn distinctness_bitmap_bytes(self) -> usize {
         self.entry_target_bits.bytes()
@@ -184,7 +185,9 @@ pub struct MemoryReport {
     pub slot_bytes: ArenaCounts,
     /// Records kept for checkpoint handles.
     pub checkpoints: CheckpointCounts,
-    /// Capacity of the scratch buffers the memory policy governs.
+    /// Capacity of the map's scratch buffers: the plan-proportional ones
+    /// the memory policy governs and the per-arena distinctness bitmaps it
+    /// does not; see [`ScratchCounts`].
     pub scratch: ScratchCounts,
     /// Bytes each arena's own dead-block and reuse bookkeeping occupies —
     /// the dead deque, the free lists and the reuse journal — capped

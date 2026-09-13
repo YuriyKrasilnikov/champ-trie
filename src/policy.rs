@@ -17,9 +17,9 @@ pub struct MemoryPolicy {
     /// rollback that leaves them over this bound drops every one of those
     /// buffers instead of keeping it warm for the next call. The three
     /// per-arena distinctness bitmaps are not governed by this ceiling:
-    /// their size follows the arena's own highest touched slot, at most
-    /// `⌈len / 8⌉` bytes each, not any one plan, so they stay warm
-    /// regardless of how this field is set.
+    /// their size follows the arena's own reserved slots — one bit per slot,
+    /// at most `⌈reserved / 8⌉` bytes each plus the vector's minimum — not
+    /// any one plan, so they stay warm regardless of how this field is set.
     pub retained_scratch_bytes: usize,
     /// Ceiling, in bytes, on each arena's own dead-block and reuse
     /// bookkeeping — the dead deque, the free lists and the reuse journal —
