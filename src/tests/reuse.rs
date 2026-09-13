@@ -262,3 +262,87 @@ fn a_reuse_of_a_pre_checkpoint_free_block_is_undone_by_a_rollback_past_it() {
     );
     assert_strict_identity(&map);
 }
+
+/// A map and batch shaped so the batch's own plan forks at least one
+/// existing one-entry inline block into a subtree, freeing it, and then
+/// claims that exact block for one of its own new inline entries before the
+/// operation ever commits — a within-plan reuse rather than the free-list
+/// path the tests above exercise. No checkpoint exists anywhere in this
+/// map's history, so every freed block is reusable the instant it dies.
+fn map_and_batch_with_a_within_plan_entry_block_reuse(
+    drops: &Arc<AtomicUsize>,
+) -> (ChampMap<u64, Spy>, Vec<(u64, Spy)>) {
+    let initial = 1000_u64;
+    let mut map = ChampMap::new();
+    for key in 0..initial {
+        map.insert(key, Spy(Arc::clone(drops)));
+    }
+    let batch: Vec<(u64, Spy)> = (initial..initial + 32)
+        .map(|key| (key, Spy(Arc::clone(drops))))
+        .collect();
+    (map, batch)
+}
+
+#[test]
+fn a_within_plan_entry_block_reuse_is_dropped_once_the_batch_publishes() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (mut map, batch) = map_and_batch_with_a_within_plan_entry_block_reuse(&drops);
+
+    let before = *map.tracer();
+    map.batch_extend(batch);
+    let after = *map.tracer();
+
+    assert!(
+        after.reuse_plan_entry_block > before.reuse_plan_entry_block,
+        "this batch shape must exercise a within-plan entry-block reuse"
+    );
+    assert!(
+        drops.load(Ordering::SeqCst) > 0,
+        "the blocks a within-plan reuse displaced are dropped once the batch publishes"
+    );
+}
+
+/// Unlike a plain `insert`, this batch's own preparation legitimately
+/// clones and drops temporary values of its own — building a fresh subtree
+/// for a fragment several keys collide on carries the survivor entries
+/// through an intermediate representation before they land in their final
+/// block — and none of that is governed by the write-window contract, since
+/// it all happens before the window opens. Comparing a run stopped right
+/// after `commit` (before publication) against an otherwise identical run
+/// that completes isolates exactly the values that commit's own writes
+/// displaced: those, and only those, must still be waiting, undropped, when
+/// the window is still open.
+#[test]
+fn a_within_plan_entry_block_reuse_is_not_dropped_while_its_write_window_is_open() {
+    let total_drops = Arc::new(AtomicUsize::new(0));
+    let (mut total_map, total_batch) =
+        map_and_batch_with_a_within_plan_entry_block_reuse(&total_drops);
+    total_map.batch_extend(total_batch);
+    let total = total_drops.load(Ordering::SeqCst);
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (mut map, batch) = map_and_batch_with_a_within_plan_entry_block_reuse(&drops);
+    map.tracer_mut().update_root = u64::MAX;
+    assert!(panicked(|| map.batch_extend(batch)));
+
+    assert!(
+        map.tracer().reuse_plan_entry_block > 0,
+        "this batch shape must exercise a within-plan entry-block reuse"
+    );
+    let prepared = drops.load(Ordering::SeqCst);
+    assert!(
+        prepared < total,
+        "the values commit's writes displaced must still be undropped: \
+         {prepared} of {total} total drops already ran before publication"
+    );
+    assert_eq!(
+        map.displaced_len(),
+        total - prepared,
+        "every value commit displaced, and none dropped during preparation, \
+         waits in the buffer while the window stays open"
+    );
+    assert!(
+        refused(|| map.len()),
+        "an internal failure during publication leaves the map refusing reads"
+    );
+}
