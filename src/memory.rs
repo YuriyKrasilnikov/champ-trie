@@ -65,11 +65,15 @@ pub struct ScratchCounts {
     pub node_patches: BufferCounts,
     /// Planned child-pointer writes.
     pub child_patches: BufferCounts,
-    /// Scratch for the plan's node and child distinctness checks.
-    pub distinct_scratch: BufferCounts,
-    /// Bitmap for the plan's entry-target distinctness check: one `u64` word
-    /// per 64 entries-arena slots.
-    pub entry_target_bitmap: BufferCounts,
+    /// Per-entries-arena-slot generation marks for the plan's entry-target
+    /// distinctness check.
+    pub entry_target_marks: BufferCounts,
+    /// Per-nodes-arena-slot generation marks for the plan's node-write
+    /// distinctness check.
+    pub node_patch_marks: BufferCounts,
+    /// Per-children-arena-slot generation marks for the plan's child-write
+    /// distinctness check.
+    pub child_patch_marks: BufferCounts,
     /// Scratch holding a fresh entry block's values between reading them
     /// from the caller's iterator and writing them into a reused block or a
     /// freshly allocated one.
@@ -96,8 +100,9 @@ impl ScratchCounts {
             + self.fingerprint_patches.bytes()
             + self.node_patches.bytes()
             + self.child_patches.bytes()
-            + self.distinct_scratch.bytes()
-            + self.entry_target_bitmap.bytes()
+            + self.entry_target_marks.bytes()
+            + self.node_patch_marks.bytes()
+            + self.child_patch_marks.bytes()
             + self.entry_alloc_scratch.bytes()
             + self.child_alloc_scratch.bytes()
             + self.merge_scratch_bytes

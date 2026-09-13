@@ -126,13 +126,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exhaustively, so a later field addition to any of them is no longer a
   breaking change. `ArenaCounts` stays exhaustive: its three fields mirror
   the map's fixed nodes/entries/children arena split.
-- A plan's entry-target distinctness check covers the whole plan instead
-  of only adjacent targets: a bitmap over the entries arena, one bit per
-  slot, is set while scanning targets and cleared by walking them again,
-  so a repeated slot is rejected wherever it sits among interleaved
-  blocks rather than only when it sits next to its own earlier write.
-  `ScratchCounts` gains `entry_target_bitmap: BufferCounts` for the
-  bitmap's own capacity.
+- **Breaking:** A plan's distinctness checks cover the whole plan through
+  one generation mark per arena slot instead of a bitmap or a
+  sort-and-clear scratch buffer: each slot records the id of the last
+  plan that touched it, so a repeat is rejected wherever it sits among
+  interleaved writes, and a mark left by a rejected or already-applied
+  plan is inert with no separate clearing pass. A rejected plan used to
+  leave its bitmap or scratch buffer set, so a later legitimate write to
+  the same slot was rejected in turn; a mark's generation makes that
+  impossible. `ScratchCounts` drops `distinct_scratch` and
+  `entry_target_bitmap` for `entry_target_marks`, `node_patch_marks`, and
+  `child_patch_marks`.
 - A batch merge's per-depth entry and child buffers, and a freshly built
   subtree's own per-depth buffers, live on the map's storage instead of
   being rebuilt for every `batch_extend` or bulk build; the subtree-build

@@ -97,7 +97,9 @@ fn scratch_item_bytes_match_the_real_element_types() {
         scratch.child_patches.item_bytes,
         size_of::<(Idx<Idx<Node<u64, u64>>>, Idx<Node<u64, u64>>)>()
     );
-    assert_eq!(scratch.distinct_scratch.item_bytes, size_of::<usize>());
+    assert_eq!(scratch.entry_target_marks.item_bytes, size_of::<u32>());
+    assert_eq!(scratch.node_patch_marks.item_bytes, size_of::<u32>());
+    assert_eq!(scratch.child_patch_marks.item_bytes, size_of::<u32>());
 }
 
 #[test]

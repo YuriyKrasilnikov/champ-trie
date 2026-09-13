@@ -19,31 +19,42 @@ use crate::node::{Entry, Node};
 
 #[cfg(test)]
 use super::CommandKind;
-use super::{ChampArena, ChildPatch, FingerprintPatch, NodePatch, assert_distinct_scratch};
+use super::{ChampArena, ChildPatch, FingerprintPatch, NodePatch};
 
-/// Bits per word of [`ChampArena::entry_target_bitmap`], one per `u64`.
-const BITMAP_WORD_BITS: usize = 64;
-
-/// Word index and single-bit mask for `slot` within a bitmap of
-/// [`BITMAP_WORD_BITS`]-bit words.
-const fn bitmap_position(slot: usize) -> (usize, u64) {
-    (slot / BITMAP_WORD_BITS, 1_u64 << (slot % BITMAP_WORD_BITS))
+/// Marks `slot` of `marks` with `generation`, growing `marks` one slot at a
+/// time if `slot` is past its current length, and reports whether `slot`
+/// already carried that exact generation — a repeat within the plan
+/// currently being checked. A mark left by an earlier generation, rejected,
+/// applied or not, reads as unmarked: nothing here ever clears `marks`, so
+/// distinctness holds by construction rather than by a cleanup pass that a
+/// panic could skip.
+fn mark_distinct(marks: &mut Vec<u32>, slot: usize, generation: u32) -> bool {
+    if slot >= marks.len() {
+        marks.resize(slot + 1, 0);
+    }
+    let repeat = marks[slot] == generation;
+    marks[slot] = generation;
+    repeat
 }
 
 impl<K, V> ChampArena<K, V> {
     /// Checks everything about the plan that can be checked before a write:
     /// every index is live, every node record is well formed, and every
     /// entry command has its prepared entry. A failure here is an internal
-    /// error found before the window opens, so it leaves the storage intact.
+    /// error found before the window opens, so it leaves the storage intact
+    /// — including every mark this call sets before the failing assertion:
+    /// they carry this call's generation and nothing but a later call with
+    /// the same generation, which never happens, would read them as a
+    /// repeat.
     ///
-    /// Node and child distinctness are each checked by one reused buffer,
-    /// sorted and scanned for adjacent duplicates: the node arena's scan
-    /// covers the `AdHash`-only and full-record patches together, since both
-    /// write into it, then the child arena gets its own scan. Entry targets
-    /// are checked by [`entry_target_bitmap`](super::ChampArena::entry_target_bitmap)
-    /// instead: one bit per slot lets a repeat be caught wherever it sits in
-    /// the plan, not only between adjacent targets, without sorting a copy
-    /// of up to one entry per planned write.
+    /// Distinctness is checked by one mark per arena slot, stamped with a
+    /// generation that advances once per call (see
+    /// [`ChampArena::next_plan_generation`]): the node arena's marks cover
+    /// the `AdHash`-only and full-record patches together, since both write
+    /// into it, the child arena gets its own marks, and entry targets get
+    /// their own — a mark this call sets lets a repeat be caught wherever it
+    /// sits in the plan, not only between adjacent targets, without sorting a
+    /// copy of the plan's own indices.
     pub(super) fn check_plan(&mut self) {
         for &idx in &self.entry_targets {
             assert!(
@@ -55,21 +66,6 @@ impl<K, V> ChampArena<K, V> {
             self.entry_targets.len() <= self.entry_buffer.len(),
             "every entry command has a prepared entry"
         );
-        for &idx in &self.entry_targets {
-            let (word, bit) = bitmap_position(idx.slot());
-            if word >= self.entry_target_bitmap.len() {
-                self.entry_target_bitmap.resize(word + 1, 0);
-            }
-            assert!(
-                self.entry_target_bitmap[word] & bit == 0,
-                "planned entry writes must name distinct slots"
-            );
-            self.entry_target_bitmap[word] |= bit;
-        }
-        for &idx in &self.entry_targets {
-            let (word, bit) = bitmap_position(idx.slot());
-            self.entry_target_bitmap[word] &= !bit;
-        }
 
         for &(idx, _) in &self.fingerprint_patches {
             assert!(
@@ -94,24 +90,52 @@ impl<K, V> ChampArena<K, V> {
             );
         }
 
+        let generation = self.next_plan_generation();
+
+        for &idx in &self.entry_targets {
+            assert!(
+                !mark_distinct(&mut self.entry_target_marks, idx.slot(), generation),
+                "planned entry writes must name distinct slots"
+            );
+        }
+
         for &(idx, _) in &self.fingerprint_patches {
-            self.distinct_scratch.push(idx.slot());
+            assert!(
+                !mark_distinct(&mut self.node_patch_marks, idx.slot(), generation),
+                "planned node writes must name distinct slots"
+            );
         }
         for &(idx, _) in &self.node_patches {
-            self.distinct_scratch.push(idx.slot());
+            assert!(
+                !mark_distinct(&mut self.node_patch_marks, idx.slot(), generation),
+                "planned node writes must name distinct slots"
+            );
         }
-        assert_distinct_scratch(
-            &mut self.distinct_scratch,
-            "planned node writes must name distinct slots",
-        );
 
         for &(idx, _) in &self.child_patches {
-            self.distinct_scratch.push(idx.slot());
+            assert!(
+                !mark_distinct(&mut self.child_patch_marks, idx.slot(), generation),
+                "planned child writes must name distinct slots"
+            );
         }
-        assert_distinct_scratch(
-            &mut self.distinct_scratch,
-            "planned child writes must name distinct slots",
-        );
+    }
+
+    /// Advances the generation [`check_plan`](Self::check_plan) stamps this
+    /// call's marks with, resetting every mark vector when the counter would
+    /// wrap so a stale mark can never be read back as a match: generation 0
+    /// never occurs otherwise, since this always returns a value starting at
+    /// 1, so a freshly grown, zero-filled slot in a mark vector never reads
+    /// as already marked by the generation right after a reset.
+    fn next_plan_generation(&mut self) -> u32 {
+        if let Some(next) = self.plan_generation.checked_add(1) {
+            self.plan_generation = next;
+        } else {
+            self.entry_target_marks.clear();
+            self.node_patch_marks.clear();
+            self.child_patch_marks.clear();
+            self.plan_generation = 1;
+        }
+        self.plan_generation
     }
 
     /// Opens the write window and applies every planned write, entries
@@ -178,7 +202,7 @@ impl<K, V> ChampArena<K, V> {
     }
 
     /// Capacity and per-item byte size of the plan's four typed buffers,
-    /// the entry buffer and the distinctness scratch.
+    /// the entry buffer and the distinctness marks.
     pub(crate) fn scratch_counts(&self) -> ScratchCounts {
         ScratchCounts {
             entry_buffer: BufferCounts {
@@ -201,13 +225,17 @@ impl<K, V> ChampArena<K, V> {
                 capacity: self.child_patches.capacity(),
                 item_bytes: mem::size_of::<ChildPatch<K, V>>(),
             },
-            distinct_scratch: BufferCounts {
-                capacity: self.distinct_scratch.capacity(),
-                item_bytes: mem::size_of::<usize>(),
+            entry_target_marks: BufferCounts {
+                capacity: self.entry_target_marks.capacity(),
+                item_bytes: mem::size_of::<u32>(),
             },
-            entry_target_bitmap: BufferCounts {
-                capacity: self.entry_target_bitmap.capacity(),
-                item_bytes: mem::size_of::<u64>(),
+            node_patch_marks: BufferCounts {
+                capacity: self.node_patch_marks.capacity(),
+                item_bytes: mem::size_of::<u32>(),
+            },
+            child_patch_marks: BufferCounts {
+                capacity: self.child_patch_marks.capacity(),
+                item_bytes: mem::size_of::<u32>(),
             },
             entry_alloc_scratch: BufferCounts {
                 capacity: self.entry_alloc_scratch.capacity(),
@@ -238,8 +266,9 @@ impl<K, V> ChampArena<K, V> {
             self.node_patches = Vec::new();
             self.child_patches = Vec::new();
             self.entry_buffer = VecDeque::new();
-            self.distinct_scratch = Vec::new();
-            self.entry_target_bitmap = Vec::new();
+            self.entry_target_marks = Vec::new();
+            self.node_patch_marks = Vec::new();
+            self.child_patch_marks = Vec::new();
             self.entry_alloc_scratch = Vec::new();
             self.child_alloc_scratch = Vec::new();
             self.merge_scratch = None;

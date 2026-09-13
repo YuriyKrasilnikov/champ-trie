@@ -383,3 +383,4 @@ fn no_user_callback_runs_inside_a_write_window() {
 }
 
 mod front;
+mod front_recovery;
