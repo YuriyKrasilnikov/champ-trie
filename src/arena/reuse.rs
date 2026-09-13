@@ -90,10 +90,11 @@ impl<T> Handle for Block<T> {
 /// Narrows a registry sequence number for storage in [`DeadBlock`] and
 /// [`ReuseRecord`].
 ///
-/// Invariant: one storage epoch issues at most `u32::MAX` checkpoints.
-/// `Registry::register` counts every one with a `checked_add` on a `u64`
-/// counter, so a real epoch would exhaust memory issuing checkpoint records
-/// long before this bound could be reached.
+/// Infallible by construction: every sequence number a registry ever hands
+/// out already fits `u32`, because `Registry::register` refuses to issue one
+/// that would not, at the checkpoint's creation, outside any arena's write
+/// window. A value reaching this conversion inside the window is therefore
+/// never the one that could fail.
 fn seq_to_u32(seq: u64) -> u32 {
     u32::try_from(seq).expect("a storage epoch stays within u32::MAX checkpoints")
 }

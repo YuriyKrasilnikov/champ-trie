@@ -87,6 +87,13 @@ impl Registry {
     /// joins the ordered set [`held_in`](Self::held_in) queries: O(log H) in
     /// the checkpoints currently held, dominating the amortized O(1) of the
     /// record list itself.
+    ///
+    /// Refuses a checkpoint whose sequence number would not fit `u32`,
+    /// outside any arena's write window: the arena's dead-block and reuse
+    /// bookkeeping stores every sequence number it carries as `u32`, and
+    /// this is the one place a storage epoch's count of issued checkpoints
+    /// is checked against that bound, so every later narrowing of a
+    /// sequence number this registry produced is infallible.
     pub fn register(&self, lens: ArenaCounts) -> Ticket {
         self.locked(|slots| {
             assert!(
@@ -94,9 +101,14 @@ impl Registry {
                 "a new checkpoint saves at least the lengths of the newest held one"
             );
             let seq = slots.next_seq;
-            slots.next_seq = seq
+            let next = seq
                 .checked_add(1)
                 .expect("checkpoint sequence numbers exhausted");
+            assert!(
+                u32::try_from(next).is_ok(),
+                "a storage epoch stays within u32::MAX checkpoints"
+            );
+            slots.next_seq = next;
             let record = Record {
                 seq,
                 lens,
@@ -293,6 +305,11 @@ impl Registry {
             }
             let mut cursor = slots.head;
             loop {
+                assert!(
+                    cursor != NONE,
+                    "held records form one chain from head to tail; the \
+                     tail's saved length covers idx"
+                );
                 let record = &slots.records[cursor];
                 if arena_lens(record.lens, arena) > idx {
                     let last = slots.records[slots.tail].seq;
@@ -323,6 +340,22 @@ impl Registry {
     /// once it falls behind it.
     pub fn oldest_held_seq(&self) -> Option<u64> {
         self.locked(|slots| (slots.head != NONE).then(|| slots.records[slots.head].seq))
+    }
+
+    /// Test-only: sets the next sequence number directly, to exercise
+    /// [`register`](Self::register)'s `u32` boundary without registering and
+    /// releasing billions of real checkpoints first.
+    #[cfg(test)]
+    pub fn force_next_seq_for_test(&self, seq: u64) {
+        self.locked(|slots| slots.next_seq = seq);
+    }
+
+    /// Test-only: breaks the held-record chain by forgetting its head, to
+    /// exercise [`protection_at`](Self::protection_at)'s otherwise
+    /// unreachable chain-length guard.
+    #[cfg(test)]
+    pub fn break_head_chain_for_test(&self) {
+        self.locked(|slots| slots.head = NONE);
     }
 
     /// Number of record slots, free ones included.

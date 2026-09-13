@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crate::registry::Registry;
-use crate::{ArenaCounts, ChampCheckpoint, ChampMap};
+use crate::{ArenaCounts, ChampCheckpoint, ChampMap, CheckpointArena};
 
 fn allocated(map: &ChampMap<u64, u64>) -> ArenaCounts {
     map.memory_report().allocated
@@ -374,6 +374,28 @@ fn register_panics_on_lengths_smaller_than_the_newest_held() {
         children: 5,
     };
     let _ = registry.register(smaller);
+}
+
+#[test]
+#[should_panic(expected = "a storage epoch stays within u32::MAX checkpoints")]
+fn register_refuses_a_sequence_number_beyond_the_u32_bound() {
+    let registry = Registry::new();
+    registry.force_next_seq_for_test(u64::from(u32::MAX));
+    let _ = registry.register(ArenaCounts::default());
+}
+
+#[test]
+#[should_panic(expected = "held records form one chain from head to tail")]
+fn protection_at_asserts_the_chain_invariant_before_indexing() {
+    let registry = Registry::new();
+    let held = ArenaCounts {
+        nodes: 5,
+        entries: 5,
+        children: 5,
+    };
+    let _ = registry.register(held);
+    registry.break_head_chain_for_test();
+    let _ = registry.protection_at(CheckpointArena::Nodes, 0);
 }
 
 #[test]
