@@ -28,6 +28,18 @@ impl<K, V> ChampMap<K, V> {
         self.store.displaced_len()
     }
 
+    /// Returns the entry buffer's length at the most recent `adopt_entries`
+    /// call, or `None` if it was never called.
+    pub(crate) fn entry_buffer_len_at_adopt(&self) -> Option<usize> {
+        self.store.entry_buffer_len_at_adopt()
+    }
+
+    /// Returns the cumulative element-shift cost of every
+    /// `take_prepared_entry` call so far.
+    pub(crate) fn entry_take_shift_total(&self) -> u64 {
+        self.store.entry_take_shift_total()
+    }
+
     /// Returns, per arena, the slots held dead or free: allocated, but no
     /// longer reachable from the live trie.
     pub(crate) fn reusable(&self) -> crate::ArenaCounts {

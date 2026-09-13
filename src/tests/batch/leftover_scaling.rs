@@ -1,17 +1,20 @@
-//! Wall-clock cost of a batch overwrite when an earlier commit's displaced
-//! values were left undropped by a panicking destructor.
+//! Operation-level witnesses that adopting a fresh batch never has to work
+//! around an earlier commit's undropped leftover: the leftover is fully
+//! gone, and every value in it dropped, before `batch_extend` runs any user
+//! code of its own preparation, and no `take_prepared_entry` call pays for
+//! it either.
 
-use std::hash::Hasher;
+use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
 
 use crate::ChampMap;
 
 /// A value whose drop panics on its very first call while `armed`, and is
 /// silent afterward; used to strand every value but one of a batch overwrite
-/// in the displaced buffer.
+/// in the entry buffer, and — through the shared `drops` counter — to let a
+/// later observer see how many of them have been dropped so far.
 struct PanicOnFirstDrop {
     drops: Arc<AtomicUsize>,
     armed: Arc<AtomicBool>,
@@ -35,7 +38,7 @@ impl Clone for PanicOnFirstDrop {
     }
 }
 
-impl std::hash::Hash for PanicOnFirstDrop {
+impl Hash for PanicOnFirstDrop {
     fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
@@ -49,73 +52,140 @@ impl Drop for PanicOnFirstDrop {
     }
 }
 
-fn key(index: usize) -> u64 {
-    u64::try_from(index).expect("test size fits u64")
+/// A key that, once armed, records on its first `Hash` call how many of a
+/// stranded leftover's values had already been dropped at that moment. A
+/// passing assertion that this equals the leftover's full size is direct
+/// evidence that the whole leftover was dropped before this batch's own
+/// preparation ever hashed a key.
+struct TracedKey {
+    value: u64,
+    leftover_drops: Arc<AtomicUsize>,
+    armed: Arc<AtomicBool>,
+    hashed: Arc<AtomicBool>,
+    drops_seen_at_first_hash: Arc<AtomicUsize>,
 }
 
-/// Builds a `len`-key map, then overwrites every key in one batch with the
-/// first displaced-value drop panicking, leaving `len - 1` entries stuck in
-/// the buffer `take_prepared_entry` would otherwise have to skip over one at
-/// a time on every later take.
-fn map_with_leftover(len: usize) -> ChampMap<u64, PanicOnFirstDrop> {
-    let drops = Arc::new(AtomicUsize::new(0));
-    let armed = Arc::new(AtomicBool::new(false));
-    let mut map: ChampMap<u64, PanicOnFirstDrop> = ChampMap::build_from_iter((0..len).map(|i| {
-        (
-            key(i),
-            PanicOnFirstDrop {
-                drops: Arc::clone(&drops),
-                armed: Arc::clone(&armed),
-            },
-        )
-    }));
-
-    armed.store(true, Ordering::SeqCst);
-    let overwrite = (0..len).map(|i| (key(i), PanicOnFirstDrop::silent()));
-    let result = catch_unwind(AssertUnwindSafe(|| map.batch_extend(overwrite)));
-    armed.store(false, Ordering::SeqCst);
-    assert!(result.is_err(), "the first displaced drop panics");
-    assert_eq!(
-        map.displaced_len(),
-        len - 1,
-        "every displaced value but the first stays buffered"
-    );
-    map
+impl TracedKey {
+    fn new(
+        value: u64,
+        leftover_drops: &Arc<AtomicUsize>,
+        armed: &Arc<AtomicBool>,
+        hashed: &Arc<AtomicBool>,
+        drops_seen_at_first_hash: &Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            value,
+            leftover_drops: Arc::clone(leftover_drops),
+            armed: Arc::clone(armed),
+            hashed: Arc::clone(hashed),
+            drops_seen_at_first_hash: Arc::clone(drops_seen_at_first_hash),
+        }
+    }
 }
 
-/// Times one more full-overlap batch overwrite of the same `len` keys and
-/// returns elapsed nanoseconds.
-fn timed_reoverwrite(map: &mut ChampMap<u64, PanicOnFirstDrop>, len: usize) -> u128 {
-    let batch = (0..len).map(|i| (key(i), PanicOnFirstDrop::silent()));
-    let start = Instant::now();
-    map.batch_extend(batch);
-    start.elapsed().as_nanos()
+impl Clone for TracedKey {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value,
+            leftover_drops: Arc::clone(&self.leftover_drops),
+            armed: Arc::clone(&self.armed),
+            hashed: Arc::clone(&self.hashed),
+            drops_seen_at_first_hash: Arc::clone(&self.drops_seen_at_first_hash),
+        }
+    }
 }
 
-/// `ns` in microseconds, saturating rather than overflowing a `u32`: ample
-/// range (over an hour) for the millisecond-scale durations this witness
-/// measures, and exact enough that a ratio between two of them is not
-/// distorted by rounding.
-fn micros(ns: u128) -> u32 {
-    u32::try_from(ns / 1_000).unwrap_or(u32::MAX)
+impl PartialEq for TracedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl Eq for TracedKey {}
+
+impl Hash for TracedKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if self.armed.load(Ordering::SeqCst) && !self.hashed.swap(true, Ordering::SeqCst) {
+            self.drops_seen_at_first_hash
+                .store(self.leftover_drops.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        self.value.hash(state);
+    }
 }
 
 #[test]
-#[ignore = "release-only, timing-sensitive; run with --release --ignored"]
-fn a_leftover_ahead_of_the_batch_does_not_make_take_prepared_entry_quadratic() {
-    let sizes = [25_000_usize, 50_000, 100_000];
-    let mut times = Vec::with_capacity(sizes.len());
-    for len in sizes {
-        let mut map = map_with_leftover(len);
-        times.push(timed_reoverwrite(&mut map, len));
-    }
-    for pair in times.windows(2) {
-        let ratio = f64::from(micros(pair[1])) / f64::from(micros(pair[0]));
-        assert!(
-            ratio <= 2.5,
-            "doubling the batch size grew wall time {ratio:.2}x, more than the \
-             2.5x bound a linear-cost take_prepared_entry allows; sizes={sizes:?} \
-             times={times:?}"
-        );
-    }
+fn a_leftover_is_fully_dropped_before_the_next_batchs_first_hash() {
+    const LEN: usize = 8;
+    let leftover_drops = Arc::new(AtomicUsize::new(0));
+    let leftover_armed = Arc::new(AtomicBool::new(false));
+    let hash_armed = Arc::new(AtomicBool::new(false));
+    let hashed = Arc::new(AtomicBool::new(false));
+    let drops_seen_at_first_hash = Arc::new(AtomicUsize::new(usize::MAX));
+
+    let key = |i: usize| {
+        TracedKey::new(
+            u64::try_from(i).expect("test size fits u64"),
+            &leftover_drops,
+            &hash_armed,
+            &hashed,
+            &drops_seen_at_first_hash,
+        )
+    };
+    let original_value = || PanicOnFirstDrop {
+        drops: Arc::clone(&leftover_drops),
+        armed: Arc::clone(&leftover_armed),
+    };
+
+    let mut map: ChampMap<TracedKey, PanicOnFirstDrop> =
+        ChampMap::build_from_iter((0..LEN).map(|i| (key(i), original_value())));
+
+    // Overwrite every key with the first displaced drop panicking, stranding
+    // the other `LEN - 1` original values in the entry buffer.
+    leftover_armed.store(true, Ordering::SeqCst);
+    let stranding = catch_unwind(AssertUnwindSafe(|| {
+        map.batch_extend((0..LEN).map(|i| (key(i), PanicOnFirstDrop::silent())));
+    }));
+    leftover_armed.store(false, Ordering::SeqCst);
+    assert!(stranding.is_err(), "the first displaced drop panics");
+    assert_eq!(
+        map.displaced_len(),
+        LEN - 1,
+        "every displaced value but the first stays buffered"
+    );
+    assert_eq!(
+        leftover_drops.load(Ordering::SeqCst),
+        1,
+        "only the panicking drop has run so far"
+    );
+
+    // A fresh batch, its keys now armed to record the leftover's drop count
+    // the moment any of them is first hashed.
+    hash_armed.store(true, Ordering::SeqCst);
+    map.batch_extend((0..LEN).map(|i| (key(i), PanicOnFirstDrop::silent())));
+
+    assert_eq!(
+        map.entry_buffer_len_at_adopt(),
+        Some(0),
+        "adopt_entries must see the buffer already empty"
+    );
+    assert!(
+        hashed.load(Ordering::SeqCst),
+        "the batch's key type must be hashed during preparation"
+    );
+    assert_eq!(
+        drops_seen_at_first_hash.load(Ordering::SeqCst),
+        LEN,
+        "every leftover value must already be dropped before the batch's first Hash call"
+    );
+    assert_eq!(
+        map.displaced_len(),
+        0,
+        "this call's own displaced values are drained by its own end-of-call drop"
+    );
+    assert_eq!(
+        map.entry_take_shift_total(),
+        0,
+        "every take_prepared_entry call stays O(1): none shifts an element, \
+         whether or not a leftover ever sat ahead of the adopted batch"
+    );
 }

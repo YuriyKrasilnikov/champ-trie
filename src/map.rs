@@ -52,7 +52,13 @@ mod test_support;
 /// leaves the map in its new state, and the clone of the old value prepared
 /// for the caller is dropped while that panic unwinds — a destructor that
 /// panics there as well aborts the process, as any panic during unwinding
-/// does. A user `Drop` implementation that panics
+/// does. [`batch_extend`](Self::batch_extend) instead drains any entry an
+/// earlier call's interrupted cleanup left behind as its first step, before
+/// hashing, comparing or cloning a single key or value of its own batch, so
+/// that leftover's destructor can never run alongside this call's own
+/// prepared values on the same unwind. On no path — single-key or batch — is
+/// a value still waiting in the buffer destroyed while a panic unwinds. A
+/// user `Drop` implementation that panics
 /// during a rollback is the boundary documented by
 /// [`rollback`](Self::rollback): logical state remains valid, but an
 /// unreachable arena suffix may remain retained.

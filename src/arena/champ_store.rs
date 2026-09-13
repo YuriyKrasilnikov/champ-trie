@@ -235,6 +235,10 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             "a leftover from an earlier commit's interrupted cleanup must be \
              drained before adopting a new batch"
         );
+        #[cfg(test)]
+        {
+            self.entry_buffer_len_at_adopt = Some(self.entry_buffer.len());
+        }
         self.entry_buffer_floor = 0;
         self.entry_buffer = VecDeque::from(entries);
         0
@@ -245,6 +249,14 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn take_prepared_entry(&mut self, index: usize) -> Entry<K, V> {
+        #[cfg(test)]
+        {
+            let len = self.entry_buffer.len();
+            if len > 0 {
+                let shift = index.min(len - 1 - index);
+                self.entry_take_shift_total += u64::try_from(shift).unwrap_or(u64::MAX);
+            }
+        }
         self.entry_buffer
             .remove(index)
             .expect("a prepared entry exists at this index")

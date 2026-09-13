@@ -165,6 +165,16 @@ pub struct ChampArena<K, V> {
     /// `dying_children`, audited the same way as `reused_in_plan_nodes`.
     #[cfg(test)]
     reused_in_plan_children: Vec<Block<Idx<Node<K, V>>>>,
+    /// Length `entry_buffer` held at the start of the most recent
+    /// `adopt_entries` call, before it replaced the buffer's contents;
+    /// `adopt_entries` requires this to always be zero.
+    #[cfg(test)]
+    entry_buffer_len_at_adopt: Option<usize>,
+    /// Elements `take_prepared_entry` has shifted so far, summed over every
+    /// call: the smaller of the removed slot's distance to either end of
+    /// the buffer, the cost `VecDeque::remove` pays internally.
+    #[cfg(test)]
+    entry_take_shift_total: u64,
 }
 
 #[cfg(test)]
@@ -230,6 +240,10 @@ impl<K, V> ChampArena<K, V> {
             reused_in_plan_entries: Vec::new(),
             #[cfg(test)]
             reused_in_plan_children: Vec::new(),
+            #[cfg(test)]
+            entry_buffer_len_at_adopt: None,
+            #[cfg(test)]
+            entry_take_shift_total: 0,
         }
     }
 
@@ -366,6 +380,20 @@ impl<K, V> ChampArena<K, V> {
     #[cfg(test)]
     pub fn displaced_len(&self) -> usize {
         self.entry_buffer.len()
+    }
+
+    /// Length `entry_buffer` held at the start of the most recent
+    /// `adopt_entries` call, or `None` if it was never called.
+    #[cfg(test)]
+    pub const fn entry_buffer_len_at_adopt(&self) -> Option<usize> {
+        self.entry_buffer_len_at_adopt
+    }
+
+    /// Elements `take_prepared_entry` has shifted so far, summed over every
+    /// call since construction.
+    #[cfg(test)]
+    pub const fn entry_take_shift_total(&self) -> u64 {
+        self.entry_take_shift_total
     }
 
     /// Front snapshot of the running or last operation.

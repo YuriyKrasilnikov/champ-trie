@@ -172,10 +172,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `adopt_entries` is O(1) unconditionally, checked by a debug assertion
   that the buffer is already empty, so every `take_prepared_entry` call
   a batch makes stays O(1) regardless of how large a leftover was rather
-  than O(leftover) per call. Overwrites of 25 000, 50 000, and 100 000
-  keys under a same-size leftover from an earlier interrupted overwrite
-  grow wall time within 2.5x per doubling, measured on one host with
-  `tests/batch/leftover_scaling.rs`.
+  than O(leftover) per call. `src/tests/batch/leftover_scaling.rs` checks
+  both directly: the entry buffer is already empty at the moment a batch
+  adopts it, a stranded leftover finishes dropping before the batch
+  hashes the first key of its own preparation, and no
+  `take_prepared_entry` call shifts an element.
 
 ### Added
 
