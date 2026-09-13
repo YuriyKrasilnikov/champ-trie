@@ -107,6 +107,97 @@ fn a_growing_then_shrinking_bucket_stays_within_the_retention_bound() {
     }
 }
 
+/// Deterministic xorshift64*: fast and seedable, without pulling in an
+/// external crate for a bounded amount of pseudo-randomness.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below_u64(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        let bound = u64::try_from(bound).expect("bound fits u64");
+        usize::try_from(self.below_u64(bound)).expect("a value below a usize bound fits usize")
+    }
+}
+
+/// `empty_free_buckets` must equal the number of `free` keys mapped to an
+/// empty `Vec` after every mutation: a randomized schedule of deaths,
+/// claims, restores, settlements, discards and budget-driven trims checks
+/// the invariant after each of 40 000 steps, at five budgets (including one
+/// that forces `trim_to_budget` on almost every step) and widths 1..=48.
+#[test]
+fn empty_free_bucket_counter_matches_the_free_list_after_every_step() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut arena: Arena<u64> = Arena::new();
+    let mut state: ReuseState<Block<u64>> = ReuseState::new();
+    let budgets = [0_usize, 48, 240, 2400, usize::MAX];
+    let mut pending: Vec<Claim<Block<u64>>> = Vec::new();
+    let mut next_seq = 1_u64;
+
+    for step in 0..40_000_u32 {
+        let budget = budgets[rng.below(budgets.len())];
+        match rng.below(8) {
+            0 => {
+                let width = 1 + rng.below(48);
+                let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
+                state.die(block, None, budget);
+            }
+            1 => {
+                let width = 1 + rng.below(48);
+                let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
+                let seq = Seq(next_seq);
+                next_seq += 1;
+                state.die(block, Some((seq, seq, seq)), budget);
+            }
+            2 => {
+                let width = 1 + rng.below(48);
+                if let Some(claim) = state.try_reuse(width, &arena, None, budget) {
+                    pending.push(claim);
+                }
+            }
+            3 if !pending.is_empty() => {
+                let claim = pending.remove(rng.below(pending.len()));
+                state.restore_claim(claim, budget);
+            }
+            4 if !pending.is_empty() => {
+                let claim = pending.remove(rng.below(pending.len()));
+                state.settle_claim(claim, None, budget);
+            }
+            5 => {
+                state.discard_deaths_after(Seq(rng.below_u64(next_seq)));
+            }
+            6 => {
+                state.undo_reuses_after(Seq(rng.below_u64(next_seq)), budget);
+            }
+            _ => {
+                state.trim_to_budget(budget);
+            }
+        }
+
+        let truth = state
+            .free
+            .values()
+            .filter(|bucket| bucket.is_empty())
+            .count();
+        assert_eq!(
+            state.empty_free_buckets,
+            truth,
+            "step {step}: counter {} but {truth} buckets are empty (free has {} keys)",
+            state.empty_free_buckets,
+            state.free.len()
+        );
+    }
+}
+
 /// A candidate `try_reuse` hands out from the dead deque always comes from
 /// the head: `DEAD_INSPECTION_BUDGET` only ever inspects candidates there,
 /// so a plan that claims one and then discards must return it to the head
