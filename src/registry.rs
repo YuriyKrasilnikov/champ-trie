@@ -46,13 +46,13 @@ pub struct Registry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ticket {
     slot: usize,
-    seq: u64,
+    seq: u32,
 }
 
 impl Ticket {
     /// The sequence number this ticket names.
     #[cfg(test)]
-    pub const fn seq(self) -> u64 {
+    pub const fn seq(self) -> u32 {
         self.seq
     }
 }
@@ -88,12 +88,11 @@ impl Registry {
     /// the checkpoints currently held, dominating the amortized O(1) of the
     /// record list itself.
     ///
-    /// Refuses a checkpoint whose sequence number would not fit `u32`,
-    /// outside any arena's write window: the arena's dead-block and reuse
-    /// bookkeeping stores every sequence number it carries as `u32`, and
-    /// this is the one place a storage epoch's count of issued checkpoints
-    /// is checked against that bound, so every later narrowing of a
-    /// sequence number this registry produced is infallible.
+    /// Sequence numbers are `u32` from the moment they are issued, here —
+    /// the one place a storage epoch's count of issued checkpoints is
+    /// bounded — so every consumer downstream of a `Ticket` (the arena's
+    /// dead-block and reuse bookkeeping in particular) carries that width
+    /// structurally, with no narrowing conversion of its own left to fail.
     pub fn register(&self, lens: ArenaCounts) -> Ticket {
         self.locked(|slots| {
             assert!(
@@ -101,14 +100,9 @@ impl Registry {
                 "a new checkpoint saves at least the lengths of the newest held one"
             );
             let seq = slots.next_seq;
-            let next = seq
+            slots.next_seq = seq
                 .checked_add(1)
-                .expect("checkpoint sequence numbers exhausted");
-            assert!(
-                u32::try_from(next).is_ok(),
-                "a storage epoch stays within u32::MAX checkpoints"
-            );
-            slots.next_seq = next;
+                .expect("a storage epoch stays within u32::MAX checkpoints");
             let record = Record {
                 seq,
                 lens,
@@ -244,14 +238,14 @@ impl Registry {
     /// The registry's next sequence number: no checkpoint issued so far
     /// carries it, and it is the one the next registered checkpoint
     /// receives. O(1).
-    pub fn next_seq(&self) -> u64 {
+    pub fn next_seq(&self) -> u32 {
         self.locked(|slots| slots.next_seq)
     }
 
     /// Whether any held, undiscarded checkpoint has a sequence number in
     /// `[first, last]`. O(log H): one range probe of the ordered set of
     /// held sequence numbers.
-    pub fn held_in(&self, first: u64, last: u64) -> bool {
+    pub fn held_in(&self, first: u32, last: u32) -> bool {
         self.locked(|slots| slots.held_seqs.range(first..=last).next().is_some())
     }
 
@@ -269,7 +263,7 @@ impl Registry {
     /// [`protection_at`](Self::protection_at) instead, which answers under
     /// one lock rather than two.
     #[cfg(test)]
-    pub fn oldest_held_with_lens_above(&self, arena: CheckpointArena, idx: usize) -> Option<u64> {
+    pub fn oldest_held_with_lens_above(&self, arena: CheckpointArena, idx: usize) -> Option<u32> {
         self.locked(|slots| {
             let mut cursor = slots.head;
             while cursor != NONE {
@@ -298,7 +292,7 @@ impl Registry {
     /// or entirely after this call observes it, never halfway through. O(H)
     /// in the worst case, walking from the oldest held record to the first
     /// one whose saved length reaches `idx`.
-    pub fn protection_at(&self, arena: CheckpointArena, idx: usize) -> Option<(u64, u64, u64)> {
+    pub fn protection_at(&self, arena: CheckpointArena, idx: usize) -> Option<(u32, u32, u32)> {
         self.locked(|slots| {
             if idx >= arena_lens(slots.tail_lens(), arena) {
                 return None;
@@ -326,7 +320,7 @@ impl Registry {
     /// Exercised directly by the schedule model in the test suite; see
     /// [`protection_at`](Self::protection_at) for the production path.
     #[cfg(test)]
-    pub fn newest_held_seq(&self) -> Option<u64> {
+    pub fn newest_held_seq(&self) -> Option<u32> {
         self.locked(|slots| (slots.tail != NONE).then(|| slots.records[slots.tail].seq))
     }
 
@@ -338,7 +332,7 @@ impl Registry {
     /// currently held checkpoint: bookkeeping keyed to a sequence number at
     /// or below this one — reuse journals in particular — can be discarded
     /// once it falls behind it.
-    pub fn oldest_held_seq(&self) -> Option<u64> {
+    pub fn oldest_held_seq(&self) -> Option<u32> {
         self.locked(|slots| (slots.head != NONE).then(|| slots.records[slots.head].seq))
     }
 
@@ -346,7 +340,7 @@ impl Registry {
     /// [`register`](Self::register)'s `u32` boundary without registering and
     /// releasing billions of real checkpoints first.
     #[cfg(test)]
-    pub fn force_next_seq_for_test(&self, seq: u64) {
+    pub fn force_next_seq_for_test(&self, seq: u32) {
         self.locked(|slots| slots.next_seq = seq);
     }
 

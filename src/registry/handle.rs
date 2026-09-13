@@ -33,7 +33,7 @@ impl Registration {
     }
 
     /// Sequence number this checkpoint was registered with.
-    pub const fn seq(&self) -> u64 {
+    pub const fn seq(&self) -> u32 {
         self.ticket.seq
     }
 

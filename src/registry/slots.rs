@@ -12,7 +12,7 @@ use super::{NONE, Ticket};
 const RETAINED_RECORDS: usize = 64;
 
 pub(super) struct Slots {
-    pub(super) next_seq: u64,
+    pub(super) next_seq: u32,
     /// Records with at least one handle, discarded or not.
     pub(super) held: usize,
     pub(super) records: Vec<Record>,
@@ -23,7 +23,7 @@ pub(super) struct Slots {
     pub(super) tail: usize,
     /// Sequence numbers of the held, undiscarded records — the same
     /// membership as the `head`..`tail` list, ordered for a range query.
-    pub(super) held_seqs: BTreeSet<u64>,
+    pub(super) held_seqs: BTreeSet<u32>,
     /// Records touched by releases and rollbacks.
     #[cfg(test)]
     pub(super) visited: u64,
@@ -31,7 +31,7 @@ pub(super) struct Slots {
 
 /// One registered checkpoint.
 pub(super) struct Record {
-    pub(super) seq: u64,
+    pub(super) seq: u32,
     pub(super) lens: ArenaCounts,
     pub(super) handles: u32,
     pub(super) pruned: bool,

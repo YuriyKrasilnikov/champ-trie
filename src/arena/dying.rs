@@ -40,7 +40,7 @@ fn protecting_window(
     registry: Option<&Registry>,
     arena: CheckpointArena,
     idx: usize,
-) -> Option<(u64, u64, u64)> {
+) -> Option<(u32, u32, u32)> {
     registry?.protection_at(arena, idx)
 }
 
@@ -190,7 +190,7 @@ impl<K, V> ChampArena<K, V> {
     /// resurrects the blocks that died after it and were never reused. Also
     /// undoes every reuse journaled after `target_seq`: the restored version
     /// never asked for what a later reuse wrote.
-    pub fn discard_dead_after_rollback(&mut self, target_seq: u64) {
+    pub fn discard_dead_after_rollback(&mut self, target_seq: u32) {
         self.reuse_nodes.discard_deaths_after(target_seq);
         self.reuse_entries.discard_deaths_after(target_seq);
         self.reuse_children.discard_deaths_after(target_seq);

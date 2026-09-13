@@ -87,18 +87,6 @@ impl<T> Handle for Block<T> {
     }
 }
 
-/// Narrows a registry sequence number for storage in [`DeadBlock`] and
-/// [`ReuseRecord`].
-///
-/// Infallible by construction: every sequence number a registry ever hands
-/// out already fits `u32`, because `Registry::register` refuses to issue one
-/// that would not, at the checkpoint's creation, outside any arena's write
-/// window. A value reaching this conversion inside the window is therefore
-/// never the one that could fail.
-fn seq_to_u32(seq: u64) -> u32 {
-    u32::try_from(seq).expect("a storage epoch stays within u32::MAX checkpoints")
-}
-
 /// Sequence numbers naming the checkpoints held around a block's death: the
 /// oldest and newest one whose saved length reached its position, and the
 /// registry's next sequence number at that moment (see [`DeadBlock`]).
@@ -190,7 +178,7 @@ impl<H: Handle> ReuseState<H> {
     /// state's tracking bytes past `budget`; an unprotected one always goes
     /// to the free list, uncapped, since free entries are cheap to hold and
     /// self-limiting as allocations consume them.
-    pub(super) fn die(&mut self, handle: H, window: Option<(u64, u64, u64)>, budget: usize) {
+    pub(super) fn die(&mut self, handle: H, window: Option<DeathWindow>, budget: usize) {
         match window {
             None => self.push_free(handle),
             Some((first, last, death_seq)) => {
@@ -199,9 +187,9 @@ impl<H: Handle> ReuseState<H> {
                 }
                 self.dead.push_back(DeadBlock {
                     handle,
-                    first: seq_to_u32(first),
-                    last: seq_to_u32(last),
-                    death_seq: seq_to_u32(death_seq),
+                    first,
+                    last,
+                    death_seq,
                 });
             }
         }
@@ -247,18 +235,13 @@ impl<H: Handle> ReuseState<H> {
                 // A rollback truncated this slot away; it is gone for good.
                 continue;
             }
-            let held = registry
-                .is_some_and(|r| r.held_in(u64::from(candidate.first), u64::from(candidate.last)));
+            let held = registry.is_some_and(|r| r.held_in(candidate.first, candidate.last));
             if held {
                 self.dead.push_back(candidate);
                 continue;
             }
             if found.is_none() && candidate.handle.width() == width {
-                let window = (
-                    u64::from(candidate.first),
-                    u64::from(candidate.last),
-                    u64::from(candidate.death_seq),
-                );
+                let window = (candidate.first, candidate.last, candidate.death_seq);
                 self.record_reuse(candidate.handle, registry, Some(window), budget);
                 found = Some(candidate.handle);
             } else {
@@ -280,7 +263,7 @@ impl<H: Handle> ReuseState<H> {
         &mut self,
         handle: H,
         registry: Option<&Registry>,
-        window: Option<(u64, u64, u64)>,
+        window: Option<DeathWindow>,
         budget: usize,
     ) {
         let Some(registry) = registry else { return };
@@ -288,12 +271,9 @@ impl<H: Handle> ReuseState<H> {
         if self.tracking_bytes() + size_of::<ReuseRecord<H>>() > budget {
             return;
         }
-        let window = window.map(|(first, last, death_seq)| {
-            (seq_to_u32(first), seq_to_u32(last), seq_to_u32(death_seq))
-        });
         self.reused.push_back(ReuseRecord {
             handle,
-            reuse_seq: seq_to_u32(registry.next_seq()),
+            reuse_seq: registry.next_seq(),
             window,
         });
     }
@@ -312,7 +292,7 @@ impl<H: Handle> ReuseState<H> {
     ///
     /// [`undo_reuses_after`]: Self::undo_reuses_after
     fn prune_reused(&mut self, registry: &Registry) {
-        let oldest_held = registry.oldest_held_seq().map(seq_to_u32);
+        let oldest_held = registry.oldest_held_seq();
         while let Some(front) = self.reused.front() {
             let prune = oldest_held.is_none_or(|oldest| front.reuse_seq <= oldest);
             if !prune {
@@ -333,8 +313,7 @@ impl<H: Handle> ReuseState<H> {
     /// from the front to the back out of that order, so a discarded entry
     /// is not necessarily a suffix of the deque: this scans all of it
     /// rather than assuming one is.
-    pub(super) fn discard_deaths_after(&mut self, target_seq: u64) {
-        let target_seq = seq_to_u32(target_seq);
+    pub(super) fn discard_deaths_after(&mut self, target_seq: u32) {
         self.dead.retain(|dead| dead.death_seq <= target_seq);
     }
 
@@ -357,8 +336,7 @@ impl<H: Handle> ReuseState<H> {
     /// original death postdates `target_seq` instead, the restored version's
     /// own root already reaches the handle, the ordinary live-trie count
     /// already reports it, and the entry is simply dropped.
-    pub(super) fn undo_reuses_after(&mut self, target_seq: u64) {
-        let target_seq = seq_to_u32(target_seq);
+    pub(super) fn undo_reuses_after(&mut self, target_seq: u32) {
         while let Some(record) = self.reused.back() {
             if record.reuse_seq <= target_seq {
                 break;
