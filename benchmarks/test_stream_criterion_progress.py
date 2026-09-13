@@ -177,9 +177,20 @@ class CriterionProgressTests(unittest.TestCase):
             1,
         )
         self.assertIn("python3 benchmarks/stream_criterion_progress.py", run_job)
-        self.assertIn("if [[ -f benchmark-release-delta.md ]]", run_job)
+        self.assertIn("if [[ -f benchmark-release-delta-v0.2.0.md ]]", run_job)
+        self.assertIn("if [[ -f benchmark-release-delta-v0.3.0.md ]]", run_job)
         for phase in range(1, 7):
             self.assertIn(f"[{phase}/6]", run_job)
+
+    def test_workflow_renders_a_table_per_baseline(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        run_job = workflow.split("  benchmark-run:\n", 1)[1]
+        self.assertEqual(run_job.count("render_criterion_delta.py"), 2)
+        self.assertIn("--other-version v0.3.0", run_job)
+        self.assertIn("--other-version v0.2.0", run_job)
+        self.assertEqual(run_job.count("--baseline v0.2.0"), 1)
+        self.assertEqual(run_job.count("--baseline v0.3.0"), 1)
+        self.assertIn("--schema champ-trie-paired-raw-v3", run_job)
 
 
 if __name__ == "__main__":

@@ -54,7 +54,7 @@ jobs:
       - name: Test current version on the MSRV toolchain
         run: cargo +1.96.0 test --locked
 
-      - name: Compile v0.2.0 to v0.3.0 comparison
+      - name: Compile candidate against v0.2.0 and v0.3.0
         run: >-
           CARGO_TARGET_DIR=target/release-comparison
           cargo +1.96.0 bench --locked
@@ -98,9 +98,10 @@ jobs:
           benchmark-raw-pairs-smoke.tsv
           --manifest benchmarks/release-comparison/workloads.tsv
           --manifest-header champ-trie-release-workloads-v1
-          --schema champ-trie-paired-raw-v2
+          --schema champ-trie-paired-raw-v3
           --baseline v0.2.0
-          --candidate v0.3.0
+          --baseline v0.3.0
+          --candidate candidate
           --repetitions 2
 
   benchmark-run:
@@ -148,7 +149,7 @@ jobs:
             echo "benchmark_progress phase=1/6 harness=$((index + 1))/${total} workload=- repetition=- name=${bench} status=complete"
           done
 
-      - name: "[2/6] Compare v0.2.0 with v0.3.0"
+      - name: "[2/6] Compare candidate with v0.2.0 and v0.3.0"
         run: |
           set -o pipefail
           CARGO_TARGET_DIR="${PWD}/target/release-comparison" \
@@ -159,8 +160,9 @@ jobs:
             python3 benchmarks/stream_criterion_progress.py \
               --manifest benchmarks/release-comparison/workloads.tsv \
               --manifest-header champ-trie-release-workloads-v1 \
-              --previous v0.2.0 \
-              --current v0.3.0 \
+              --version candidate \
+              --version v0.2.0 \
+              --version v0.3.0 \
               --phase 2/6 |
             tee benchmark-output-release-comparison.txt
 
@@ -178,20 +180,30 @@ jobs:
           benchmark-raw-pairs.tsv
           --manifest benchmarks/release-comparison/workloads.tsv
           --manifest-header champ-trie-release-workloads-v1
-          --schema champ-trie-paired-raw-v2
+          --schema champ-trie-paired-raw-v3
           --baseline v0.2.0
-          --candidate v0.3.0
+          --baseline v0.3.0
+          --candidate candidate
           --repetitions 15
 
-      - name: "[5/6] Render release delta"
-        run: >-
-          python3 benchmarks/render_criterion_delta.py
-          target/release-comparison/criterion
-          --manifest benchmarks/release-comparison/workloads.tsv
-          --manifest-header champ-trie-release-workloads-v1
-          --previous v0.2.0
-          --current v0.3.0
-          --output benchmark-release-delta.md
+      - name: "[5/6] Render release deltas"
+        run: |
+          python3 benchmarks/render_criterion_delta.py \
+            target/release-comparison/criterion \
+            --manifest benchmarks/release-comparison/workloads.tsv \
+            --manifest-header champ-trie-release-workloads-v1 \
+            --previous v0.2.0 \
+            --current candidate \
+            --other-version v0.3.0 \
+            --output benchmark-release-delta-v0.2.0.md
+          python3 benchmarks/render_criterion_delta.py \
+            target/release-comparison/criterion \
+            --manifest benchmarks/release-comparison/workloads.tsv \
+            --manifest-header champ-trie-release-workloads-v1 \
+            --previous v0.3.0 \
+            --current candidate \
+            --other-version v0.2.0 \
+            --output benchmark-release-delta-v0.3.0.md
 
       - name: "[6/6] Add benchmark summary (1/2)"
         if: always()
@@ -201,16 +213,22 @@ jobs:
             echo
             echo "Commit: \`${GITHUB_SHA}\`"
             echo
-            if [[ -f benchmark-release-delta.md ]]; then
-              cat benchmark-release-delta.md
+            if [[ -f benchmark-release-delta-v0.2.0.md ]]; then
+              cat benchmark-release-delta-v0.2.0.md
             else
-              echo "_Release delta unavailable; inspect the failed render step._"
+              echo "_Release delta against v0.2.0 unavailable; inspect the failed render step._"
+            fi
+            echo
+            if [[ -f benchmark-release-delta-v0.3.0.md ]]; then
+              cat benchmark-release-delta-v0.3.0.md
+            else
+              echo "_Release delta against v0.3.0 unavailable; inspect the failed render step._"
             fi
             echo
             cat benchmarks/release-comparison/QUALITY.md
             echo
             echo "The complete Criterion reports and runner passport are attached as the \`champ-trie-benchmarks-${GITHUB_SHA}\` artifact."
-            echo "Alternating AB/BA raw observations are attached as \`benchmark-raw-pairs.tsv\`; this workflow does not claim a performance winner."
+            echo "Alternating AB/BA raw observations against both baselines are attached as \`benchmark-raw-pairs.tsv\`; this workflow does not claim a performance winner."
             echo
             echo "<details><summary>Current-version Criterion console output</summary>"
             echo
@@ -219,7 +237,7 @@ jobs:
             echo '```'
             echo "</details>"
             echo
-            echo "<details><summary>v0.2.0 to v0.3.0 Criterion console output</summary>"
+            echo "<details><summary>candidate versus v0.2.0 and v0.3.0 Criterion console output</summary>"
             echo
             echo '```text'
             sed -n '1,600p' benchmark-output-release-comparison.txt
@@ -236,7 +254,8 @@ jobs:
             champ-trie/benchmark-host.txt
             champ-trie/benchmark-output-current.txt
             champ-trie/benchmark-output-release-comparison.txt
-            champ-trie/benchmark-release-delta.md
+            champ-trie/benchmark-release-delta-v0.2.0.md
+            champ-trie/benchmark-release-delta-v0.3.0.md
             champ-trie/benchmark-raw-pairs.tsv
             champ-trie/benchmarks/release-comparison/QUALITY.md
             champ-trie/target/criterion

@@ -3,6 +3,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use champ_trie_current::{ChampMap as CurrentMap, ChampMapSync as CurrentSync};
 use champ_trie_v2::{ChampMap as PreviousMap, ChampMapSync as PreviousMapSync};
+use champ_trie_v3::ChampMap as PublishedMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CollidingKey(u64);
@@ -26,11 +27,21 @@ fn v03_expands_full_collision_bucket_beyond_v02_u8_limit() {
     }));
     assert!(previous.is_err(), "v0.2 must witness its 255-entry limit");
 
+    let published = PublishedMap::build_from_iter(collision_entries(256));
     let current = CurrentMap::build_from_iter(collision_entries(256));
     assert_eq!(current.len(), 256);
+    assert_eq!(published.len(), current.len());
     for value in 0..256 {
-        assert_eq!(current.get(&CollidingKey(value)), Some(&value));
+        let key = CollidingKey(value);
+        assert_eq!(current.get(&key), Some(&value));
+        assert_eq!(published.get(&key), Some(&value));
     }
+    // v0.3.0 and the candidate derive route, key, and value fingerprints
+    // from the same domain-separated hash scheme, so identical content
+    // fingerprints identically across the two. v0.2.0 derives its
+    // fingerprint from a different, non-domain-separated scheme, so its
+    // AdHash is not comparable here and is left out of this assertion.
+    assert_eq!(published.adhash(), current.adhash());
 }
 
 #[test]
