@@ -52,10 +52,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `checkpoint` registers its handle with the map and releasing one is
   O(log H) in the checkpoints currently held: the registry keeps one record
   per checkpoint in creation order, plus an ordered set of the held ones'
-  sequence numbers; the newest held, undiscarded record bounds the slots
-  mutations may write in place. `rollback` is O(q + k + log H) for q
-  discarded checkpoints, k truncated items, and one split of the ordered
-  set. The registry gives its storage back once the last handle is gone. A
+  sequence numbers and, per arena, an index of the same records ordered by
+  saved length; the newest held, undiscarded record bounds the slots
+  mutations may write in place, and a copied node or block below that
+  bound checks its own protection against that length index in O(log H) —
+  a range probe, not a walk from the oldest held checkpoint — so a
+  mutation's own registry work is O(D log H) for the D nodes and blocks it
+  copies. `rollback` is O(q + k + log H) for q discarded checkpoints, k
+  truncated items, and one split of the ordered set and the length index.
+  The registry gives its storage back once the last handle is gone. A
   checkpoint still holds no key or value and may outlive borrowed keys or
   values of its map, as in 0.3.0.
 - A rollback truncates the nodes arena, then the children arena, then the

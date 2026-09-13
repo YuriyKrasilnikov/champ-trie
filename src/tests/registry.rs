@@ -385,8 +385,8 @@ fn register_refuses_a_sequence_number_beyond_the_u64_bound() {
 }
 
 #[test]
-#[should_panic(expected = "held records form one chain from head to tail")]
-fn protection_at_asserts_the_chain_invariant_before_indexing() {
+#[should_panic(expected = "the tail's saved length covers idx, so some held record's does too")]
+fn protection_at_asserts_the_nondecreasing_length_invariant_before_indexing() {
     let registry = Registry::new();
     let held = ArenaCounts {
         nodes: 5,
@@ -394,7 +394,7 @@ fn protection_at_asserts_the_chain_invariant_before_indexing() {
         children: 5,
     };
     let _ = registry.register(held);
-    registry.break_head_chain_for_test();
+    registry.clear_by_len_for_test();
     let _ = registry.protection_at(CheckpointArena::Nodes, 0);
 }
 

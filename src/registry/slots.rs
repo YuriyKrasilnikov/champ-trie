@@ -1,10 +1,13 @@
-//! Record storage backing a registry: the record list, its slots, and the
-//! front of lengths the newest held, undiscarded record saved.
+//! Record storage backing a registry: the record list, its slots, the
+//! by-length index answering `protection_at`, and the front of lengths the
+//! newest held, undiscarded record saved.
 
 use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ArenaCounts;
+use crate::checkpoint_error::CheckpointArena;
 
 use super::{NONE, Seq, Ticket};
 
@@ -24,9 +27,91 @@ pub(super) struct Slots {
     /// Sequence numbers of the held, undiscarded records — the same
     /// membership as the `head`..`tail` list, ordered for a range query.
     pub(super) held_seqs: BTreeSet<Seq>,
-    /// Records touched by releases, rollbacks, and `protection_at` walks.
+    /// The same membership again, ordered by saved length per arena, so
+    /// `protection_at` answers by range query instead of a linear walk.
+    pub(super) by_len: LenIndices,
+    /// Records touched by releases and rollbacks.
     #[cfg(test)]
     pub(super) visited: u64,
+}
+
+/// Held, undiscarded records ordered by their saved length in each arena,
+/// then by sequence number — three parallel indices over the same
+/// membership as `Slots::held_seqs`.
+///
+/// A held record's saved length is nondecreasing in sequence order (see the
+/// module doc one level up), so for any one arena this order coincides with
+/// sequence order: the entry with the smallest saved length exceeding a
+/// position is the oldest held record reaching it, found by one range probe
+/// instead of walking from the oldest record forward.
+pub(super) struct LenIndices {
+    nodes: BTreeSet<(usize, Seq)>,
+    entries: BTreeSet<(usize, Seq)>,
+    children: BTreeSet<(usize, Seq)>,
+}
+
+impl LenIndices {
+    pub(super) const fn new() -> Self {
+        Self {
+            nodes: BTreeSet::new(),
+            entries: BTreeSet::new(),
+            children: BTreeSet::new(),
+        }
+    }
+
+    /// Adds one record's saved lengths, under sequence number `seq`.
+    pub(super) fn insert(&mut self, lens: ArenaCounts, seq: Seq) {
+        self.nodes.insert((lens.nodes, seq));
+        self.entries.insert((lens.entries, seq));
+        self.children.insert((lens.children, seq));
+    }
+
+    /// Removes one record's saved lengths, under sequence number `seq`.
+    pub(super) fn remove(&mut self, lens: ArenaCounts, seq: Seq) {
+        self.nodes.remove(&(lens.nodes, seq));
+        self.entries.remove(&(lens.entries, seq));
+        self.children.remove(&(lens.children, seq));
+    }
+
+    /// Discards every entry whose sequence number is past `boundary_seq`,
+    /// `boundary_lens` naming the newest record kept, in each arena: exactly
+    /// a suffix of this order too, by the same nondecreasing-length
+    /// invariant that makes range lookups answer `protection_at`. A
+    /// `boundary_seq` already at the `Seq` maximum has nothing newer to
+    /// discard.
+    pub(super) fn discard_after(&mut self, boundary_lens: ArenaCounts, boundary_seq: Seq) {
+        let Some(after) = boundary_seq.checked_next() else {
+            return;
+        };
+        drop(self.nodes.split_off(&(boundary_lens.nodes, after)));
+        drop(self.entries.split_off(&(boundary_lens.entries, after)));
+        drop(self.children.split_off(&(boundary_lens.children, after)));
+    }
+
+    /// Discards every entry: used once the last held record is released.
+    pub(super) fn clear(&mut self) {
+        self.nodes.clear();
+        self.entries.clear();
+        self.children.clear();
+    }
+
+    /// Whether every per-arena index is empty.
+    pub(super) fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.entries.is_empty() && self.children.is_empty()
+    }
+
+    /// Sequence number of the oldest held record whose saved length in
+    /// `arena` exceeds `idx`, or `None` when none does. O(log H).
+    pub(super) fn oldest_above(&self, arena: CheckpointArena, idx: usize) -> Option<Seq> {
+        let set = match arena {
+            CheckpointArena::Nodes => &self.nodes,
+            CheckpointArena::Entries => &self.entries,
+            CheckpointArena::Children => &self.children,
+        };
+        set.range((Bound::Excluded((idx, Seq::MAX)), Bound::Unbounded))
+            .next()
+            .map(|&(_, seq)| seq)
+    }
 }
 
 /// One registered checkpoint.
@@ -121,6 +206,10 @@ impl Slots {
         debug_assert!(
             self.held_seqs.is_empty(),
             "every held record released its sequence number before the count reached zero"
+        );
+        debug_assert!(
+            self.by_len.is_empty(),
+            "every held record released its by-length entries before the count reached zero"
         );
     }
 }

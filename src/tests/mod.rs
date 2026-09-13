@@ -18,6 +18,7 @@ mod poison;
 mod rebuild;
 mod refusal;
 mod registry;
+mod registry_protection;
 mod registry_schedule;
 mod remove_promotion;
 mod reuse;

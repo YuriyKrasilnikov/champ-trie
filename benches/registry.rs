@@ -13,6 +13,7 @@ use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_ma
 use support::unique_entries;
 
 const HELD: [usize; 3] = [1, 1_000, 10_000];
+const HELD_STAGGERED: [usize; 4] = [1, 1_000, 10_000, 100_000];
 const BASE_LEN: usize = 1_024;
 
 fn held(map: &ChampMap<u64, u64>, count: usize) -> Vec<ChampCheckpoint<u64, u64>> {
@@ -105,12 +106,70 @@ fn churn_none_held(c: &mut Criterion) {
     group.finish();
 }
 
+/// Checkpoints taken at strictly increasing arena lengths (grow,
+/// checkpoint, grow, checkpoint, ...), so a key allocated right before the
+/// last one is reached by that checkpoint's saved length alone: every
+/// earlier one, taken sooner, falls short. Each iteration protects the
+/// key's current node with one fresh checkpoint, overwrites it — the fresh
+/// checkpoint is the only held one reaching its position — then releases
+/// that checkpoint, so H stays the same for the next iteration; both the
+/// checkpoint and its release are timed along with the overwrite itself.
+fn mutation_late_block(c: &mut Criterion) {
+    let mut group = c.benchmark_group("registry/mutation_late_block");
+    for count in HELD_STAGGERED {
+        let mut map = ChampMap::new();
+        let mut staggered = Vec::with_capacity(count);
+        for step in 0..count {
+            map.insert(black_box(u64::try_from(step).expect("count fits u64")), 0);
+            staggered.push(map.checkpoint());
+        }
+        map.insert(u64::MAX, 0);
+        group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, _| {
+            b.iter(|| {
+                let protecting = map.checkpoint();
+                map.insert(black_box(u64::MAX), black_box(1));
+                drop(protecting);
+            });
+        });
+        drop(staggered);
+    }
+    group.finish();
+}
+
+/// The same staggered-checkpoint shape as [`mutation_late_block`], but one
+/// batch overwrites 32 late keys at once: the per-commit total of
+/// `protection_at`'s walk across every block the batch kills.
+fn mutation_late_block_batch32(c: &mut Criterion) {
+    let mut group = c.benchmark_group("registry/mutation_late_block_batch32");
+    let late_keys: Vec<u64> = (0..32).map(|offset| u64::MAX - offset).collect();
+    for count in HELD_STAGGERED {
+        let mut map = ChampMap::new();
+        let mut staggered = Vec::with_capacity(count);
+        for step in 0..count {
+            map.insert(black_box(u64::try_from(step).expect("count fits u64")), 0);
+            staggered.push(map.checkpoint());
+        }
+        map.extend(late_keys.iter().map(|&k| (k, 0)));
+        group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, _| {
+            b.iter(|| {
+                let protecting = map.checkpoint();
+                map.batch_extend(late_keys.iter().map(|&k| (k, black_box(1))));
+                drop(protecting);
+            });
+        });
+        drop(staggered);
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     create,
     drop_newest,
     drop_inner,
     rollback_tiny,
-    churn_none_held
+    churn_none_held,
+    mutation_late_block,
+    mutation_late_block_batch32
 );
 criterion_main!(benches);

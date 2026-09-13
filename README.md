@@ -272,8 +272,8 @@ their structural canonicality is modulo collision-entry permutation.
 | Operation | Time | Notes |
 |-----------|------|-------|
 | `get` | O(d + c) | `d ≤ 13` routed inner levels; `c` entries inspected in a selected full-hash collision bucket |
-| `insert` | O(d + c) | route rewritten in place above the checkpoint front, copied below it; collision-bucket scan |
-| `remove` | O(d + c) | route rewritten in place above the checkpoint front, copied below it; inlining; collision-bucket scan |
+| `insert` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; collision-bucket scan; each of the D nodes or entry/child blocks copied below the front settles against the checkpoint registry in O(log H); D ≤ d + 2 for a single key |
+| `remove` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; inlining; collision-bucket scan; same per-block registry settlement as `insert`, D ≤ d + 2 for a single key |
 | `adhash` | O(1) | incrementally maintained |
 | `checkpoint` | O(log H) | saves three arena cursors and fixed map metadata, appends one registry record and one entry to its ordered set of held sequence numbers; H = checkpoints currently held |
 | checkpoint handle drop | O(log H) | releases the registry record; removes its sequence number from the ordered set when the record leaves the held list |
@@ -286,7 +286,13 @@ their structural canonicality is modulo collision-entry permutation.
 
 For collision-free routes the trie has at most 13 routed inner levels. Keys
 that share one full route hash use a collision bucket, so lookup and mutation
-within that bucket are linear in its size.
+within that bucket are linear in its size. A batch settles every node or
+block it copies below the checkpoint front the same way a single-key
+mutation does, so its own D — the count of those copies — scales with the
+batch's own footprint rather than with a single key's route; each still
+settles against the registry in O(log H), by a range probe of held
+checkpoints ordered by saved length per arena rather than a walk from the
+oldest one.
 
 ### Trait bounds
 

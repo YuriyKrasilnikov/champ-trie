@@ -28,7 +28,7 @@ mod handle;
 mod slots;
 
 pub use handle::Registration;
-use slots::{Front, Record, Slots};
+use slots::{Front, LenIndices, Record, Slots};
 
 /// Checkpoints issued in one storage epoch of a map.
 ///
@@ -52,6 +52,7 @@ pub struct Seq(pub(crate) u64);
 
 impl Seq {
     const ZERO: Self = Self(0);
+    const MAX: Self = Self(u64::MAX);
 
     /// The next sequence number after this one, or `None` at `u64::MAX` — a
     /// bound no storage epoch reaches in practice: at a sustained 100 000
@@ -101,6 +102,7 @@ impl Registry {
                 head: NONE,
                 tail: NONE,
                 held_seqs: BTreeSet::new(),
+                by_len: LenIndices::new(),
                 #[cfg(test)]
                 visited: 0,
             }),
@@ -147,6 +149,7 @@ impl Registry {
             slots.held += 1;
             slots.link_tail(slot);
             slots.held_seqs.insert(seq);
+            slots.by_len.insert(lens, seq);
             self.front.store(lens);
             Ticket { slot, seq }
         })
@@ -183,10 +186,12 @@ impl Registry {
                 return;
             }
             let listed = !record.pruned;
+            let lens = record.lens;
             slots.held -= 1;
             if listed {
                 slots.unlink(ticket.slot);
                 slots.held_seqs.remove(&ticket.seq);
+                slots.by_len.remove(lens, ticket.seq);
                 self.front.store(slots.tail_lens());
             }
             slots.free.push(ticket.slot);
@@ -230,8 +235,14 @@ impl Registry {
             );
             if cursor == NONE {
                 slots.held_seqs.clear();
-            } else if let Some(after) = slots.records[cursor].seq.checked_next() {
-                drop(slots.held_seqs.split_off(&after));
+                slots.by_len.clear();
+            } else {
+                let boundary_lens = slots.records[cursor].lens;
+                let boundary_seq = slots.records[cursor].seq;
+                if let Some(after) = boundary_seq.checked_next() {
+                    drop(slots.held_seqs.split_off(&after));
+                }
+                slots.by_len.discard_after(boundary_lens, boundary_seq);
             }
             self.front.store(slots.tail_lens());
         });
@@ -315,32 +326,22 @@ impl Registry {
     ///
     /// Every value in the result reflects one consistent snapshot of the
     /// held set: a release on another thread either happens entirely before
-    /// or entirely after this call observes it, never halfway through. O(H)
-    /// in the worst case, walking from the oldest held record to the first
-    /// one whose saved length reaches `idx`.
+    /// or entirely after this call observes it, never halfway through.
+    /// O(log H): one range probe of the by-length index, the same
+    /// nondecreasing-length invariant [`held_in`](Self::held_in) already
+    /// relies on for its own range probe, applied per arena instead of to
+    /// the sequence numbers alone.
     pub fn protection_at(&self, arena: CheckpointArena, idx: usize) -> Option<(Seq, Seq, Seq)> {
         self.locked(|slots| {
             if idx >= arena_lens(slots.tail_lens(), arena) {
                 return None;
             }
-            let mut cursor = slots.head;
-            loop {
-                assert!(
-                    cursor != NONE,
-                    "held records form one chain from head to tail; the \
-                     tail's saved length covers idx"
-                );
-                #[cfg(test)]
-                {
-                    slots.visited += 1;
-                }
-                let record = &slots.records[cursor];
-                if arena_lens(record.lens, arena) > idx {
-                    let last = slots.records[slots.tail].seq;
-                    break Some((record.seq, last, slots.next_seq));
-                }
-                cursor = record.next;
-            }
+            let first = slots
+                .by_len
+                .oldest_above(arena, idx)
+                .expect("the tail's saved length covers idx, so some held record's does too");
+            let last = slots.records[slots.tail].seq;
+            Some((first, last, slots.next_seq))
         })
     }
 
@@ -374,12 +375,12 @@ impl Registry {
         self.locked(|slots| slots.next_seq = seq);
     }
 
-    /// Test-only: breaks the held-record chain by forgetting its head, to
-    /// exercise [`protection_at`](Self::protection_at)'s otherwise
-    /// unreachable chain-length guard.
+    /// Test-only: empties the by-length index, to exercise
+    /// [`protection_at`](Self::protection_at)'s otherwise unreachable
+    /// nondecreasing-length guard.
     #[cfg(test)]
-    pub fn break_head_chain_for_test(&self) {
-        self.locked(|slots| slots.head = NONE);
+    pub fn clear_by_len_for_test(&self) {
+        self.locked(|slots| slots.by_len.clear());
     }
 
     /// Number of record slots, free ones included.
