@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::ArenaCounts;
 
-use super::{Registry, Ticket};
+use super::{Registry, Seq, Ticket};
 
 /// One counted handle on a registered checkpoint. Cloning counts one more
 /// handle, dropping releases one; the record is freed with the last handle.
@@ -33,7 +33,7 @@ impl Registration {
     }
 
     /// Sequence number this checkpoint was registered with.
-    pub const fn seq(&self) -> u32 {
+    pub const fn seq(&self) -> Seq {
         self.ticket.seq
     }
 

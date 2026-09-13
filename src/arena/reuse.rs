@@ -45,7 +45,7 @@ use std::mem::size_of;
 
 use safe_bump::{Arena, Block, Idx};
 
-use crate::registry::Registry;
+use crate::registry::{Registry, Seq};
 
 /// A capability naming one already-allocated slot ([`Idx`]) or a contiguous
 /// run of them (a [`Block`]).
@@ -90,21 +90,21 @@ impl<T> Handle for Block<T> {
 /// Sequence numbers naming the checkpoints held around a block's death: the
 /// oldest and newest one whose saved length reached its position, and the
 /// registry's next sequence number at that moment (see [`DeadBlock`]).
-type DeathWindow = (u32, u32, u32);
+type DeathWindow = (Seq, Seq, Seq);
 
 /// A dead handle still possibly reachable from a held checkpoint's version.
 struct DeadBlock<H> {
     handle: H,
     /// Sequence number of the oldest held checkpoint, at the moment this
     /// block died, whose saved length exceeded the block's position.
-    first: u32,
+    first: Seq,
     /// Sequence number of the newest held checkpoint at the same moment.
-    last: u32,
+    last: Seq,
     /// The registry's next sequence number at the moment this block died:
     /// every checkpoint created afterward has a sequence number at or
     /// beyond this value, and every one held at the time of death has a
     /// smaller one.
-    death_seq: u32,
+    death_seq: Seq,
 }
 
 /// One handle this state already handed back to an allocation, in the order
@@ -114,7 +114,7 @@ struct ReuseRecord<H> {
     /// This reuse's place in the registry's sequence: a rollback to a
     /// checkpoint created strictly before this value undoes the reuse — the
     /// restored version was taken before the reuse happened.
-    reuse_seq: u32,
+    reuse_seq: Seq,
     /// The window that protected `handle` at its original death, when it
     /// came from the dead deque; `None` when it came from the free list,
     /// having died with no held checkpoint reaching its position — safe to
@@ -313,7 +313,7 @@ impl<H: Handle> ReuseState<H> {
     /// from the front to the back out of that order, so a discarded entry
     /// is not necessarily a suffix of the deque: this scans all of it
     /// rather than assuming one is.
-    pub(super) fn discard_deaths_after(&mut self, target_seq: u32) {
+    pub(super) fn discard_deaths_after(&mut self, target_seq: Seq) {
         self.dead.retain(|dead| dead.death_seq <= target_seq);
     }
 
@@ -336,7 +336,7 @@ impl<H: Handle> ReuseState<H> {
     /// original death postdates `target_seq` instead, the restored version's
     /// own root already reaches the handle, the ordinary live-trie count
     /// already reports it, and the entry is simply dropped.
-    pub(super) fn undo_reuses_after(&mut self, target_seq: u32) {
+    pub(super) fn undo_reuses_after(&mut self, target_seq: Seq) {
         while let Some(record) = self.reused.back() {
             if record.reuse_seq <= target_seq {
                 break;

@@ -163,7 +163,7 @@ fn check(run: &Run, history: &[Step]) {
             assert_eq!(
                 run.registry.held_in(first, last),
                 expected,
-                "held_in({first}, {last}) after {history:?}"
+                "held_in({first:?}, {last:?}) after {history:?}"
             );
         }
     }
