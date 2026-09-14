@@ -149,6 +149,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scratch. A warmed, full-overlap 100 000-entry overwrite batch performs 3
   allocation events against 57 before this change; measured on one host.
   `ScratchCounts` gains `merge_scratch_bytes` and `build_scratch_bytes`.
+- `ScratchCounts` gains `dying_nodes`, `dying_entries`, `dying_children`,
+  `claimed_nodes`, `claimed_entries`, and `claimed_children`: capacity and
+  per-item byte size of a plan's dying-block trackers and its claims from
+  the persistent reuse state, the two width-grouped trackers' capacity
+  also counting one unit per bucket for the grouping map's own overhead.
+  `plan_scratch_bytes` sums all six with the rest, and
+  `enforce_scratch_retention` resets them the same way.
 - `safe-bump` dependency raised to `0.3.3`: `Arena::alloc_block` writes
   each item straight into the arena under a drop guard instead of
   collecting the iterator into a vector of its own first, so a panicking

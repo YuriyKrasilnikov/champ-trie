@@ -13,13 +13,16 @@ pub struct MemoryPolicy {
     /// plan-proportional scratch buffers: the entry buffer, the write
     /// plan's four typed buffers (entry targets, node fingerprint patches,
     /// node record patches, child patches), the two allocation staging
-    /// buffers, and the per-depth merge and build pools. A mutation or a
-    /// rollback that leaves them over this bound drops every one of those
-    /// buffers instead of keeping it warm for the next call. The three
-    /// per-arena distinctness bitmaps are not governed by this ceiling:
-    /// their size follows the arena's own reserved slots — one bit per slot,
-    /// at most `⌈reserved / 8⌉` bytes each plus the vector's minimum — not
-    /// any one plan, so they stay warm regardless of how this field is set.
+    /// buffers, the per-depth merge and build pools, the dying-block
+    /// trackers (nodes, entry blocks, child blocks), and the claimed-handle
+    /// buffers (the same three kinds, on loan from the persistent reuse
+    /// state). A mutation or a rollback that leaves them over this bound
+    /// drops every one of those buffers instead of keeping it warm for the
+    /// next call. The three per-arena distinctness bitmaps are not governed
+    /// by this ceiling: their size follows the arena's own reserved slots —
+    /// one bit per slot, at most `⌈reserved / 8⌉` bytes each plus the
+    /// vector's minimum — not any one plan, so they stay warm regardless of
+    /// how this field is set.
     pub retained_scratch_bytes: usize,
     /// Ceiling, in bytes, on each arena's own dead-block and reuse
     /// bookkeeping — the dead deque, the free lists and the reuse journal —

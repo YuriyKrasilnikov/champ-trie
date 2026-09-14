@@ -54,10 +54,11 @@ impl BufferCounts {
 ///
 /// Two groups: the plan-proportional buffers
 /// `MemoryPolicy::retained_scratch_bytes` governs — the entry buffer, the
-/// four typed plan buffers, the two allocation staging buffers, and the
-/// per-depth merge and build pools — and the three per-arena distinctness
-/// bitmaps, which follow the arena's own size instead and are not governed
-/// by that ceiling.
+/// four typed plan buffers, the two allocation staging buffers, the
+/// per-depth merge and build pools, the dying-block trackers, and the
+/// claimed-handle buffers — and the three per-arena distinctness bitmaps,
+/// which follow the arena's own size instead and are not governed by that
+/// ceiling.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScratchCounts {
@@ -89,6 +90,26 @@ pub struct ScratchCounts {
     /// Scratch holding a fresh child block's values, the same role as
     /// `entry_alloc_scratch` for child pointers.
     pub child_alloc_scratch: BufferCounts,
+    /// Node records the running operation's plan has found unreachable,
+    /// pending the arena's dead-block tracking at commit.
+    pub dying_nodes: BufferCounts,
+    /// Entry blocks the running operation's plan has found unreachable,
+    /// grouped by width: `capacity` sums every width bucket's own reserved
+    /// capacity, plus one per bucket standing in for the grouping map's own
+    /// per-key node; `item_bytes` is one entry-block handle's own size.
+    pub dying_entries: BufferCounts,
+    /// Child blocks the running operation's plan has found unreachable, the
+    /// same shape as `dying_entries` for child-block handles.
+    pub dying_children: BufferCounts,
+    /// Node handles the running operation's plan has claimed from the
+    /// persistent reuse state, on loan until the operation commits.
+    pub claimed_nodes: BufferCounts,
+    /// Entry-block handles the running operation's plan has claimed from
+    /// the persistent reuse state, the same role as `claimed_nodes`.
+    pub claimed_entries: BufferCounts,
+    /// Child-block handles the running operation's plan has claimed from
+    /// the persistent reuse state, the same role as `claimed_nodes`.
+    pub claimed_children: BufferCounts,
     /// Bytes reserved by a batch merge's per-depth entry and child buffers,
     /// one pair per trie level; zero until the first batch that ever needs
     /// one.
@@ -109,8 +130,9 @@ impl ScratchCounts {
 
     /// Bytes reserved by the buffers whose size follows the write plan
     /// rather than the arena: the entry buffer, the four typed plan
-    /// buffers, the two allocation staging buffers, and the per-depth merge
-    /// and build pools. This is the sum `MemoryPolicy::retained_scratch_bytes`
+    /// buffers, the two allocation staging buffers, the per-depth merge and
+    /// build pools, the dying-block trackers, and the claimed-handle
+    /// buffers. This is the sum `MemoryPolicy::retained_scratch_bytes`
     /// bounds.
     #[must_use]
     pub const fn plan_scratch_bytes(self) -> usize {
@@ -121,6 +143,12 @@ impl ScratchCounts {
             + self.child_patches.bytes()
             + self.entry_alloc_scratch.bytes()
             + self.child_alloc_scratch.bytes()
+            + self.dying_nodes.bytes()
+            + self.dying_entries.bytes()
+            + self.dying_children.bytes()
+            + self.claimed_nodes.bytes()
+            + self.claimed_entries.bytes()
+            + self.claimed_children.bytes()
             + self.merge_scratch_bytes
             + self.build_scratch_bytes
     }
@@ -136,6 +164,33 @@ impl ScratchCounts {
         self.entry_target_bits.bytes()
             + self.node_patch_bits.bytes()
             + self.child_patch_bits.bytes()
+    }
+
+    /// Every `BufferCounts` field, named explicitly rather than derived from
+    /// [`plan_scratch_bytes`](Self::plan_scratch_bytes) or
+    /// [`distinctness_bitmap_bytes`](Self::distinctness_bitmap_bytes): the
+    /// oracle a test sums independently and compares against
+    /// [`scratch_bytes`](Self::scratch_bytes).
+    #[cfg(test)]
+    pub(crate) const fn all_buffer_counts(&self) -> [BufferCounts; 16] {
+        [
+            self.entry_buffer,
+            self.entry_targets,
+            self.fingerprint_patches,
+            self.node_patches,
+            self.child_patches,
+            self.entry_target_bits,
+            self.node_patch_bits,
+            self.child_patch_bits,
+            self.entry_alloc_scratch,
+            self.child_alloc_scratch,
+            self.dying_nodes,
+            self.dying_entries,
+            self.dying_children,
+            self.claimed_nodes,
+            self.claimed_entries,
+            self.claimed_children,
+        ]
     }
 }
 

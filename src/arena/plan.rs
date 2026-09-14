@@ -9,17 +9,25 @@
 //! patches, full node patches, child pointers — recording which kind
 //! produced each write in [`CommandKind`] for the test suite alone.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::mem;
 
-use safe_bump::Idx;
+use safe_bump::{Block, Idx};
 
 use crate::memory::{BufferCounts, ScratchCounts};
 use crate::node::{Entry, Node};
 
 #[cfg(test)]
 use super::CommandKind;
-use super::{ChampArena, ChildPatch, FingerprintPatch, NodePatch};
+use super::{
+    ChampArena, ChildClaim, ChildPatch, EntryClaim, FingerprintPatch, NodeClaim, NodePatch,
+};
+
+/// Reserved capacity of every width bucket in a dying-block grouping map,
+/// plus one per bucket standing in for the map's own per-key node.
+fn width_map_capacity<T>(map: &BTreeMap<usize, Vec<T>>) -> usize {
+    map.values().map(Vec::capacity).sum::<usize>() + map.len()
+}
 
 /// One bit per arena slot, tracking which slots the plan currently being
 /// checked has already named. [`assert_distinct`] always clears every bit
@@ -256,7 +264,8 @@ impl<K, V> ChampArena<K, V> {
     }
 
     /// Capacity and per-item byte size of the plan's four typed buffers,
-    /// the entry buffer and the distinctness bitmaps.
+    /// the entry buffer, the distinctness bitmaps, the dying-block
+    /// trackers and the claimed-handle buffers.
     pub(crate) fn scratch_counts(&self) -> ScratchCounts {
         ScratchCounts {
             entry_buffer: BufferCounts {
@@ -299,6 +308,30 @@ impl<K, V> ChampArena<K, V> {
                 capacity: self.child_alloc_scratch.capacity(),
                 item_bytes: mem::size_of::<Idx<Node<K, V>>>(),
             },
+            dying_nodes: BufferCounts {
+                capacity: self.dying_nodes.capacity(),
+                item_bytes: mem::size_of::<Idx<Node<K, V>>>(),
+            },
+            dying_entries: BufferCounts {
+                capacity: width_map_capacity(&self.dying_entries),
+                item_bytes: mem::size_of::<Block<Entry<K, V>>>(),
+            },
+            dying_children: BufferCounts {
+                capacity: width_map_capacity(&self.dying_children),
+                item_bytes: mem::size_of::<Block<Idx<Node<K, V>>>>(),
+            },
+            claimed_nodes: BufferCounts {
+                capacity: self.claimed_nodes.capacity(),
+                item_bytes: mem::size_of::<NodeClaim<K, V>>(),
+            },
+            claimed_entries: BufferCounts {
+                capacity: self.claimed_entries.capacity(),
+                item_bytes: mem::size_of::<EntryClaim<K, V>>(),
+            },
+            claimed_children: BufferCounts {
+                capacity: self.claimed_children.capacity(),
+                item_bytes: mem::size_of::<ChildClaim<K, V>>(),
+            },
             merge_scratch_bytes: self
                 .merge_scratch
                 .as_ref()
@@ -326,6 +359,12 @@ impl<K, V> ChampArena<K, V> {
             self.entry_buffer = VecDeque::new();
             self.entry_alloc_scratch = Vec::new();
             self.child_alloc_scratch = Vec::new();
+            self.dying_nodes = Vec::new();
+            self.dying_entries = BTreeMap::new();
+            self.dying_children = BTreeMap::new();
+            self.claimed_nodes = Vec::new();
+            self.claimed_entries = Vec::new();
+            self.claimed_children = Vec::new();
             self.merge_scratch = None;
             self.build_scratch = None;
         }

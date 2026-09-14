@@ -91,6 +91,64 @@ fn zero_retention_frees_every_plan_scratch_buffer_after_every_operation() {
     );
 }
 
+/// The dying-block trackers and the claimed-handle buffers are
+/// plan-proportional scratch too: a zero ceiling frees them the same as the
+/// four typed plan buffers and the entry buffer.
+#[test]
+fn zero_retention_frees_the_dying_and_claimed_buffers_too() {
+    let mut map: ChampMap<u64, u64> =
+        ChampMap::with_policy(MemoryPolicy::new().with_retained_scratch_bytes(0));
+    map.insert(7, 10);
+    map.remove(&7);
+    map.insert(7, 20);
+
+    let scratch = map.memory_report().scratch;
+    assert_eq!(scratch.dying_nodes.capacity, 0, "dying_nodes");
+    assert_eq!(scratch.dying_entries.capacity, 0, "dying_entries");
+    assert_eq!(scratch.dying_children.capacity, 0, "dying_children");
+    assert_eq!(scratch.claimed_nodes.capacity, 0, "claimed_nodes");
+    assert_eq!(scratch.claimed_entries.capacity, 0, "claimed_entries");
+    assert_eq!(scratch.claimed_children.capacity, 0, "claimed_children");
+}
+
+/// Sums every `BufferCounts` field's `capacity * item_bytes` independently
+/// of [`crate::ScratchCounts::scratch_bytes`], plus the two raw byte
+/// fields.
+fn independent_scratch_bytes(scratch: &crate::ScratchCounts) -> usize {
+    scratch
+        .all_buffer_counts()
+        .into_iter()
+        .map(|buffer| buffer.capacity * buffer.item_bytes)
+        .sum::<usize>()
+        + scratch.merge_scratch_bytes
+        + scratch.build_scratch_bytes
+}
+
+/// `scratch_bytes` must equal the same sum computed field by field, both
+/// while a large batch's scratch is still warm and after a zero ceiling has
+/// forced it back down: adding a buffer to `ScratchCounts` without wiring it
+/// into `scratch_bytes` would under-report here.
+#[test]
+fn scratch_bytes_matches_an_independent_sum_over_every_field() {
+    let mut map: ChampMap<u64, u64> =
+        ChampMap::with_policy(MemoryPolicy::new().with_retained_scratch_bytes(usize::MAX));
+    let keys: Vec<(u64, u64)> = (0..50_000_u64).map(|k| (k, k)).collect();
+    map.batch_extend(keys);
+    map.insert(999_999, 1);
+
+    let before = map.memory_report().scratch;
+    assert_eq!(before.scratch_bytes(), independent_scratch_bytes(&before));
+    assert!(
+        before.scratch_bytes() > 0,
+        "the batch must leave warm scratch"
+    );
+
+    map.set_memory_policy(MemoryPolicy::new().with_retained_scratch_bytes(0));
+    map.insert(1, 2);
+    let after = map.memory_report().scratch;
+    assert_eq!(after.scratch_bytes(), independent_scratch_bytes(&after));
+}
+
 #[test]
 fn set_memory_policy_takes_effect_on_the_next_mutation() {
     let mut map: ChampMap<u64, u64> = ChampMap::new();
