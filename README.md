@@ -308,7 +308,9 @@ cloned into the new block, and an overwritten value is returned as a clone.
 
 `ChampMap<K, V>` and `ChampMapSync<K, V>` implement `Debug`, `Default`,
 `FromIterator<(K, V)>`, `Extend<(K, V)>`, `Index<&K>`, and
-`IntoIterator` for `&map` (yields `(&K, &V)`).
+`IntoIterator` for `&map` (yields `(&K, &V)`). The iterator this yields,
+`Iter`, implements `Debug` itself, printing its type name and how many pairs
+remain, so it needs neither `K: Debug` nor `V: Debug`.
 
 ## Limitations
 

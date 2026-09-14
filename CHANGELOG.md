@@ -240,6 +240,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `#[non_exhaustive]`).
 - `examples/memprobe.rs` measures a map's footprint by allocator windows
   and prints one JSON line per workload.
+- `Iter`, the iterator `iter` and `IntoIterator` return, implements `Debug`,
+  printing its type name and how many pairs remain without requiring
+  `K: Debug` or `V: Debug`.
 
 ## [0.3.0] - 2026-09-03
 

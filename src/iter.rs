@@ -1,5 +1,7 @@
 //! Iterator types for CHAMP maps.
 
+use std::fmt;
+
 use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
@@ -43,6 +45,18 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 
 impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
 impl<K, V> std::iter::FusedIterator for Iter<'_, K, V> {}
+
+/// Prints the iterator's name and how many pairs remain.
+///
+/// This never inspects the remaining pairs themselves, so it works for `K`
+/// or `V` types that do not implement [`Debug`](fmt::Debug).
+impl<K, V> fmt::Debug for Iter<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Iter")
+            .field("remaining", &(self.entries.len() - self.pos))
+            .finish()
+    }
+}
 
 /// DFS collect all `(&K, &V)` from the subtree rooted at `node_idx`.
 fn collect<'a, K, V, S: ChampStore<K, V>>(

@@ -109,3 +109,20 @@ fn index_missing_panics() {
     let map: ChampMap<i32, i32> = ChampMap::new();
     let _ = map[&999];
 }
+
+#[test]
+fn iter_debug_shows_remaining_len() {
+    let map = ChampMap::build_from_iter([(1_u64, 10_u64), (2, 20), (3, 30)]);
+    let mut iter = map.iter();
+    iter.next();
+    assert_eq!(format!("{iter:?}"), "Iter { remaining: 2 }");
+}
+
+#[test]
+fn iter_debug_needs_no_key_or_value_debug_bound() {
+    #[derive(Clone, Hash, PartialEq, Eq)]
+    struct NoDebug(u32);
+
+    let map = ChampMap::build_from_iter([(NoDebug(1), NoDebug(10))]);
+    assert_eq!(format!("{:?}", map.iter()), "Iter { remaining: 1 }");
+}
