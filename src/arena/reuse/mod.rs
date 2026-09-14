@@ -57,6 +57,8 @@ use crate::registry::{Registry, Seq};
 use super::EMPTY_BUCKET_RETENTION;
 use journal::ReuseRecord;
 
+#[cfg(test)]
+mod introspect;
 mod journal;
 #[cfg(test)]
 mod tests;
@@ -134,8 +136,7 @@ struct DeadBlock<H> {
 /// counts end exactly where they started. It does not undo [`try_reuse`]'s
 /// own reclassification of the other candidates it inspected in the same
 /// call — a still-dead one promoted to the free list, or a still-protected
-/// one rotated to the back of the dead deque — since neither one is this
-/// claim.
+/// one moved to the deferred deque — since neither one is this claim.
 /// [`dead_tracking_bytes`](crate::MemoryReport::dead_tracking_bytes) can
 /// therefore come out of a discarded plan lower than it went in, never
 /// higher. Repeating the same failing operation reclassifies up to
@@ -161,9 +162,16 @@ impl<H: Handle> Claim<H> {
 
 /// Per-arena bookkeeping of handles no longer reachable from the live trie.
 pub(super) struct ReuseState<H> {
-    /// Handles possibly still protected by a held checkpoint, oldest death
-    /// first.
+    /// Handles possibly still protected by a held checkpoint, nondecreasing
+    /// `death_seq` from front to back: [`try_reuse`] always inspects from
+    /// here, and a fresh death always joins the back, newer than anything
+    /// already inspected this round.
     dead: VecDeque<DeadBlock<H>>,
+    /// Candidates [`try_reuse`] has already inspected this round and found
+    /// still protected, in the same nondecreasing `death_seq` order it met
+    /// them in: swapped into `dead` once `dead` itself runs out, starting
+    /// the next round.
+    deferred: VecDeque<DeadBlock<H>>,
     /// Handles free for immediate reuse, grouped by width, most recently
     /// freed last. An emptied width key can stay mapped to an empty `Vec`
     /// until `empty_free_buckets` exceeds `EMPTY_BUCKET_RETENTION`.
@@ -179,9 +187,16 @@ pub(super) struct ReuseState<H> {
     /// ones first by popping from the back.
     reused: VecDeque<ReuseRecord<H>>,
     /// Running total [`tracking_bytes`](Self::tracking_bytes) returns:
-    /// updated by the same amount as `dead`, `free` or `reused` on every
-    /// push, pop or removal, so reading it costs none of them a walk.
+    /// updated by the same amount as `dead`, `deferred`, `free` or `reused`
+    /// on every push, pop or removal, so reading it costs none of them a
+    /// walk.
     tracked_bytes: usize,
+    /// Dead entries [`discard_deaths_after`](Self::discard_deaths_after) has
+    /// popped so far, summed over every call: the oracle a test checks
+    /// against how many a rollback should need to visit, never read by
+    /// production code.
+    #[cfg(test)]
+    discard_visited: u64,
 }
 
 /// Candidates [`try_reuse`](ReuseState::try_reuse) inspects at the head of
@@ -190,8 +205,9 @@ pub(super) struct ReuseState<H> {
 /// A checkpoint held only briefly, then released once a new one takes its
 /// place, leaves recent deaths dominating the head of the deque, still
 /// protected by whichever checkpoint is current; a budget of one or two
-/// candidates keeps finding those and rotating them to the back without ever
-/// reaching an older, already free one behind them. Widening the budget
+/// candidates keeps finding those and moving them to the deferred deque
+/// without ever reaching an older, already free one behind them. Widening
+/// the budget
 /// costs a few more `held_in` probes per allocation that would otherwise
 /// have gone unsatisfied anyway; past this width the improvement flattens,
 /// so a further increase would only spend more work for less.
@@ -201,10 +217,13 @@ impl<H: Handle> ReuseState<H> {
     pub(super) const fn new() -> Self {
         Self {
             dead: VecDeque::new(),
+            deferred: VecDeque::new(),
             free: BTreeMap::new(),
             empty_free_buckets: 0,
             reused: VecDeque::new(),
             tracked_bytes: 0,
+            #[cfg(test)]
+            discard_visited: 0,
         }
     }
 
@@ -218,17 +237,6 @@ impl<H: Handle> ReuseState<H> {
     /// summed here.
     pub(super) const fn tracking_bytes(&self) -> usize {
         self.tracked_bytes
-    }
-
-    /// Recomputes [`tracking_bytes`](Self::tracking_bytes) from scratch by
-    /// summing the dead deque, the free lists and the reuse journal: the
-    /// oracle a test checks `tracked_bytes` against, never called by
-    /// production code.
-    #[cfg(test)]
-    pub(super) fn recomputed_tracking_bytes(&self) -> usize {
-        self.dead.len() * size_of::<DeadBlock<H>>()
-            + self.free.values().map(Vec::len).sum::<usize>() * size_of::<H>()
-            + self.reused.len() * size_of::<ReuseRecord<H>>()
     }
 
     /// Records `handle` as dead, protected by the checkpoints in `window =
@@ -315,12 +323,16 @@ impl<H: Handle> ReuseState<H> {
     /// candidates at the head of the dead deque, each validated the same way
     /// and checked against `registry` — one no longer protected becomes
     /// free and, if its width matches, is returned directly instead of
-    /// round-tripping through the free list; one still protected is rotated
-    /// to the back for a later attempt. A candidate promoted or rotated this
-    /// way, rather than matched, is not part of the returned [`Claim`]: see
-    /// its documentation for what [`restore_claim`](Self::restore_claim)
-    /// does and does not undo. Returns `None` when neither source has a
-    /// usable candidate, leaving the caller to allocate fresh.
+    /// round-tripping through the free list; one still protected moves to
+    /// the back of the deferred deque for a later attempt, keeping the dead
+    /// deque itself in nondecreasing `death_seq` order. Once the dead deque
+    /// empties this way, it swaps with the deferred one, so the candidates
+    /// deferred this round become the next round's own inspection order.
+    /// A candidate promoted or deferred this way, rather than matched, is
+    /// not part of the returned [`Claim`]: see its documentation for what
+    /// [`restore_claim`](Self::restore_claim) does and does not undo.
+    /// Returns `None` when neither source has a usable candidate, leaving
+    /// the caller to allocate fresh.
     pub(super) fn try_reuse(
         &mut self,
         width: usize,
@@ -365,7 +377,7 @@ impl<H: Handle> ReuseState<H> {
             }
             let held = registry.is_some_and(|r| r.held_in(candidate.first, candidate.last));
             if held {
-                self.dead.push_back(candidate);
+                self.deferred.push_back(candidate);
                 self.tracked_bytes += size_of::<DeadBlock<H>>();
                 continue;
             }
@@ -378,6 +390,9 @@ impl<H: Handle> ReuseState<H> {
             } else {
                 self.push_free(candidate.handle, budget);
             }
+        }
+        if self.dead.is_empty() {
+            std::mem::swap(&mut self.dead, &mut self.deferred);
         }
         found
     }
@@ -410,61 +425,6 @@ impl<H: Handle> ReuseState<H> {
         }
     }
 
-    /// Width buckets currently held in the free list, empty ones kept warm
-    /// under `EMPTY_BUCKET_RETENTION` included: exercises that the total
-    /// never exceeds live widths by more than that bound, however the set
-    /// of live widths grows and shrinks.
-    #[cfg(test)]
-    pub(super) fn free_width_bucket_count(&self) -> usize {
-        self.free.len()
-    }
-
-    /// Order the dead deque currently holds its entries in, identified by
-    /// each handle's arena slot, oldest death first: the order
-    /// [`try_reuse`](Self::try_reuse) inspects from the front, and the order
-    /// a discarded plan's [`restore_claim`](Self::restore_claim) must
-    /// reproduce for a claim it took from there.
-    #[cfg(test)]
-    pub(super) fn dead_order(&self) -> Vec<usize> {
-        self.dead.iter().map(|d| d.handle.probe().slot()).collect()
-    }
-
-    /// Every arena slot position this state currently holds dead, and every
-    /// one it currently holds free, each handle expanded across its own
-    /// width, filtered against `arena` the same way
-    /// [`reusable_slots`](Self::reusable_slots) is: a rollback can truncate
-    /// away a slot, or overwrite its generation, before this state has
-    /// visited it to notice, and such a stale entry names no current
-    /// position at all. A dead position may still be exactly what an older
-    /// held checkpoint's own root names — that is what protecting it means
-    /// — but a free position must never be reachable from any root at all.
-    #[cfg(test)]
-    pub(super) fn dead_and_free_positions(
-        &self,
-        arena: &Arena<H::Item>,
-    ) -> (Vec<usize>, Vec<usize>) {
-        let dead = self
-            .dead
-            .iter()
-            .filter(|d| arena.is_valid(d.handle.probe()))
-            .flat_map(|d| {
-                let start = d.handle.probe().slot();
-                start..start + d.handle.width()
-            })
-            .collect();
-        let free = self
-            .free
-            .values()
-            .flatten()
-            .filter(|h| arena.is_valid(h.probe()))
-            .flat_map(|h| {
-                let start = h.probe().slot();
-                start..start + h.width()
-            })
-            .collect();
-        (dead, free)
-    }
-
     /// Total slots held dead or free that are still part of `arena`: a
     /// rollback can truncate away a slot this state has not yet visited to
     /// notice, and such a stale entry is no longer allocated at all, so it
@@ -475,6 +435,7 @@ impl<H: Handle> ReuseState<H> {
         let dead: usize = self
             .dead
             .iter()
+            .chain(self.deferred.iter())
             .filter(|d| arena.is_valid(d.handle.probe()))
             .map(|d| d.handle.width())
             .sum();

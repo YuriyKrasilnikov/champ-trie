@@ -130,6 +130,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dying blocks group handles by width; at most 32 emptied width buckets
   stay allocated for the next handle of the same width, so a collision
   bucket's history of widths never leaves more than 32 empty keys behind.
+- A rollback's own scan of the dead deque for entries it discards is
+  O(discarded) rather than the deque's full length: the dead deque and a
+  second, deferred deque `try_reuse` moves a still-protected candidate to,
+  instead of rotating it back into the dead deque, both stay in
+  nondecreasing death order, so discarded entries are always a suffix of
+  one or the other, found by popping from the back. `rollback` and
+  `try_rollback` are O(q + k + log H + d + u): d = dead entries discarded,
+  u = reuses undone. Ten rollbacks to a checkpoint taken after 100 000
+  protected overwrites under an older, still-held checkpoint visit zero of
+  those older dead entries.
 - A batch or single-key write plan checks that no two planned writes into
   the same arena name the same slot, using one bit per slot: a repeat is
   rejected wherever it sits among interleaved writes, and every bit a

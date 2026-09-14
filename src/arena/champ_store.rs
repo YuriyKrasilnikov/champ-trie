@@ -295,15 +295,19 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         // deque goes back to exactly where it came from: the map and the
         // reuse journal never saw it, so undoing it here, rather than
         // through `rollback`'s arena truncation, is the only way it is
-        // undone at all.
+        // undone at all. Restored newest first: within one plan, later
+        // claims from the dead deque never precede earlier ones in
+        // `death_seq`, so undoing them back to front, each to the dead
+        // deque's own front in turn, reproduces the nondecreasing order the
+        // deque had before any of them was ever claimed.
         let budget = self.policy.dead_tracking_bytes;
-        for claim in self.claimed_nodes.drain(..) {
+        for claim in self.claimed_nodes.drain(..).rev() {
             self.reuse_nodes.restore_claim(claim, budget);
         }
-        for claim in self.claimed_entries.drain(..) {
+        for claim in self.claimed_entries.drain(..).rev() {
             self.reuse_entries.restore_claim(claim, budget);
         }
-        for claim in self.claimed_children.drain(..) {
+        for claim in self.claimed_children.drain(..).rev() {
             self.reuse_children.restore_claim(claim, budget);
         }
         // A panicking iterator can leave `alloc_entries`/`alloc_children`'s

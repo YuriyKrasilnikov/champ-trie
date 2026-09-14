@@ -9,6 +9,7 @@ mod checkpoint_model;
 mod collision;
 mod completeness;
 mod composite_rollback;
+mod dead_discard_scale;
 mod inplace;
 mod memory_policy;
 mod memory_report;

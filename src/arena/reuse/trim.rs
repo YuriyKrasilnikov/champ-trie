@@ -3,6 +3,7 @@
 //! rollback must undo, and trimming everything down to a newly lowered byte
 //! ceiling.
 
+use std::collections::VecDeque;
 use std::mem::size_of;
 
 use crate::CheckpointArena;
@@ -18,16 +19,35 @@ impl<H: Handle> ReuseState<H> {
     /// truncation) or gone with the suffix (if it does not) — either way,
     /// no longer a candidate for reuse.
     ///
-    /// Deaths are pushed in nondecreasing `death_seq` order, but
-    /// [`try_reuse`](Self::try_reuse) can rotate a still-protected entry
-    /// from the front to the back out of that order, so a discarded entry
-    /// is not necessarily a suffix of the deque: this scans all of it
-    /// rather than assuming one is.
+    /// Both the dead deque and the deferred deque hold their own entries in
+    /// nondecreasing `death_seq` order (see their fields' documentation), so
+    /// the discarded entries are exactly a suffix of each: this pops from
+    /// the back of both while the back exceeds `target_seq`, an entry
+    /// visited only when it is actually discarded — O(discarded), not the
+    /// combined length of either deque.
     pub(in crate::arena) fn discard_deaths_after(&mut self, target_seq: Seq) {
-        let before = self.dead.len();
-        self.dead.retain(|dead| dead.death_seq <= target_seq);
-        let discarded = before - self.dead.len();
+        let discarded = Self::discard_suffix(&mut self.dead, target_seq)
+            + Self::discard_suffix(&mut self.deferred, target_seq);
         self.tracked_bytes -= discarded * size_of::<DeadBlock<H>>();
+        #[cfg(test)]
+        {
+            self.discard_visited += u64::try_from(discarded).expect("a step count fits u64");
+        }
+    }
+
+    /// Pops every entry from the back of `queue` whose `death_seq` exceeds
+    /// `target_seq`, relying on `queue` already being sorted in
+    /// nondecreasing `death_seq` order, and returns how many it popped.
+    fn discard_suffix(queue: &mut VecDeque<DeadBlock<H>>, target_seq: Seq) -> usize {
+        let mut discarded = 0;
+        while let Some(back) = queue.back() {
+            if back.death_seq <= target_seq {
+                break;
+            }
+            queue.pop_back();
+            discarded += 1;
+        }
+        discarded
     }
 
     /// Undoes every reuse this state journaled after `target_seq`: a
@@ -112,23 +132,27 @@ impl<H: Handle> ReuseState<H> {
     /// changes, so the report it bounds never lags behind a lowered ceiling.
     /// A raised or unchanged ceiling leaves every loop below a no-op.
     ///
-    /// Drops the journal first, then the dead deque, then the free list:
-    /// a journal entry only serves a future rollback's undo, never a future
-    /// allocation, so it costs the least reuse opportunity to drop; a dead
-    /// entry still needs its protection checked before anything can claim
-    /// it, while a free entry is reusable immediately, so the free list is
-    /// trimmed last. Within each, the newest entry goes first — the journal
-    /// and the dead deque are both approximated the same way
-    /// [`undo_reuses_after`](Self::undo_reuses_after) already walks them,
-    /// from the back — and, since a free handle carries no timestamp of its
-    /// own, the free list's highest-width bucket stands in for "newest":
-    /// trimming always removes its own most recently pushed handle first,
-    /// and moves to the next bucket down once one empties.
+    /// Drops the journal first, then the dead and deferred deques, then the
+    /// free list: a journal entry only serves a future rollback's undo,
+    /// never a future allocation, so it costs the least reuse opportunity
+    /// to drop; a dead or deferred entry still needs its protection checked
+    /// before anything can claim it, while a free entry is reusable
+    /// immediately, so the free list is trimmed last. Within each, the
+    /// newest entry goes first — the journal, the dead deque and the
+    /// deferred deque are all approximated the same way
+    /// [`discard_deaths_after`](Self::discard_deaths_after) already walks
+    /// them, from the back — and, since a free handle carries no timestamp
+    /// of its own, the free list's highest-width bucket stands in for
+    /// "newest": trimming always removes its own most recently pushed
+    /// handle first, and moves to the next bucket down once one empties.
     pub(in crate::arena) fn trim_to_budget(&mut self, budget: usize) {
         while self.tracking_bytes() > budget && self.reused.pop_back().is_some() {
             self.tracked_bytes -= size_of::<ReuseRecord<H>>();
         }
         while self.tracking_bytes() > budget && self.dead.pop_back().is_some() {
+            self.tracked_bytes -= size_of::<DeadBlock<H>>();
+        }
+        while self.tracking_bytes() > budget && self.deferred.pop_back().is_some() {
             self.tracked_bytes -= size_of::<DeadBlock<H>>();
         }
         while self.tracking_bytes() > budget {

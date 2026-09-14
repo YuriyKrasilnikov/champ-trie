@@ -21,4 +21,14 @@ impl<K, V> ChampArena<K, V> {
             (free_nodes, free_entries, free_children),
         )
     }
+
+    /// Dead entries `discard_deaths_after` has popped so far, per arena,
+    /// summed over every rollback since construction.
+    pub(crate) fn dead_discard_visited(&self) -> (u64, u64, u64) {
+        (
+            self.reuse_nodes.discard_visited(),
+            self.reuse_entries.discard_visited(),
+            self.reuse_children.discard_visited(),
+        )
+    }
 }

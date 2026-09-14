@@ -133,4 +133,11 @@ impl<K, V> ChampMap<K, V> {
     pub(crate) fn reachable_from_current(&self) -> PerArenaReachable {
         self.reachable_positions(self.root)
     }
+
+    /// Dead entries discarded by a rollback so far, per arena, summed over
+    /// every rollback since construction.
+    #[cfg(test)]
+    pub(crate) fn dead_discard_visited(&self) -> (u64, u64, u64) {
+        self.store.dead_discard_visited()
+    }
 }
