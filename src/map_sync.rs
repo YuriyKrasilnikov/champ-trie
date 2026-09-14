@@ -2,7 +2,7 @@
 //! distinct concrete type in signatures, fields or trait impls.
 
 use std::fmt;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::ops::{self, Deref, DerefMut};
 
 use crate::ChampMap;
@@ -94,6 +94,27 @@ impl<K, V> fmt::Debug for ChampMapSync<K, V> {
             .field("len", &self.len())
             .field("adhash", &format_args!("{:#018x}", self.adhash()))
             .finish_non_exhaustive()
+    }
+}
+
+/// Compares the two maps underneath by content: same length and every key
+/// of one mapped to an equal value in the other, independent of insertion
+/// order or checkpoint history.
+impl<K: Hash + Eq, V: Hash + Eq> PartialEq for ChampMapSync<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+/// `V: Eq` makes value comparison itself an equivalence relation, so content
+/// equality over `ChampMapSync` is reflexive, symmetric and transitive.
+impl<K: Hash + Eq, V: Hash + Eq> Eq for ChampMapSync<K, V> {}
+
+/// Hashes the same content fingerprint and length as the map underneath, so
+/// two maps that compare equal under [`PartialEq`] always hash equally.
+impl<K: Hash + Eq, V: Hash + Eq> Hash for ChampMapSync<K, V> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
 }
 

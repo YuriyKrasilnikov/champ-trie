@@ -4,6 +4,7 @@
 //! implementations cannot go unnoticed.
 
 use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -234,4 +235,18 @@ pub fn assert_every_operation_is_refused<'k, M, K, V>(
         !panicked(|| map.as_champ_map().has_live_checkpoints()),
         "has_live_checkpoints must keep answering on an unusable map"
     );
+}
+
+/// `==`, like every other read, refuses once storage is unusable. `PartialEq`
+/// needs `V: Eq`, narrower than the `V: Hash + Clone` bound shared by every
+/// map [`assert_every_operation_is_refused`] exercises, so this checks the
+/// property on its own rather than widening that bound onto every caller.
+pub fn assert_eq_is_refused<M: PartialEq>(map: &M, other: &M) {
+    assert!(refused(|| map == other), "== must be refused");
+}
+
+/// `Hash::hash`, like every other read, refuses once storage is unusable.
+pub fn assert_hash_is_refused<M: Hash>(map: &M) {
+    let mut hasher = DefaultHasher::new();
+    assert!(refused(|| map.hash(&mut hasher)), "hash must be refused");
 }

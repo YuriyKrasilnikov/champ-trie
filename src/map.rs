@@ -11,7 +11,7 @@ use crate::ops::rebuild;
 use crate::ops::remove::{RemoveOutcome, promote_root, remove_recursive};
 use crate::store::{ChampStore, rollback_allocations_on_unwind};
 use std::fmt;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::ops;
 
 mod checkpoint;
@@ -42,9 +42,10 @@ mod test_support;
 /// new root, length and fingerprint run no user code; an internal panic in
 /// there leaves the storage half written, and every later operation of the
 /// map's own contract panics instead of touching it — `len`, `is_empty`,
-/// `adhash`, `Debug`, lookups, iteration, the memory report, checkpoints,
-/// rollbacks, rebuilds and mutations alike; only the diagnostic accessors
-/// `arena_len` and `has_live_checkpoints` keep answering. The same holds
+/// `adhash`, `Debug`, equality comparison, hashing, lookups, iteration, the
+/// memory report, checkpoints, rollbacks, rebuilds and mutations alike; only
+/// the diagnostic accessors `arena_len` and `has_live_checkpoints` keep
+/// answering. The same holds
 /// for a rollback interrupted before the entries arena's boundary is
 /// committed. `insert` and `remove` drop displaced keys and values after
 /// the new state is published, at the end of the same call: an entry an
@@ -417,6 +418,37 @@ impl<K, V> fmt::Debug for ChampMap<K, V> {
             .field("len", &self.size)
             .field("adhash", &format_args!("{:#018x}", self.adhash))
             .finish_non_exhaustive()
+    }
+}
+
+/// Two maps are equal when they hold the same length and every key of one
+/// maps to an equal value in the other. Insertion order plays no part, and
+/// neither does checkpoint or rollback history: only the current content is
+/// compared. A length or content-fingerprint mismatch short-circuits before
+/// any key is looked up.
+impl<K: Hash + Eq, V: Hash + Eq> PartialEq for ChampMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self.adhash() == other.adhash()
+            && self
+                .iter()
+                .all(|(key, value)| other.get(key) == Some(value))
+    }
+}
+
+/// `V: Eq` makes value comparison itself an equivalence relation, so content
+/// equality over `ChampMap` is reflexive, symmetric and transitive.
+impl<K: Hash + Eq, V: Hash + Eq> Eq for ChampMap<K, V> {}
+
+/// Hashes the map's content fingerprint together with its length, so two
+/// maps that compare equal under [`PartialEq`] always hash equally. The
+/// fingerprint is the same value [`adhash`](Self::adhash) returns, so two
+/// unequal maps may still land in the same hash bucket at the rate that
+/// fingerprint's own collisions occur.
+impl<K: Hash + Eq, V: Hash + Eq> Hash for ChampMap<K, V> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.adhash().hash(state);
+        self.len().hash(state);
     }
 }
 

@@ -7,7 +7,10 @@
 //! counter set to `u64::MAX` panics on its next event, and each event sits at
 //! a known point of the protocol.
 
-use crate::tests::refusal::{assert_every_operation_is_refused, panicked, refused};
+use crate::tests::refusal::{
+    assert_eq_is_refused, assert_every_operation_is_refused, assert_hash_is_refused, panicked,
+    refused,
+};
 use crate::{ChampMap, ChampMapSync};
 
 #[test]
@@ -24,6 +27,8 @@ fn a_panic_between_two_planned_writes_leaves_the_storage_unusable() {
     map.tracer_mut().write_node = 0;
 
     assert_every_operation_is_refused(&mut map, &1, &9, || 9, Some(empty));
+    assert_eq_is_refused(&map, &ChampMap::new());
+    assert_hash_is_refused(&map);
     assert_eq!(
         map.arena_len(),
         lens,
@@ -46,6 +51,8 @@ fn a_panic_between_two_planned_writes_leaves_the_sync_facade_unusable() {
     map.tracer_mut().write_node = 0;
 
     assert_every_operation_is_refused(&mut map, &1, &9, || 9, Some(empty));
+    assert_eq_is_refused(&map, &ChampMapSync::new());
+    assert_hash_is_refused(&map);
     assert_eq!(
         map.arena_len(),
         lens,
@@ -69,6 +76,8 @@ fn an_internal_failure_before_the_truncation_leaves_the_rollback_unusable() {
     map.tracer_mut().rollback_arena = 0;
 
     assert_every_operation_is_refused(&mut map, &1, &9, || 9, Some(target));
+    assert_eq_is_refused(&map, &ChampMap::new());
+    assert_hash_is_refused(&map);
     assert!(
         refused(|| map.validate_checkpoint(&later)),
         "a pruned checkpoint over intact arenas is never judged: the map refuses first"
@@ -87,6 +96,8 @@ fn a_panic_after_the_commit_and_before_the_publication_leaves_the_storage_unusab
     map.tracer_mut().update_root = 0;
 
     assert_every_operation_is_refused(&mut map, &1, &9, || 9, None);
+    assert_eq_is_refused(&map, &ChampMap::new());
+    assert_hash_is_refused(&map);
 }
 
 #[test]

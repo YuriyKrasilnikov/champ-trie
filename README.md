@@ -284,6 +284,8 @@ their structural canonicality is modulo collision-entry permutation.
 | `memory_report` | O(n + T) | walks the live trie; allocated and capacity counts are O(1); T = tracked dead and free handles, each validated against its arena |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
+| `eq` | O(1) best case, O(n log n) worst case | short-circuits on a length or `adhash` mismatch; otherwise looks up every key of one map in the other |
+| `hash` | O(1) | folds the incrementally maintained `adhash` and `len` |
 
 For collision-free routes the trie has at most 13 routed inner levels. Keys
 that share one full route hash use a collision bucket, so lookup and mutation
@@ -298,19 +300,26 @@ checkpoints ordered by saved length per arena.
 
 - Read operations: `K: Hash + Eq`
 - Write operations: `K: Hash + Eq + Clone, V: Hash + Clone`
+- Equality and hashing: `K: Hash + Eq, V: Hash + Eq`
 
 `Clone` is required because an entry block is rebuilt when its length
 changes or when a live checkpoint covers it: the entries that stay are
 cloned into the new block, and an overwritten value is returned as a clone.
-`V: Hash` is required for `AdHash` (O(1) content fingerprinting).
+`V: Hash` is required for `AdHash` (O(1) content fingerprinting). `V: Eq` is
+required so value comparison is itself an equivalence relation, making
+`PartialEq` over the map reflexive, symmetric and transitive.
 
 ### Standard traits
 
 `ChampMap<K, V>` and `ChampMapSync<K, V>` implement `Debug`, `Default`,
-`FromIterator<(K, V)>`, `Extend<(K, V)>`, `Index<&K>`, and
-`IntoIterator` for `&map` (yields `(&K, &V)`). The iterator this yields,
-`Iter`, implements `Debug` itself, printing its type name and how many pairs
-remain, so it needs neither `K: Debug` nor `V: Debug`.
+`FromIterator<(K, V)>`, `Extend<(K, V)>`, `Index<&K>`, `PartialEq`, `Eq`,
+`Hash`, and `IntoIterator` for `&map` (yields `(&K, &V)`). The iterator this
+yields, `Iter`, implements `Debug` itself, printing its type name and how
+many pairs remain, so it needs neither `K: Debug` nor `V: Debug`. Equality
+compares content — the same length and, for every key, an equal value on
+both sides — independent of insertion order and of checkpoint or rollback
+history; `Hash` folds `adhash` together with `len`, so equal maps always
+hash equally.
 
 ## Limitations
 

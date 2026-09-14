@@ -243,6 +243,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Iter`, the iterator `iter` and `IntoIterator` return, implements `Debug`,
   printing its type name and how many pairs remain without requiring
   `K: Debug` or `V: Debug`.
+- `ChampMap<K, V>` and `ChampMapSync<K, V>` implement `PartialEq`, `Eq` and
+  `Hash` for `K: Hash + Eq, V: Hash + Eq`. Two maps are equal when they hold
+  the same length and every key of one maps to an equal value in the other,
+  independent of insertion order and of checkpoint or rollback history.
+  `Hash` folds `adhash` together with `len`, so two equal maps always hash
+  equally; two unequal maps may still land in the same hash bucket at the
+  rate `adhash`'s own fingerprint collisions occur.
 
 ## [0.3.0] - 2026-09-03
 

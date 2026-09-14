@@ -12,6 +12,7 @@ mod composite_claim_panic;
 mod composite_rollback;
 mod dead_discard_scale;
 mod distinctness_bitmaps;
+mod equality;
 mod inplace;
 mod memory_policy;
 mod memory_report;
