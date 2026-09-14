@@ -246,3 +246,49 @@ fn a_restored_dead_claim_returns_to_the_head_of_the_queue() {
         "restoring a claim taken from the head must return it there"
     );
 }
+
+/// Mirrors `DEAD_INSPECTION_BUDGET`.
+const INSPECTION_BUDGET: usize = 8;
+
+/// A dead deque of 32 unprotected entries — one of width 1, chronologically
+/// first, then 31 of width 2 — repeatedly asked for width 1: the match sits
+/// at the front every time, so restoring it after each simulated failure
+/// puts it back exactly where the next call's budget reaches first, leaving
+/// only `INSPECTION_BUDGET - 1` fresh width-2 candidates examined (and
+/// moved to the free list) per repetition. The deque falls 32, 25, 18, 11,
+/// 4, then holds at 1 from the sixth repetition on, not the fourth a naive
+/// `⌈32 / INSPECTION_BUDGET⌉` bound would predict.
+#[test]
+fn a_repeatedly_restored_matching_claim_settles_by_the_documented_bound() {
+    let mut arena: Arena<u64> = Arena::new();
+    let mut state: ReuseState<Block<u64>> = ReuseState::new();
+    let window = (Seq(0), Seq(0), Seq(1));
+
+    let one = arena.alloc_block(std::iter::repeat_n(0_u64, 1));
+    state.die(one, Some(window), usize::MAX);
+    for _ in 0..31 {
+        let two = arena.alloc_block(std::iter::repeat_n(0_u64, 2));
+        state.die(two, Some(window), usize::MAX);
+    }
+    assert_eq!(state.dead_order().len(), 32);
+
+    let mut sequence = Vec::new();
+    for _ in 0..6 {
+        let claim = state
+            .try_reuse(1, &arena, None, usize::MAX)
+            .expect("the width-1 entry must still be found at the front");
+        // The operation that claimed it fails before committing.
+        state.restore_claim(claim, usize::MAX);
+        sequence.push(state.dead_order().len());
+    }
+
+    assert_eq!(
+        sequence,
+        vec![25, 18, 11, 4, 1, 1],
+        "each repetition must lose {} fresh width-2 candidates to the \
+         free list, one fewer than the {INSPECTION_BUDGET}-wide budget \
+         itself, since the restored width-1 claim reoccupies one \
+         inspection slot every time",
+        INSPECTION_BUDGET - 1
+    );
+}
