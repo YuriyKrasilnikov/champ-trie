@@ -38,3 +38,65 @@ where
         }
     }
 }
+
+/// Node, entry and child slot positions reachable from `root`: the same
+/// walk as [`live_counts`], collecting the positions themselves instead of
+/// only their count, for checking that no position tracked elsewhere as
+/// dead or free is also live.
+#[cfg(test)]
+#[must_use]
+pub fn live_positions<K, V, S>(
+    store: &S,
+    root: Option<Idx<Node<K, V>>>,
+) -> (
+    std::collections::HashSet<usize>,
+    std::collections::HashSet<usize>,
+    std::collections::HashSet<usize>,
+)
+where
+    S: ChampStore<K, V>,
+{
+    let mut nodes = std::collections::HashSet::new();
+    let mut entries = std::collections::HashSet::new();
+    let mut children = std::collections::HashSet::new();
+    if let Some(root) = root {
+        collect_node(store, root, &mut nodes, &mut entries, &mut children);
+    }
+    (nodes, entries, children)
+}
+
+#[cfg(test)]
+fn collect_node<K, V, S>(
+    store: &S,
+    idx: Idx<Node<K, V>>,
+    nodes: &mut std::collections::HashSet<usize>,
+    entries: &mut std::collections::HashSet<usize>,
+    children: &mut std::collections::HashSet<usize>,
+) where
+    S: ChampStore<K, V>,
+{
+    nodes.insert(idx.slot());
+    match *store.get_node(idx) {
+        Node::Inner {
+            data,
+            children: child_block,
+            ..
+        } => {
+            if let Some(first) = data.first() {
+                entries.extend(first.slot()..first.slot() + data.len());
+            }
+            if let Some(first) = child_block.first() {
+                children.extend(first.slot()..first.slot() + child_block.len());
+            }
+            for offset in 0..child_block.len() {
+                let child = *store.get_child(node::block_index(child_block, offset));
+                collect_node(store, child, nodes, entries, children);
+            }
+        }
+        Node::Collision { entries: block, .. } => {
+            if let Some(first) = block.first() {
+                entries.extend(first.slot()..first.slot() + block.len());
+            }
+        }
+    }
+}

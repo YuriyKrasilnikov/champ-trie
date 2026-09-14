@@ -429,6 +429,42 @@ impl<H: Handle> ReuseState<H> {
         self.dead.iter().map(|d| d.handle.probe().slot()).collect()
     }
 
+    /// Every arena slot position this state currently holds dead, and every
+    /// one it currently holds free, each handle expanded across its own
+    /// width, filtered against `arena` the same way
+    /// [`reusable_slots`](Self::reusable_slots) is: a rollback can truncate
+    /// away a slot, or overwrite its generation, before this state has
+    /// visited it to notice, and such a stale entry names no current
+    /// position at all. A dead position may still be exactly what an older
+    /// held checkpoint's own root names — that is what protecting it means
+    /// — but a free position must never be reachable from any root at all.
+    #[cfg(test)]
+    pub(super) fn dead_and_free_positions(
+        &self,
+        arena: &Arena<H::Item>,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let dead = self
+            .dead
+            .iter()
+            .filter(|d| arena.is_valid(d.handle.probe()))
+            .flat_map(|d| {
+                let start = d.handle.probe().slot();
+                start..start + d.handle.width()
+            })
+            .collect();
+        let free = self
+            .free
+            .values()
+            .flatten()
+            .filter(|h| arena.is_valid(h.probe()))
+            .flat_map(|h| {
+                let start = h.probe().slot();
+                start..start + h.width()
+            })
+            .collect();
+        (dead, free)
+    }
+
     /// Total slots held dead or free that are still part of `arena`: a
     /// rollback can truncate away a slot this state has not yet visited to
     /// notice, and such a stale entry is no longer allocated at all, so it

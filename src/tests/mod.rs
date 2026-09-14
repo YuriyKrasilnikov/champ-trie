@@ -8,6 +8,7 @@ mod checkpoint_errors;
 mod checkpoint_model;
 mod collision;
 mod completeness;
+mod composite_rollback;
 mod inplace;
 mod memory_policy;
 mod memory_report;

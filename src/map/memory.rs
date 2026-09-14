@@ -14,6 +14,18 @@ use crate::store::ChampStore;
 
 use super::ChampMap;
 
+/// Node, entry and child arena slot positions, one collection per arena.
+#[cfg(test)]
+type PerArenaPositions = (Vec<usize>, Vec<usize>, Vec<usize>);
+/// Node, entry and child arena slot positions reachable from some root, one
+/// set per arena.
+#[cfg(test)]
+type PerArenaReachable = (
+    std::collections::HashSet<usize>,
+    std::collections::HashSet<usize>,
+    std::collections::HashSet<usize>,
+);
+
 impl<K, V> ChampMap<K, V> {
     /// Creates an empty map governed by `policy` instead of the default.
     #[must_use]
@@ -100,5 +112,25 @@ impl<K, V> ChampMap<K, V> {
             scratch: self.store.scratch_counts(),
             dead_tracking_bytes: self.store.dead_tracking_bytes(),
         }
+    }
+
+    /// Arena slot positions currently tracked dead, and currently tracked
+    /// free, per arena.
+    #[cfg(test)]
+    pub(crate) fn reusable_positions(&self) -> (PerArenaPositions, PerArenaPositions) {
+        self.store.reusable_positions()
+    }
+
+    /// Node, entry and child slot positions reachable from `root`.
+    #[cfg(test)]
+    pub(crate) fn reachable_positions(&self, root: Option<Idx<Node<K, V>>>) -> PerArenaReachable {
+        crate::ops::memory::live_positions(&self.store, root)
+    }
+
+    /// Node, entry and child slot positions reachable from the map's
+    /// current root.
+    #[cfg(test)]
+    pub(crate) fn reachable_from_current(&self) -> PerArenaReachable {
+        self.reachable_positions(self.root)
     }
 }

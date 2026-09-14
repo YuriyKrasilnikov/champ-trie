@@ -1,0 +1,24 @@
+//! Arena slot positions each arena currently holds dead or free, test
+//! builds only: exposed so a test can confirm that no such position is
+//! reachable from the live trie or from any held checkpoint's own root.
+
+use super::ChampArena;
+
+/// Node, entry and child arena slot positions, one `Vec` per arena.
+type PerArenaPositions = (Vec<usize>, Vec<usize>, Vec<usize>);
+
+impl<K, V> ChampArena<K, V> {
+    /// Arena slot positions each arena currently holds dead, and every one
+    /// it currently holds free, each handle expanded across its own width.
+    pub(crate) fn reusable_positions(&self) -> (PerArenaPositions, PerArenaPositions) {
+        let (dead_nodes, free_nodes) = self.reuse_nodes.dead_and_free_positions(&self.nodes);
+        let (dead_entries, free_entries) =
+            self.reuse_entries.dead_and_free_positions(&self.entries);
+        let (dead_children, free_children) =
+            self.reuse_children.dead_and_free_positions(&self.children);
+        (
+            (dead_nodes, dead_entries, dead_children),
+            (free_nodes, free_entries, free_children),
+        )
+    }
+}

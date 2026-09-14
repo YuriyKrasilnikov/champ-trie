@@ -219,6 +219,8 @@ mod applied;
 pub use applied::CommandKind;
 #[cfg(test)]
 mod audit;
+#[cfg(test)]
+mod positions;
 
 /// State of the write window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
