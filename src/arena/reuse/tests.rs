@@ -9,15 +9,19 @@ use crate::registry::Seq;
 use super::journal::ReuseRecord;
 use super::{Claim, DeadBlock, ReuseState};
 
-/// `DeadBlock` holds a protection window of three `Seq`, `ReuseRecord` one
-/// `Seq` plus an `Option` of the same three-`Seq` window: at `Seq`'s `u64`
-/// width, neither leaves padding beyond the handle's own 8-byte alignment.
+/// `DeadBlock` holds a protection window of three `Seq`, `UndoneReuse` one
+/// `Seq` plus a two-`Seq` window: at `Seq`'s `u64` width, neither leaves
+/// padding beyond the handle's own 8-byte alignment. `ReuseRecord` adds its
+/// `undone` flag to one `Seq` plus an `Option` of the three-`Seq` window,
+/// the flag itself padded out to the same 8-byte alignment.
 #[test]
 fn dead_block_and_reuse_record_carry_the_u64_seq_width() {
     assert_eq!(size_of::<DeadBlock<Idx<()>>>(), 40);
     assert_eq!(size_of::<DeadBlock<Block<()>>>(), 48);
-    assert_eq!(size_of::<ReuseRecord<Idx<()>>>(), 56);
-    assert_eq!(size_of::<ReuseRecord<Block<()>>>(), 64);
+    assert_eq!(size_of::<super::journal::UndoneReuse<Idx<()>>>(), 40);
+    assert_eq!(size_of::<super::journal::UndoneReuse<Block<()>>>(), 48);
+    assert_eq!(size_of::<ReuseRecord<Idx<()>>>(), 64);
+    assert_eq!(size_of::<ReuseRecord<Block<()>>>(), 72);
 }
 
 /// A collision entries block growing one key at a time from width 2 to 64
@@ -237,6 +241,7 @@ fn a_restored_dead_claim_returns_to_the_head_of_the_queue() {
     let claim = Claim {
         handle: head.handle,
         window: Some((head.first, head.last, head.death_seq)),
+        undone_origin: None,
     };
     state.restore_claim(claim, usize::MAX);
 

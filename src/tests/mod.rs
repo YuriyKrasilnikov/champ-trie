@@ -25,6 +25,7 @@ mod registry_schedule;
 mod remove_promotion;
 mod reuse;
 mod reuse_claim;
+mod reuse_undo_redo;
 mod stress;
 mod sync;
 mod trace;

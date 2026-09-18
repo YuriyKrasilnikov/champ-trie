@@ -9,7 +9,7 @@ use std::mem::size_of;
 use crate::CheckpointArena;
 use crate::registry::{Registry, Seq};
 
-use super::journal::ReuseRecord;
+use super::journal::{ReuseRecord, UndoneReuse};
 use super::{DeadBlock, Handle, ReuseState};
 
 impl<H: Handle> ReuseState<H> {
@@ -50,48 +50,69 @@ impl<H: Handle> ReuseState<H> {
         discarded
     }
 
-    /// Undoes every reuse this state journaled after `target_seq`: a
-    /// rollback to that checkpoint discards every mutation made since, and a
-    /// reuse is exactly that — a slot's new content, once part of the live
-    /// trie, is no longer reachable from the restored root. `arena` names
-    /// which of the registry's three per-arena lengths this state's own
-    /// handles are positions into, and `registry` must be the one the undone
-    /// reuses were journaled against, already pruned of every checkpoint
-    /// this rollback discards.
+    /// Reconciles every journaled reuse against `target_seq`: a rollback to
+    /// that checkpoint must have undone every reuse with `reuse_seq >
+    /// target_seq` and redone every undone one whose window names
+    /// `target_seq` itself as one of its own protectors, whichever the
+    /// map's history last asked for — a reuse is exactly a slot's new
+    /// content, part of the live trie only once the checkpoint the rollback
+    /// names is one that reaches it. `arena` names which of the registry's
+    /// three per-arena lengths this state's own handles are positions into,
+    /// and `registry` must be the one these reuses were journaled against,
+    /// already pruned of every checkpoint this rollback discards.
     ///
-    /// Popped from the back, newest first, and [`try_reuse`] only ever
-    /// appends with a nondecreasing `reuse_seq`, so the walk stops at the
-    /// first entry this rollback does not need to undo: O(reuses since
-    /// `target_seq`), not the journal's full length.
+    /// The journal record survives an undo instead of leaving with it, so a
+    /// later rollback forward past `reuse_seq` again finds it and redoes it
+    /// exactly, rather than reconstructing a stand-in death that could
+    /// later be mistaken for one the live trie's own walk already reports.
     ///
-    /// A handle whose original death postdates `target_seq` is simply
-    /// dropped from the journal: the restored version's own root already
-    /// reaches it, and the ordinary live-trie count already reports it.
-    /// Otherwise — a handle that was free before its reuse, or one whose
-    /// original death predates `target_seq` — a checkpoint that survived the
-    /// prune with a sequence number at or after this reuse's was created no
-    /// earlier than the reuse itself and may still reference the content it
-    /// wrote, so the handle returns to the dead deque under a window rebuilt
-    /// from the surviving checkpoints: the oldest of them at or after the
-    /// reuse, combined with `arena`'s protecting range at the handle's
-    /// position. When no surviving checkpoint reaches that far, the handle
-    /// returns to the free list regardless of where it came from — no
-    /// checkpoint held at the moment of its original claim can reappear.
-    /// Either addition is checked against `budget` the same as every other
+    /// Undoing walks the journal from the back, newest `reuse_seq` first,
+    /// stopping at the first record already at or before `target_seq` —
+    /// nondecreasing order means nothing further toward the front needs it
+    /// either. A record whose original death (from before this reuse, when
+    /// it came from the dead deque) postdates `target_seq` is dropped from
+    /// the journal outright: the restored version's own root already
+    /// reaches it through that earlier lifetime, and the ordinary live-trie
+    /// count already reports it. Otherwise, a checkpoint that survived the
+    /// prune with a sequence number at or after this reuse's may still
+    /// reference the content it wrote, so the handle moves to the undone
+    /// list under a window rebuilt from the surviving checkpoints — the
+    /// later of the reuse itself and the oldest surviving checkpoint at or
+    /// after it, combined with `arena`'s protecting range at the handle's
+    /// position — and the record stays, marked undone. Starting the window
+    /// no earlier than the reuse itself, rather than at whatever
+    /// `arena`'s own protecting range would otherwise allow, is exactly
+    /// what keeps a rollback to a target older than the reuse from ever
+    /// naming a sequence number the window covers: `held_in`, checked
+    /// against that target's own sequence number and `[first, last]`,
+    /// could otherwise mistake it for one of the checkpoints still
+    /// protecting the handle. When no surviving checkpoint reaches that
+    /// far, the handle returns to the free list and the record leaves the
+    /// journal for good: no rollback can ever target a version at or after
+    /// this reuse again, so nothing could redo it either.
+    ///
+    /// Redoing scans the (typically short) undone list for an entry whose
+    /// window brackets `target_seq`: only a checkpoint in `[first, last]`
+    /// was created on the reuse's own branch, continuously, with no
+    /// intervening rollback of its own, so only such a checkpoint's root
+    /// can actually reference the handle's position — a checkpoint outside
+    /// that window may still cover the position by length alone (every
+    /// checkpoint younger than one that does, by the arena's own
+    /// nondecreasing-length invariant, does too), the same conservative
+    /// protection an ordinary dead entry carries, without its root
+    /// reaching the position at all. Rolling to such a checkpoint leaves
+    /// the entry exactly where it was: still parked, still checked lazily
+    /// against the registry's current state the next time a claim
+    /// considers it. A match is removed there and its journal record, if
+    /// not itself pruned meanwhile and still naming the same `reuse_seq`,
+    /// marked applied again — the `reuse_seq` check tells apart two records
+    /// that ever named the same handle, the older already superseded by a
+    /// later reuse of the same position.
+    ///
+    /// Every addition is checked against `budget` the same as every other
     /// one: a rollback that would have restored an entry past the ceiling
     /// instead leaves it allocated and untracked, the same safe direction as
     /// a death or a reuse the ceiling turns away when it first happens.
-    ///
-    /// A window rebuilt this way carries the registry's current sequence
-    /// number as its own death marker, standing in for a moment this handle
-    /// never actually died at, so that a later rollback all the way forward
-    /// to the checkpoint that motivated protecting it correctly finds the
-    /// handle live rather than still dead. Rolling back past that same
-    /// target a second time without ever reaching that checkpoint can then
-    /// find the marker already stale and drop the entry rather than
-    /// resurrecting or re-protecting it — the same safe undercount a reached
-    /// `budget` already allows elsewhere, never a slot counted both live and
-    /// reusable at once.
     pub(in crate::arena) fn undo_reuses_after(
         &mut self,
         target_seq: Seq,
@@ -99,31 +120,76 @@ impl<H: Handle> ReuseState<H> {
         registry: Option<&Registry>,
         budget: usize,
     ) {
-        while let Some(record) = self.reused.back() {
-            if record.reuse_seq <= target_seq {
+        let mut index = self.reused.len();
+        while index > 0 {
+            index -= 1;
+            if self.reused[index].reuse_seq <= target_seq {
                 break;
             }
-            let record = self.reused.pop_back().expect("the peek above found one");
-            self.tracked_bytes -= size_of::<ReuseRecord<H>>();
-
-            if let Some((_, _, death_seq)) = record.window
-                && death_seq > target_seq
-            {
+            if self.reused[index].undone {
                 continue;
             }
+            self.undo_reuse_at(index, target_seq, arena, registry, budget);
+        }
 
-            let idx = record.handle.probe().slot();
-            let still_protecting = registry.and_then(|registry| {
-                let protecting_seq = registry.oldest_held_at_or_after(record.reuse_seq)?;
-                let (first, last, next_seq) = registry
-                    .protection_at(arena, idx)
-                    .expect("a checkpoint at or after the reuse still reaches this position");
-                Some((first.max(protecting_seq), last, next_seq))
-            });
-            match still_protecting {
-                Some(window) => self.push_dead(record.handle, window, budget),
-                None => self.push_free(record.handle, budget),
+        let mut position = 0;
+        while position < self.undone.len() {
+            let entry = &self.undone[position];
+            if target_seq < entry.first || entry.last < target_seq {
+                position += 1;
+                continue;
             }
+            let entry = self.undone.remove(position);
+            self.tracked_bytes -= size_of::<UndoneReuse<H>>();
+            let slot = entry.handle.probe().slot();
+            if let Some(record) = self.reused.iter_mut().find(|record| {
+                record.handle.probe().slot() == slot && record.reuse_seq == entry.reuse_seq
+            }) {
+                record.undone = false;
+            }
+        }
+    }
+
+    /// Undoes the still-applied journal entry at `index`: see
+    /// [`undo_reuses_after`](Self::undo_reuses_after) for the rule this
+    /// implements.
+    fn undo_reuse_at(
+        &mut self,
+        index: usize,
+        target_seq: Seq,
+        arena: CheckpointArena,
+        registry: Option<&Registry>,
+        budget: usize,
+    ) {
+        let handle = self.reused[index].handle;
+        let reuse_seq = self.reused[index].reuse_seq;
+        if let Some((_, _, death_seq)) = self.reused[index].window
+            && death_seq > target_seq
+        {
+            self.reused.remove(index);
+            self.tracked_bytes -= size_of::<ReuseRecord<H>>();
+            return;
+        }
+
+        let slot = handle.probe().slot();
+        let still_protecting = registry.and_then(|registry| {
+            let protecting_seq = registry.oldest_held_at_or_after(reuse_seq)?;
+            let (first, last, _) = registry
+                .protection_at(arena, slot)
+                .expect("a checkpoint at or after the reuse still reaches this position");
+            Some((first.max(protecting_seq), last))
+        });
+        if let Some((first, last)) = still_protecting {
+            debug_assert!(
+                reuse_seq <= first,
+                "an undone entry's own window must start at or after its reuse"
+            );
+            self.push_undone(handle, reuse_seq, first, last, budget);
+            self.reused[index].undone = true;
+        } else {
+            self.push_free(handle, budget);
+            self.reused.remove(index);
+            self.tracked_bytes -= size_of::<ReuseRecord<H>>();
         }
     }
 
@@ -132,14 +198,15 @@ impl<H: Handle> ReuseState<H> {
     /// changes, so the report it bounds never lags behind a lowered ceiling.
     /// A raised or unchanged ceiling leaves every loop below a no-op.
     ///
-    /// Drops the journal first, then the dead and deferred deques, then the
-    /// free list: a journal entry only serves a future rollback's undo,
-    /// never a future allocation, so it costs the least reuse opportunity
-    /// to drop; a dead or deferred entry still needs its protection checked
-    /// before anything can claim it, while a free entry is reusable
-    /// immediately, so the free list is trimmed last. Within each, the
-    /// newest entry goes first — the journal, the dead deque and the
-    /// deferred deque are all approximated the same way
+    /// Drops the journal first, then the dead and deferred deques and the
+    /// undone list, then the free list: a journal entry only serves a
+    /// future rollback's undo, never a future allocation, so it costs the
+    /// least reuse opportunity to drop; a dead, deferred or undone entry
+    /// still needs its protection checked before anything can claim it,
+    /// while a free entry is reusable immediately, so the free list is
+    /// trimmed last. Within each, the newest entry goes first — the
+    /// journal, the dead deque, the deferred deque and the undone list are
+    /// all approximated the same way
     /// [`discard_deaths_after`](Self::discard_deaths_after) already walks
     /// them, from the back — and, since a free handle carries no timestamp
     /// of its own, the free list's highest-width bucket stands in for
@@ -154,6 +221,9 @@ impl<H: Handle> ReuseState<H> {
         }
         while self.tracking_bytes() > budget && self.deferred.pop_back().is_some() {
             self.tracked_bytes -= size_of::<DeadBlock<H>>();
+        }
+        while self.tracking_bytes() > budget && self.undone.pop().is_some() {
+            self.tracked_bytes -= size_of::<UndoneReuse<H>>();
         }
         while self.tracking_bytes() > budget {
             let Some((&width, bucket)) = self.free.iter_mut().next_back() else {
