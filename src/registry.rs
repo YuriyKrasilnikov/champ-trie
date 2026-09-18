@@ -25,6 +25,8 @@ use crate::ArenaCounts;
 use crate::checkpoint_error::CheckpointArena;
 
 mod handle;
+#[cfg(test)]
+mod race_probe;
 mod slots;
 
 pub use handle::Registration;
