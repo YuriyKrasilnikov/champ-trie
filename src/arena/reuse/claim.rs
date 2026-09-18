@@ -10,7 +10,7 @@ use crate::arena::EMPTY_BUCKET_RETENTION;
 use crate::registry::{Registry, Seq};
 
 use super::journal::UndoneReuse;
-use super::{Claim, DEAD_INSPECTION_BUDGET, DeadBlock, DeathWindow, Handle, ReuseState};
+use super::{Claim, DEAD_INSPECTION_BUDGET, DeadBlock, DeadGaps, DeathWindow, Handle, ReuseState};
 
 impl<H: Handle> ReuseState<H> {
     /// Adds `handle` to the free list, grouped by width, unless doing so
@@ -31,10 +31,18 @@ impl<H: Handle> ReuseState<H> {
     }
 
     /// Adds `handle` to the back of the dead deque with the given protection
-    /// `window`, unless doing so would push this state's tracking bytes past
-    /// `budget`. Used for a fresh death: [`try_reuse`] always inspects from
-    /// the front, so a new death takes its place at the end of the queue.
-    pub(super) fn push_dead(&mut self, handle: H, window: DeathWindow, budget: usize) {
+    /// `window` and `live_from` (see [`DeadBlock`]), unless doing so would
+    /// push this state's tracking bytes past `budget`. Used for a fresh
+    /// death: [`try_reuse`] always inspects from the front, so a new death
+    /// takes its place at the end of the queue.
+    pub(super) fn push_dead(
+        &mut self,
+        handle: H,
+        window: DeathWindow,
+        live_from: Seq,
+        gaps: DeadGaps,
+        budget: usize,
+    ) {
         if self.tracked_bytes + size_of::<DeadBlock<H>>() > budget {
             return;
         }
@@ -44,6 +52,8 @@ impl<H: Handle> ReuseState<H> {
             first,
             last,
             death_seq,
+            live_from,
+            gaps,
         });
         self.tracked_bytes += size_of::<DeadBlock<H>>();
     }
@@ -60,7 +70,14 @@ impl<H: Handle> ReuseState<H> {
     /// `death_seq` is at least this one's is, usually the very front,
     /// where every entry restored from a fresh, unswapped deque shares its
     /// death with the rest of the round [`try_reuse`] met it in.
-    fn push_dead_ordered(&mut self, handle: H, window: DeathWindow, budget: usize) {
+    pub(super) fn push_dead_ordered(
+        &mut self,
+        handle: H,
+        window: DeathWindow,
+        live_from: Seq,
+        gaps: DeadGaps,
+        budget: usize,
+    ) {
         if self.tracked_bytes + size_of::<DeadBlock<H>>() > budget {
             return;
         }
@@ -77,6 +94,8 @@ impl<H: Handle> ReuseState<H> {
                 first,
                 last,
                 death_seq,
+                live_from,
+                gaps,
             },
         );
         self.tracked_bytes += size_of::<DeadBlock<H>>();
@@ -188,7 +207,7 @@ impl<H: Handle> ReuseState<H> {
                 let window = (candidate.first, candidate.last, candidate.death_seq);
                 found = Some(Claim {
                     handle: candidate.handle,
-                    window: Some(window),
+                    window: Some((window, candidate.live_from, candidate.gaps)),
                     undone_origin: None,
                 });
             } else {
@@ -225,13 +244,21 @@ impl<H: Handle> ReuseState<H> {
     /// Settles a claim [`try_reuse`] handed out once the plan that claimed it
     /// has published: the reuse is journaled through
     /// [`record_reuse`](Self::record_reuse), within `budget`, so a later
-    /// rollback to a checkpoint created before this moment can undo it.
+    /// rollback to a checkpoint created before this moment can undo it. The
+    /// content this reuse just wrote is also live from this exact moment on,
+    /// so that a later, ordinary death of this same position — one no
+    /// rollback ever undoes this reuse before — records that as its own
+    /// `live_from` rather than assuming it has been live since before any
+    /// checkpoint existed.
     pub(in crate::arena) fn settle_claim(
         &mut self,
         claim: Claim<H>,
         registry: Option<&Registry>,
         budget: usize,
     ) {
+        if let Some(registry) = registry {
+            self.record_live_from(claim.handle, registry.next_seq(), DeadGaps::none(), budget);
+        }
         self.record_reuse(claim.handle, registry, claim.window, budget);
     }
 
@@ -251,7 +278,9 @@ impl<H: Handle> ReuseState<H> {
         }
         match claim.window {
             None => self.push_free(claim.handle, budget),
-            Some(window) => self.push_dead_ordered(claim.handle, window, budget),
+            Some((window, live_from, gaps)) => {
+                self.push_dead_ordered(claim.handle, window, live_from, gaps, budget);
+            }
         }
     }
 }

@@ -183,17 +183,24 @@ impl<K, V> ChampArena<K, V> {
         }
     }
 
-    /// Discards, in every arena, the dead entries whose death postdates
-    /// `target_seq`: a rollback to that checkpoint's sequence number
-    /// resurrects the blocks that died after it and were never reused. Also
-    /// undoes every reuse journaled after `target_seq`: the restored version
-    /// never asked for what a later reuse wrote.
+    /// Discards, in every arena, the dead entries live under `target_seq`:
+    /// a rollback to that checkpoint's sequence number resurrects exactly
+    /// the blocks its own restored version reaches. Also undoes every reuse
+    /// journaled after `target_seq`: the restored version never asked for
+    /// what a later reuse wrote. Finally, re-examines every position an
+    /// earlier rollback's own target found live against this one: one this
+    /// target does not reach the same way returns to being tracked dead,
+    /// rather than staying invisible to reuse under a version that never
+    /// asked for it either.
     pub fn discard_dead_after_rollback(&mut self, target_seq: Seq) {
         let budget = self.policy.dead_tracking_bytes;
         let registry = self.registry.get().map(|registry| &**registry);
-        self.reuse_nodes.discard_deaths_after(target_seq);
-        self.reuse_entries.discard_deaths_after(target_seq);
-        self.reuse_children.discard_deaths_after(target_seq);
+        self.reuse_nodes
+            .discard_deaths_after(target_seq, registry, budget);
+        self.reuse_entries
+            .discard_deaths_after(target_seq, registry, budget);
+        self.reuse_children
+            .discard_deaths_after(target_seq, registry, budget);
         self.reuse_nodes
             .undo_reuses_after(target_seq, CheckpointArena::Nodes, registry, budget);
         self.reuse_entries.undo_reuses_after(
@@ -204,6 +211,27 @@ impl<K, V> ChampArena<K, V> {
         );
         self.reuse_children.undo_reuses_after(
             target_seq,
+            CheckpointArena::Children,
+            registry,
+            budget,
+        );
+        self.reuse_nodes.demote_stale_revivals(
+            target_seq,
+            &self.nodes,
+            CheckpointArena::Nodes,
+            registry,
+            budget,
+        );
+        self.reuse_entries.demote_stale_revivals(
+            target_seq,
+            &self.entries,
+            CheckpointArena::Entries,
+            registry,
+            budget,
+        );
+        self.reuse_children.demote_stale_revivals(
+            target_seq,
+            &self.children,
             CheckpointArena::Children,
             registry,
             budget,

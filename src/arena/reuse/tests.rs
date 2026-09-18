@@ -9,19 +9,21 @@ use crate::{ArenaCounts, CheckpointArena};
 use super::journal::ReuseRecord;
 use super::{Claim, DeadBlock, ReuseState};
 
-/// `DeadBlock` holds a protection window of three `Seq`, `UndoneReuse` one
-/// `Seq` plus a two-`Seq` window: at `Seq`'s `u64` width, neither leaves
+/// `DeadBlock` holds a protection window of three `Seq` plus its own
+/// `live_from` and its two-stretch `gaps` (four more `Seq`), `UndoneReuse`
+/// one `Seq` plus a two-`Seq` window: at `Seq`'s `u64` width, neither leaves
 /// padding beyond the handle's own 8-byte alignment. `ReuseRecord` adds its
-/// `undone` flag to one `Seq` plus an `Option` of the three-`Seq` window,
-/// the flag itself padded out to the same 8-byte alignment.
+/// `undone` flag to one `Seq` plus an `Option` of the eight-`Seq`
+/// window-`live_from`-gaps tuple, the flag itself padded out to the same
+/// 8-byte alignment.
 #[test]
 fn dead_block_and_reuse_record_carry_the_u64_seq_width() {
-    assert_eq!(size_of::<DeadBlock<Idx<()>>>(), 40);
-    assert_eq!(size_of::<DeadBlock<Block<()>>>(), 48);
+    assert_eq!(size_of::<DeadBlock<Idx<()>>>(), 80);
+    assert_eq!(size_of::<DeadBlock<Block<()>>>(), 88);
     assert_eq!(size_of::<super::journal::UndoneReuse<Idx<()>>>(), 40);
     assert_eq!(size_of::<super::journal::UndoneReuse<Block<()>>>(), 48);
-    assert_eq!(size_of::<ReuseRecord<Idx<()>>>(), 64);
-    assert_eq!(size_of::<ReuseRecord<Block<()>>>(), 72);
+    assert_eq!(size_of::<ReuseRecord<Idx<()>>>(), 104);
+    assert_eq!(size_of::<ReuseRecord<Block<()>>>(), 112);
 }
 
 /// A collision entries block growing one key at a time from width 2 to 64
@@ -180,7 +182,7 @@ fn reuse_state_counters_match_a_recount_after_every_step() {
                 state.settle_claim(claim, None, budget);
             }
             5 => {
-                state.discard_deaths_after(Seq(rng.below_u64(next_seq)));
+                state.discard_deaths_after(Seq(rng.below_u64(next_seq)), None, budget);
             }
             6 => {
                 state.undo_reuses_after(
@@ -240,7 +242,11 @@ fn a_restored_dead_claim_returns_to_the_head_of_the_queue() {
     let head = state.dead.pop_front().expect("33 entries were just pushed");
     let claim = Claim {
         handle: head.handle,
-        window: Some((head.first, head.last, head.death_seq)),
+        window: Some((
+            (head.first, head.last, head.death_seq),
+            head.live_from,
+            head.gaps,
+        )),
         undone_origin: None,
     };
     state.restore_claim(claim, usize::MAX);
@@ -354,7 +360,7 @@ fn a_restored_claim_keeps_the_dead_deque_in_death_seq_order() {
         "restoring must reinsert by death_seq, not always at the front"
     );
 
-    state.discard_deaths_after(Seq(1));
+    state.discard_deaths_after(Seq(1), None, usize::MAX);
     assert_eq!(
         state.dead_order(),
         vec![older.slot()],

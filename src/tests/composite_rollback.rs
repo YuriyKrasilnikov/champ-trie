@@ -4,14 +4,16 @@
 //! target, and rollbacks after further mutations all arise naturally from
 //! the random schedule rather than being singled out as special cases.
 //!
-//! Three properties are checked after every step: every checkpoint this run
+//! Four properties are checked after every step: every checkpoint this run
 //! still holds restores exactly the content recorded at its creation; no
 //! free-list position is reachable from the current root or from any held
 //! checkpoint's own root, since nothing protects a free position at all;
-//! and no dead position is reachable from the current root — a dead
-//! position may still be exactly what an older held checkpoint's own root
-//! names, since that is what protecting it means, but it must never also be
-//! part of the live trie the current root reaches.
+//! no dead position is reachable from the current root — a dead position
+//! may still be exactly what an older held checkpoint's own root names,
+//! since that is what protecting it means, but it must never also be part
+//! of the live trie the current root reaches; and reusable plus live never
+//! exceeds what was allocated, an exact identity below the dead-tracking
+//! ceiling.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
@@ -124,6 +126,57 @@ fn assert_free_unreachable_from(
     assert!(
         dead_free.free.2.is_disjoint(&live_children),
         "{context}: a free child-block position is reachable"
+    );
+}
+
+/// Asserts that a live slot is never also counted reusable, in every arena:
+/// below the dead-tracking ceiling this holds as an exact identity, since a
+/// rollback's undo of a reuse a surviving checkpoint still needs is redone
+/// from the same journal record once a later rollback reaches a checkpoint
+/// that redo's own window names, leaving nothing allocated but untracked;
+/// reaching the ceiling can still turn an addition away, the same safe
+/// undercount it already allows elsewhere.
+fn check_reuse_accounting(map: &ChampMap<u64, u64>, seed: u64, step: u64) {
+    let report = map.memory_report();
+    let (nodes, entries, children) = map.arena_len();
+    let ceiling = map.memory_policy().dead_tracking_bytes;
+
+    let check = |dead_bytes: usize, reusable: usize, live: usize, allocated: usize, label: &str| {
+        if dead_bytes < ceiling {
+            assert_eq!(
+                reusable + live,
+                allocated,
+                "seed {seed} step {step}: below the ceiling, reusable plus \
+                 live must equal allocated {label}"
+            );
+        } else {
+            assert!(
+                reusable + live <= allocated,
+                "seed {seed} step {step}: a live {label} must not also be \
+                 counted reusable"
+            );
+        }
+    };
+    check(
+        report.dead_tracking_bytes.nodes,
+        report.reusable.nodes,
+        report.live.nodes,
+        nodes,
+        "nodes",
+    );
+    check(
+        report.dead_tracking_bytes.entries,
+        report.reusable.entries,
+        report.live.entries,
+        entries,
+        "entries",
+    );
+    check(
+        report.dead_tracking_bytes.children,
+        report.reusable.children,
+        report.live.children,
+        children,
+        "children",
     );
 }
 
@@ -318,6 +371,7 @@ fn run(seed: u64, steps: u64, policy: MemoryPolicy) -> (u64, u64) {
             "seed {seed} step {step}: map content drifted from the model"
         );
         check_dead_and_free(&map, &held, seed, step);
+        check_reuse_accounting(&map, seed, step);
         checkpoints_checked += verify_held_checkpoints(&mut map, &mut model, &mut held, seed, step);
     }
     (steps, checkpoints_checked)

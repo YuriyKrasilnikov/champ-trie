@@ -7,7 +7,7 @@ use std::mem::size_of;
 
 use crate::registry::{Registry, Seq};
 
-use super::{DeathWindow, Handle, ReuseState};
+use super::{DeadGaps, DeathWindow, Handle, ReuseState};
 
 /// One handle this state already handed back to an allocation, in the order
 /// the reuse happened.
@@ -17,11 +17,13 @@ pub(super) struct ReuseRecord<H> {
     /// checkpoint created strictly before this value undoes the reuse — the
     /// restored version was taken before the reuse happened.
     pub(super) reuse_seq: Seq,
-    /// The window that protected `handle` at its original death, when it
-    /// came from the dead deque; `None` when it came from the free list,
-    /// having died with no held checkpoint reaching its position — safe to
-    /// free again unconditionally once its reuse is undone.
-    pub(super) window: Option<DeathWindow>,
+    /// The window that protected `handle` at its original death, paired
+    /// with that death's own `live_from` and [`DeadGaps`] (see
+    /// [`DeadBlock`](super::DeadBlock)), when it came from the dead deque;
+    /// `None` when it came from the free list, having died with no held
+    /// checkpoint reaching its position — safe to free again
+    /// unconditionally once its reuse is undone.
+    pub(super) window: Option<(DeathWindow, Seq, DeadGaps)>,
     /// Whether a rollback has undone this reuse: the record itself stays in
     /// the journal either way, so a later rollback forward past `reuse_seq`
     /// again can find it and redo it, instead of the journal's only memory
@@ -68,7 +70,7 @@ impl<H: Handle> ReuseState<H> {
         &mut self,
         handle: H,
         registry: Option<&Registry>,
-        window: Option<DeathWindow>,
+        window: Option<(DeathWindow, Seq, DeadGaps)>,
         budget: usize,
     ) {
         let Some(registry) = registry else { return };

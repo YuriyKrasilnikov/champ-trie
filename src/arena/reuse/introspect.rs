@@ -12,13 +12,15 @@ use super::{DeadBlock, Handle, ReuseState};
 impl<H: Handle> ReuseState<H> {
     /// Recomputes [`tracking_bytes`](Self::tracking_bytes) from scratch by
     /// summing the dead deque, the deferred deque, the free lists, the
-    /// reuse journal and the undone list: the oracle a test checks
-    /// `tracked_bytes` against, never called by production code.
+    /// reuse journal, the undone list and the revived map: the oracle a
+    /// test checks `tracked_bytes` against, never called by production
+    /// code.
     pub(super) fn recomputed_tracking_bytes(&self) -> usize {
         (self.dead.len() + self.deferred.len()) * size_of::<DeadBlock<H>>()
             + self.free.values().map(Vec::len).sum::<usize>() * size_of::<H>()
             + self.reused.len() * size_of::<ReuseRecord<H>>()
             + self.undone.len() * size_of::<UndoneReuse<H>>()
+            + self.revived.len() * super::revived_entry_bytes::<H>()
     }
 
     /// Dead entries [`discard_deaths_after`](Self::discard_deaths_after) has
