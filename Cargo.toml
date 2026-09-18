@@ -44,6 +44,30 @@ as_conversions = "deny"
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
 
+[[test]]
+name = "batch_overlap_peak"
+harness = false
+
+[[test]]
+name = "batch_reserve_allocation"
+harness = false
+
+[[test]]
+name = "repeated_disjoint_batch_allocation"
+harness = false
+
+[[test]]
+name = "warmed_overwrite_allocation"
+harness = false
+
+[[test]]
+name = "warmed_overwrite_million_allocation"
+harness = false
+
+[[test]]
+name = "warmed_overwrite_scratch_ceiling"
+harness = false
+
 [[bench]]
 name = "construction"
 harness = false

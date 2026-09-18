@@ -8,10 +8,14 @@
 //! This lives outside `src/` for the same reason as
 //! `warmed_overwrite_allocation.rs`: counting allocations needs a
 //! `#[global_allocator]`, which needs `unsafe impl GlobalAlloc`, forbidden
-//! under `src/`. Both witnesses share one `#[test]` function and its one
-//! pair of `batch_extend` calls — a second, concurrently scheduled test in
-//! this file would allocate on its own thread and corrupt the shared
-//! allocation counter mid-measurement.
+//! under `src/`. Both checks share one `fn main` and its one pair of
+//! `batch_extend` calls: a second, concurrently running check in this file
+//! would allocate on its own and corrupt the shared allocation counter
+//! mid-measurement.
+//!
+//! Runs with `harness = false`: libtest schedules each test on its own
+//! spawned thread, and any allocation that thread performs while alive
+//! would count against the process-wide allocator installed below.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,7 +50,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-#[test]
 fn a_first_batch_costs_close_to_no_more_than_a_repeat() {
     // A fresh key is irreducibly new storage: even on the most warmed map,
     // inserting one allocates at least its own entry, so no batch shape
@@ -82,6 +85,7 @@ fn a_first_batch_costs_close_to_no_more_than_a_repeat() {
          more allocation events than the repeat, more than the pre-registered bound \
          (first={first}, repeat={repeat})"
     );
+    println!("check: first batch's cold-start tax over the repeat is within bound ... ok");
 
     // The repeat call is a warmed, full-overlap 100 000-entry overwrite
     // batch: every key already exists and every pool it needs — the plan's
@@ -94,4 +98,9 @@ fn a_first_batch_costs_close_to_no_more_than_a_repeat() {
         "a warmed 100 000-entry full-overlap overwrite batch performed {repeat} \
          allocation events, more than the pre-registered bound of 5"
     );
+    println!("check: warmed full-overlap overwrite batch is within its allocation bound ... ok");
+}
+
+fn main() {
+    a_first_batch_costs_close_to_no_more_than_a_repeat();
 }

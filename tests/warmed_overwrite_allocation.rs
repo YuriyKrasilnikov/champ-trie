@@ -5,6 +5,10 @@
 //! crate forbids unsafe code everywhere under `src/`, including its own test
 //! modules, so the counting allocator can only live in a separate crate that
 //! merely links against the public API, same as `examples/memprobe.rs`.
+//!
+//! Runs with `harness = false`: libtest schedules each test on its own
+//! spawned thread, and any allocation that thread performs while alive
+//! would count against the process-wide allocator installed below.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,7 +43,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-#[test]
 fn warmed_single_key_overwrite_allocates_nothing() {
     let mut map: ChampMap<u64, u64> = ChampMap::new();
     map.insert(1, 10);
@@ -53,4 +56,9 @@ fn warmed_single_key_overwrite_allocates_nothing() {
 
     assert_eq!(old, Some(30));
     assert_eq!(after, before, "a warmed overwrite must not allocate");
+    println!("check: warmed single-key overwrite allocates nothing ... ok");
+}
+
+fn main() {
+    warmed_single_key_overwrite_allocates_nothing();
 }

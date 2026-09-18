@@ -11,6 +11,10 @@
 //! ```text
 //! cargo test --release --test batch_overlap_peak -- --ignored
 //! ```
+//!
+//! Runs with `harness = false`: libtest schedules each test on its own
+//! spawned thread, and any allocation that thread performs while alive
+//! would count against the process-wide allocator installed below.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,8 +72,6 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-#[test]
-#[ignore = "release-only, million-entry workload; run with --release --ignored"]
 fn overwriting_a_million_keys_stays_within_the_registered_scratch_budget() {
     let count = 1_000_000_u64;
     let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter((0..count).map(|key| (key, key)));
@@ -127,4 +129,13 @@ fn overwriting_a_million_keys_stays_within_the_registered_scratch_budget() {
         distinctness_bits,
         pools,
     );
+    println!("check: overwriting a million keys stays within the registered scratch budget ... ok");
+}
+
+fn main() {
+    if std::env::args().any(|arg| arg == "--ignored") {
+        overwriting_a_million_keys_stays_within_the_registered_scratch_budget();
+    } else {
+        println!("skip: release-only, million-entry workload; run with --release -- --ignored");
+    }
 }

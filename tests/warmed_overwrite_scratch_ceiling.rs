@@ -9,6 +9,10 @@
 //! ```text
 //! cargo test --release --test warmed_overwrite_scratch_ceiling -- --ignored
 //! ```
+//!
+//! Runs with `harness = false`: libtest schedules each test on its own
+//! spawned thread, and any allocation that thread performs while alive
+//! would count against the process-wide allocator installed below.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,8 +47,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-#[test]
-#[ignore = "release-only, million-entry workload; run with --release --ignored"]
 fn a_low_ceiling_still_keeps_a_million_key_overwrite_warm() {
     let mut map: ChampMap<u64, u64> = ChampMap::build_from_iter((0..1_000_000_u64).map(|k| (k, k)));
     map.set_memory_policy(MemoryPolicy::new().with_retained_scratch_bytes(150_000));
@@ -64,4 +66,13 @@ fn a_low_ceiling_still_keeps_a_million_key_overwrite_warm() {
          under a retention ceiling far below the arena-proportional \
          distinctness bitmaps' own size"
     );
+    println!("check: a low retention ceiling still keeps a million-key overwrite warm ... ok");
+}
+
+fn main() {
+    if std::env::args().any(|arg| arg == "--ignored") {
+        a_low_ceiling_still_keeps_a_million_key_overwrite_warm();
+    } else {
+        println!("skip: release-only, million-entry workload; run with --release -- --ignored");
+    }
 }

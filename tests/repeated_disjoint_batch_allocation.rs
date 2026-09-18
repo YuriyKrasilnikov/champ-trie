@@ -16,6 +16,10 @@
 //! `batch_reserve_allocation.rs`: counting allocations needs a
 //! `#[global_allocator]`, which needs `unsafe impl GlobalAlloc`, forbidden
 //! under `src/`.
+//!
+//! Runs with `harness = false`: libtest schedules each test on its own
+//! spawned thread, and any allocation that thread performs while alive
+//! would count against the process-wide allocator installed below.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,7 +74,6 @@ const WARMUP_EVENTS_BOUND: usize = 800;
 /// Allocation events per key the steady-state batches may cost.
 const STEADY_STATE_PER_KEY_BOUND: f64 = 0.01;
 
-#[test]
 fn a_hundred_disjoint_batches_stay_within_the_per_key_allocation_bound() {
     let base: Vec<(u64, u64)> = (0..BASE_LEN).map(|key| (key, key)).collect();
     let batches: Vec<Vec<(u64, u64)>> = (0..BATCH_COUNT)
@@ -105,6 +108,7 @@ fn a_hundred_disjoint_batches_stay_within_the_per_key_allocation_bound() {
          {warmup_events} one-time warm-up allocation events, more than the pre-registered \
          bound of {WARMUP_EVENTS_BOUND}"
     );
+    println!("check: warm-up batches stay within the one-time allocation bound ... ok");
     assert!(
         steady_state_per_key <= STEADY_STATE_PER_KEY_BOUND,
         "batches {WARMUP_BATCHES}..{BATCH_COUNT} of {BATCH_LEN} disjoint fresh keys performed \
@@ -112,6 +116,11 @@ fn a_hundred_disjoint_batches_stay_within_the_per_key_allocation_bound() {
          ({steady_state_per_key:.6} per key), more than the pre-registered bound of \
          {STEADY_STATE_PER_KEY_BOUND}"
     );
+    println!("check: steady-state batches stay within the per-key allocation bound ... ok");
+}
+
+fn main() {
+    a_hundred_disjoint_batches_stay_within_the_per_key_allocation_bound();
 }
 
 /// `numerator / denominator` as an `f64`, computed without `as`: both
