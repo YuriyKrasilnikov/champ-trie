@@ -37,4 +37,5 @@ mod stress;
 mod sync;
 mod trace;
 mod traits;
+mod tree_history_model;
 mod truncation_matrix;
