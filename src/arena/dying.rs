@@ -79,7 +79,12 @@ fn settle_dying<H, I>(
 {
     for handle in dying {
         let idx = handle.probe().slot();
-        reuse.die(handle, protecting_window(registry, arena, idx), budget);
+        reuse.die(
+            handle,
+            protecting_window(registry, arena, idx),
+            registry,
+            budget,
+        );
     }
 }
 

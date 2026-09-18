@@ -15,6 +15,7 @@ mod dead_discard_scale;
 mod distinctness_bitmaps;
 mod equality;
 mod inplace;
+mod live_history_bound;
 mod memory_policy;
 mod memory_report;
 mod nfr;

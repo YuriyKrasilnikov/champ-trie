@@ -211,9 +211,7 @@ impl<H: Handle> ReuseState<H> {
     /// recorded here already.
     fn prune_forever_live(&mut self, oldest_held: Option<Seq>) {
         let forever_live = |live_from: Seq, gaps: &DeadGaps| {
-            oldest_held.is_none_or(|oldest| {
-                live_from <= oldest && gaps.0.iter().all(|&(_, end)| end <= oldest)
-            })
+            oldest_held.is_none_or(|oldest| live_from <= oldest) && gaps.all_end_by(oldest_held)
         };
         let stale: Vec<_> = self
             .live_history

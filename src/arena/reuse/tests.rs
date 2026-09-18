@@ -31,7 +31,7 @@ fn a_block_freed_once_per_width_leaves_one_bucket_per_live_width() {
 
     for width in 2..=64_usize {
         let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
-        state.die(block, None, usize::MAX);
+        state.die(block, None, None, usize::MAX);
     }
 
     assert_eq!(
@@ -54,7 +54,7 @@ fn reclaiming_every_live_width_stays_within_the_retention_bound() {
 
     for width in 2..=64_usize {
         let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
-        state.die(block, None, usize::MAX);
+        state.die(block, None, None, usize::MAX);
     }
 
     for width in (2..=64_usize).rev() {
@@ -87,7 +87,7 @@ fn a_growing_then_shrinking_bucket_stays_within_the_retention_bound() {
 
     for width in 2..=MAX_WIDTH {
         let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
-        state.die(block, None, usize::MAX);
+        state.die(block, None, None, usize::MAX);
     }
 
     let mut live_widths = MAX_WIDTH - 1;
@@ -153,14 +153,14 @@ fn reuse_state_counters_match_a_recount_after_every_step() {
             0 => {
                 let width = 1 + rng.below(48);
                 let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
-                state.die(block, None, budget);
+                state.die(block, None, None, budget);
             }
             1 => {
                 let width = 1 + rng.below(48);
                 let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
                 let seq = Seq(next_seq);
                 next_seq += 1;
-                state.die(block, Some((seq, seq, seq)), budget);
+                state.die(block, Some((seq, seq, seq)), None, budget);
             }
             2 => {
                 let width = 1 + rng.below(48);
@@ -227,7 +227,7 @@ fn a_restored_dead_claim_returns_to_the_head_of_the_queue() {
 
     for _ in 0..33 {
         let handle = arena.alloc(0);
-        state.die(handle, Some(window), usize::MAX);
+        state.die(handle, Some(window), None, usize::MAX);
     }
 
     let before = state.dead_order();
@@ -268,10 +268,10 @@ fn a_repeatedly_restored_matching_claim_settles_by_the_documented_bound() {
     let window = (Seq(0), Seq(0), Seq(1));
 
     let one = arena.alloc_block(std::iter::repeat_n(0_u64, 1));
-    state.die(one, Some(window), usize::MAX);
+    state.die(one, Some(window), None, usize::MAX);
     for _ in 0..31 {
         let two = arena.alloc_block(std::iter::repeat_n(0_u64, 2));
-        state.die(two, Some(window), usize::MAX);
+        state.die(two, Some(window), None, usize::MAX);
     }
     assert_eq!(state.dead_order().len(), 32);
 
@@ -321,10 +321,16 @@ fn a_restored_claim_keeps_the_dead_deque_in_death_seq_order() {
     state.die(
         older,
         Some((ticket.seq(), ticket.seq(), Seq(1))),
+        Some(&registry),
         usize::MAX,
     );
     let newer = arena.alloc(0);
-    state.die(newer, Some((Seq(5), Seq(5), Seq(2))), usize::MAX);
+    state.die(
+        newer,
+        Some((Seq(5), Seq(5), Seq(2))),
+        Some(&registry),
+        usize::MAX,
+    );
     assert_eq!(
         state.dead_order(),
         vec![older.slot(), newer.slot()],

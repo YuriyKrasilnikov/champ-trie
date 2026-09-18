@@ -73,6 +73,14 @@ impl DeadGaps {
             .retain(|&(start, end)| registry.held_in(start, Seq(end.0 - 1)));
     }
 
+    /// Whether every stretch here ends at or before `oldest_held`, trivially
+    /// true when nothing is held at all: paired with the entry's own
+    /// `live_from` at or before `oldest_held` too, this means no checkpoint
+    /// currently held or created hereafter can ever land inside one.
+    pub(super) fn all_end_by(&self, oldest_held: Option<Seq>) -> bool {
+        oldest_held.is_none_or(|oldest| self.0.iter().all(|&(_, end)| end <= oldest))
+    }
+
     fn coalesce(&mut self) {
         self.0.sort_unstable();
         let mut merged: Vec<(Seq, Seq)> = Vec::with_capacity(self.0.len());

@@ -156,6 +156,13 @@ impl<K, V> ChampMap<K, V> {
         self.store.budget_evictions()
     }
 
+    /// Positions each arena currently records in `live_history`, nodes then
+    /// entries then children.
+    #[cfg(test)]
+    pub(crate) fn live_history_len(&self) -> (usize, usize, usize) {
+        self.store.live_history_len()
+    }
+
     /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
     /// entries then children.
     #[cfg(test)]

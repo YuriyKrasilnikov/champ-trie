@@ -49,6 +49,14 @@ impl<H: Handle> ReuseState<H> {
         (self.dead.capacity(), self.deferred.capacity())
     }
 
+    /// Positions currently recorded in `live_history`: the oracle a test
+    /// checks stays bounded by the reuses since the currently held
+    /// checkpoint, rather than growing with every reuse a workload that
+    /// never rolls back has ever settled.
+    pub(in crate::arena) fn live_history_len(&self) -> usize {
+        self.live_history.len()
+    }
+
     /// Width buckets currently held in the free list, empty ones kept warm
     /// under `EMPTY_BUCKET_RETENTION` included: exercises that the total
     /// never exceeds live widths by more than that bound, however the set

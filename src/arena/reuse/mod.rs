@@ -61,7 +61,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use safe_bump::{Arena, Block, Idx};
 
-use crate::registry::Seq;
+use crate::registry::{Registry, Seq};
 
 mod claim;
 mod gaps;
@@ -390,7 +390,20 @@ impl<H: Handle> ReuseState<H> {
     /// again has been live, continuously, since the recorded `live_from`,
     /// modulo the stretches it carries. A position with no such entry has
     /// been live since before any checkpoint existed, with no stretches.
-    pub(super) fn die(&mut self, handle: H, window: Option<DeathWindow>, budget: usize) {
+    ///
+    /// Also advances [`prune_live_history_front`](Self::prune_live_history_front)
+    /// against `registry`'s current oldest held sequence number, the same
+    /// incremental sweep [`settle_claim`](Self::settle_claim) runs: a
+    /// workload that never rolls back still wants `live_history` bounded by
+    /// however much of it is not yet provably live forever, not by however
+    /// many reuses have ever settled.
+    pub(super) fn die(
+        &mut self,
+        handle: H,
+        window: Option<DeathWindow>,
+        registry: Option<&Registry>,
+        budget: usize,
+    ) {
         let (live_from, gaps) = self
             .live_history_remove(handle.probe())
             .map_or((Seq(0), DeadGaps::none()), |(_, live_from, gaps)| {
@@ -399,6 +412,45 @@ impl<H: Handle> ReuseState<H> {
         match window {
             None => self.push_free(handle, budget),
             Some(window) => self.push_dead(handle, window, live_from, gaps, budget),
+        }
+        self.prune_live_history_front(registry.and_then(Registry::oldest_held_seq));
+    }
+
+    /// Pops the front of `live_from_index` while every position sharing that
+    /// `live_from` is provably live under every checkpoint that could ever
+    /// be held or created hereafter: `live_from` at or before `oldest_held`
+    /// — guaranteed by the loop's own front, since `live_from_index` is
+    /// ordered — and, for each such position, every one of its own
+    /// stretches ending at or before `oldest_held` too. `None` means no
+    /// checkpoint is held at all, so every position qualifies at once.
+    ///
+    /// Stops at the first `live_from` bucket holding a position not (yet)
+    /// provably so: such a position's own fate can only change by dying
+    /// outright, through [`die`](Self::die), or by `oldest_held` moving far
+    /// enough past its own stretches, so a later call resumes exactly where
+    /// this one left off. Amortized O(popped) per call, the same front-only
+    /// bound the deleted reuse-undo record itself kept.
+    fn prune_live_history_front(&mut self, oldest_held: Option<Seq>) {
+        while let Some(&live_from) = self.live_from_index.keys().next() {
+            if oldest_held.is_some_and(|oldest| live_from > oldest) {
+                break;
+            }
+            let positions = self.live_from_index[&live_from].clone();
+            let mut blocked = false;
+            for probe in positions {
+                let prunable = self
+                    .live_history
+                    .get(&probe)
+                    .is_some_and(|entry| entry.gaps.all_end_by(oldest_held));
+                if prunable {
+                    self.live_history_remove(probe);
+                } else {
+                    blocked = true;
+                }
+            }
+            if blocked {
+                break;
+            }
         }
     }
 

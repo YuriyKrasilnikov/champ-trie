@@ -56,6 +56,16 @@ impl<K, V> ChampArena<K, V> {
         ]
     }
 
+    /// Positions each arena currently records in `live_history`, nodes then
+    /// entries then children.
+    pub(crate) fn live_history_len(&self) -> (usize, usize, usize) {
+        (
+            self.reuse_nodes.live_history_len(),
+            self.reuse_entries.live_history_len(),
+            self.reuse_children.live_history_len(),
+        )
+    }
+
     /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
     /// entries then children: the oracle a test checks the documented
     /// `⌈reserved / 64⌉`-plus-minimum bound against.
