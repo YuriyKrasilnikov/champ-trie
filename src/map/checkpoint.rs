@@ -97,7 +97,8 @@ impl<K, V> ChampMap<K, V> {
             .map_or(0, |registry| registry.visited())
     }
 
-    /// Calls the registry's `protection_at` has answered so far.
+    /// Calls the registry's `protection_at` or `protection_at_or_after` has
+    /// answered so far.
     #[cfg(test)]
     pub(crate) fn registry_protection_probes(&self) -> u64 {
         self.store

@@ -59,7 +59,10 @@ impl<H: Handle> ReuseState<H> {
     /// names is one that reaches it. `arena` names which of the registry's
     /// three per-arena lengths this state's own handles are positions into,
     /// and `registry` must be the one these reuses were journaled against,
-    /// already pruned of every checkpoint this rollback discards.
+    /// already pruned of every checkpoint this rollback discards but still
+    /// holding the rollback's own target: every `protection_at_or_after`
+    /// query this walk makes answers against that same, still-registered
+    /// target, not one released out from under it.
     ///
     /// The journal record survives an undo instead of leaving with it, so a
     /// later rollback forward past `reuse_seq` again finds it and redoes it
@@ -172,13 +175,9 @@ impl<H: Handle> ReuseState<H> {
         }
 
         let slot = handle.probe().slot();
-        let still_protecting = registry.and_then(|registry| {
-            let protecting_seq = registry.oldest_held_at_or_after(reuse_seq)?;
-            let (first, last, _) = registry
-                .protection_at(arena, slot)
-                .expect("a checkpoint at or after the reuse still reaches this position");
-            Some((first.max(protecting_seq), last))
-        });
+        let still_protecting = registry
+            .and_then(|registry| registry.protection_at_or_after(arena, slot, reuse_seq))
+            .map(|(first, last, _)| (first, last));
         if let Some((first, last)) = still_protecting {
             debug_assert!(
                 reuse_seq <= first,

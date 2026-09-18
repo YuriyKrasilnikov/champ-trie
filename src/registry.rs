@@ -288,13 +288,6 @@ impl Registry {
         self.locked(|slots| slots.held_seqs.range(first..=last).next().is_some())
     }
 
-    /// Sequence number of the oldest held, undiscarded checkpoint with a
-    /// sequence number at or after `seq`, or `None` when none does. O(log
-    /// H): one range probe of the ordered set of held sequence numbers.
-    pub fn oldest_held_at_or_after(&self, seq: Seq) -> Option<Seq> {
-        self.locked(|slots| slots.held_seqs.range(seq..).next().copied())
-    }
-
     /// Sequence number of the oldest held, undiscarded checkpoint whose
     /// saved length in `arena` exceeds `idx`, or `None` when none does.
     ///
@@ -354,6 +347,39 @@ impl Registry {
                 .expect("the tail's saved length covers idx, so some held record's does too");
             let last = slots.records[slots.tail].seq;
             Some((first, last, slots.next_seq))
+        })
+    }
+
+    /// Like [`protection_at`](Self::protection_at), but the oldest sequence
+    /// number the result names is never below `seq`: `None` under the same
+    /// condition `protection_at` returns `None` under, or when no held,
+    /// undiscarded checkpoint has a sequence number at or after `seq`
+    /// either. One lock acquisition answers both conditions together,
+    /// where a caller that needs this floor would otherwise take the lock
+    /// twice — once for a range probe of the held sequence numbers, once
+    /// for `protection_at` itself — and could read two different, if each
+    /// individually consistent, snapshots of the held set across the two.
+    pub fn protection_at_or_after(
+        &self,
+        arena: CheckpointArena,
+        idx: usize,
+        seq: Seq,
+    ) -> Option<(Seq, Seq, Seq)> {
+        self.locked(|slots| {
+            #[cfg(test)]
+            {
+                slots.probes += 1;
+            }
+            if idx >= arena_lens(slots.tail_lens(), arena) {
+                return None;
+            }
+            let floor = slots.held_seqs.range(seq..).next().copied()?;
+            let first = slots
+                .by_len
+                .oldest_above(arena, idx)
+                .expect("the tail's saved length covers idx, so some held record's does too");
+            let last = slots.records[slots.tail].seq;
+            Some((first.max(floor), last, slots.next_seq))
         })
     }
 
