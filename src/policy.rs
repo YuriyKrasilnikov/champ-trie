@@ -20,8 +20,8 @@ pub struct MemoryPolicy {
     /// drops every one of those buffers instead of keeping it warm for the
     /// next call. The three per-arena distinctness bitmaps are not governed
     /// by this ceiling: their size follows the arena's own reserved slots —
-    /// one bit per slot, at most `⌈reserved / 8⌉` bytes each plus the
-    /// vector's minimum — not any one plan, so they stay warm regardless of
+    /// one bit per slot, at most the larger of `⌈reserved / 8⌉` bytes and
+    /// 32 bytes each — not any one plan, so they stay warm regardless of
     /// how this field is set.
     pub retained_scratch_bytes: usize,
     /// Ceiling, in bytes, on each arena's own dead-block and reuse

@@ -140,4 +140,11 @@ impl<K, V> ChampMap<K, V> {
     pub(crate) fn dead_discard_visited(&self) -> (u64, u64, u64) {
         self.store.dead_discard_visited()
     }
+
+    /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
+    /// entries then children.
+    #[cfg(test)]
+    pub(crate) fn distinctness_bitmap_words(&self) -> [(usize, usize); 3] {
+        self.store.distinctness_bitmap_words()
+    }
 }

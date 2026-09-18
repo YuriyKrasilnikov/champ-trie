@@ -10,6 +10,7 @@ mod collision;
 mod completeness;
 mod composite_rollback;
 mod dead_discard_scale;
+mod distinctness_bitmaps;
 mod inplace;
 mod memory_policy;
 mod memory_report;

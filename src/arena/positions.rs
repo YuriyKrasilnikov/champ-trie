@@ -31,4 +31,21 @@ impl<K, V> ChampArena<K, V> {
             self.reuse_children.discard_visited(),
         )
     }
+
+    /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
+    /// entries then children: the oracle a test checks the documented
+    /// `⌈reserved / 64⌉`-plus-minimum bound against.
+    pub(crate) fn distinctness_bitmap_words(&self) -> [(usize, usize); 3] {
+        [
+            (self.node_patch_bits.capacity(), self.node_patch_bits.len()),
+            (
+                self.entry_target_bits.capacity(),
+                self.entry_target_bits.len(),
+            ),
+            (
+                self.child_patch_bits.capacity(),
+                self.child_patch_bits.len(),
+            ),
+        ]
+    }
 }

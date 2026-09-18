@@ -42,6 +42,11 @@ pub(super) struct SlotBits {
 /// Bits held by one word of a [`SlotBits`].
 const BITS_PER_WORD: usize = 64;
 
+/// Words a [`SlotBits`] reserves even for a handful of slots: below this,
+/// growing one word at a time under `Vec`'s own amortized doubling would
+/// already reserve more than the bits in use call for.
+const MIN_WORDS: usize = 4;
+
 impl SlotBits {
     pub(super) const fn new() -> Self {
         Self { words: Vec::new() }
@@ -52,13 +57,43 @@ impl SlotBits {
         self.words.capacity()
     }
 
-    /// Sets the bit for `slot`, growing the backing storage one word at a
-    /// time if `slot` falls past it, and reports whether the bit was
-    /// already set.
+    /// Words the backing storage's current length spans, test builds only:
+    /// the oracle [`capacity`](Self::capacity) is checked against.
+    #[cfg(test)]
+    pub(super) const fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Reserves exactly enough capacity to name any slot below
+    /// `arena_len` without a further reallocation, or the `MIN_WORDS`
+    /// floor if that comes to fewer. Called once per plan, before its own
+    /// distinctness scan below names anything: a plan naming many slots a
+    /// prior one never reached then costs this one reservation instead of
+    /// one for every word [`set`](Self::set)'s own bit-setting loop
+    /// crosses into as it goes, the difference between the word count
+    /// this converges to depending only on the highest slot ever named,
+    /// and the count of separate reservations it took to get there.
+    pub(super) fn reserve_for(&mut self, arena_len: usize) {
+        let target = arena_len.div_ceil(BITS_PER_WORD).max(MIN_WORDS);
+        if target > self.words.capacity() {
+            self.words.reserve_exact(target - self.words.len());
+        }
+    }
+
+    /// Sets the bit for `slot`, growing the backing storage if `slot`
+    /// falls past it — [`reserve_for`](Self::reserve_for) already covers
+    /// every slot an arena's current length allows, so this only ever
+    /// reallocates for a slot named past that, which never happens through
+    /// [`assert_distinct`] — and reports whether the bit was already set.
     fn set(&mut self, slot: usize) -> bool {
         let word = slot / BITS_PER_WORD;
         if word >= self.words.len() {
-            self.words.resize(word + 1, 0);
+            let needed = word + 1;
+            if needed > self.words.capacity() {
+                let target = needed.max(MIN_WORDS);
+                self.words.reserve_exact(target - self.words.len());
+            }
+            self.words.resize(needed, 0);
         }
         let bit = 1_u64 << (slot % BITS_PER_WORD);
         let already = self.words[word] & bit != 0;
@@ -167,6 +202,9 @@ impl<K, V> ChampArena<K, V> {
             );
         }
 
+        if !self.entry_targets.is_empty() {
+            self.entry_target_bits.reserve_for(self.entries.len());
+        }
         let entry_targets = &self.entry_targets;
         assert_distinct(
             &mut self.entry_target_bits,
@@ -178,6 +216,9 @@ impl<K, V> ChampArena<K, V> {
         let fingerprint_patches = &self.fingerprint_patches;
         let node_patches = &self.node_patches;
         let fingerprint_len = fingerprint_patches.len();
+        if fingerprint_len + node_patches.len() > 0 {
+            self.node_patch_bits.reserve_for(self.nodes.len());
+        }
         assert_distinct(
             &mut self.node_patch_bits,
             fingerprint_len + node_patches.len(),
@@ -191,6 +232,9 @@ impl<K, V> ChampArena<K, V> {
             "planned node writes must name distinct slots",
         );
 
+        if !self.child_patches.is_empty() {
+            self.child_patch_bits.reserve_for(self.children.len());
+        }
         let child_patches = &self.child_patches;
         assert_distinct(
             &mut self.child_patch_bits,

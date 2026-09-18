@@ -154,11 +154,12 @@ impl ScratchCounts {
     }
 
     /// Bytes reserved by the three per-arena distinctness bitmaps: one bit
-    /// per slot up to the highest slot a plan has ever named there, rounded
-    /// up to the bitmap's word capacity, so at most `⌈reserved / 8⌉` bytes
-    /// per arena plus the vector's minimum, where `reserved` is that arena's
-    /// reserved slot count. Their size follows the arena, not any one plan,
-    /// so `MemoryPolicy::retained_scratch_bytes` does not bound this sum.
+    /// per slot up to the highest slot a plan has ever named there, its own
+    /// word capacity exactly that many words, or four if that comes to
+    /// fewer, so at most the larger of `⌈reserved / 8⌉` bytes and 32 bytes
+    /// per arena, where `reserved` is that arena's reserved slot count.
+    /// Their size follows the arena, not any one plan, so
+    /// `MemoryPolicy::retained_scratch_bytes` does not bound this sum.
     #[must_use]
     pub const fn distinctness_bitmap_bytes(self) -> usize {
         self.entry_target_bits.bytes()
