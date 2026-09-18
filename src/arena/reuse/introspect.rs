@@ -29,6 +29,15 @@ impl<H: Handle> ReuseState<H> {
         self.discard_visited
     }
 
+    /// The dead deque's and the deferred deque's own reserved capacity, in
+    /// entries: the oracle a test checks stays bounded by how many entries
+    /// the two together actually hold, and that the deque
+    /// [`try_reuse`](Self::try_reuse) just emptied by swapping reads back
+    /// as zero.
+    pub(in crate::arena) fn dead_and_deferred_capacity(&self) -> (usize, usize) {
+        (self.dead.capacity(), self.deferred.capacity())
+    }
+
     /// Width buckets currently held in the free list, empty ones kept warm
     /// under `EMPTY_BUCKET_RETENTION` included: exercises that the total
     /// never exceeds live widths by more than that bound, however the set

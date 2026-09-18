@@ -2,6 +2,7 @@
 //! undone list, and reversing that claim if the plan that took it discards
 //! instead of committing.
 
+use std::collections::VecDeque;
 use std::mem::size_of;
 
 use safe_bump::Arena;
@@ -148,7 +149,11 @@ impl<H: Handle> ReuseState<H> {
     /// the back of the deferred deque for a later attempt, keeping the dead
     /// deque itself in nondecreasing `death_seq` order. Once the dead deque
     /// empties this way, it swaps with the deferred one, so the candidates
-    /// deferred this round become the next round's own inspection order.
+    /// deferred this round become the next round's own inspection order,
+    /// and the now-empty deque left behind — carrying whatever capacity the
+    /// side it swapped from had reserved — releases that reservation, so
+    /// the pair together never holds more than one round's own capacity
+    /// plus whatever the newly active side grows to next.
     /// A candidate promoted or deferred this way, rather than matched, is
     /// not part of the returned [`Claim`]: see its documentation for what
     /// [`restore_claim`](Self::restore_claim) does and does not undo.
@@ -216,6 +221,7 @@ impl<H: Handle> ReuseState<H> {
         }
         if self.dead.is_empty() {
             std::mem::swap(&mut self.dead, &mut self.deferred);
+            self.deferred = VecDeque::new();
         }
         if found.is_some() {
             return found;

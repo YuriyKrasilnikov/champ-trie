@@ -141,6 +141,13 @@ impl<K, V> ChampMap<K, V> {
         self.store.dead_discard_visited()
     }
 
+    /// Each arena's dead deque and deferred deque own reserved capacity, in
+    /// entries, nodes then entries then children.
+    #[cfg(test)]
+    pub(crate) fn dead_and_deferred_capacity(&self) -> [(usize, usize); 3] {
+        self.store.dead_and_deferred_capacity()
+    }
+
     /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
     /// entries then children.
     #[cfg(test)]
