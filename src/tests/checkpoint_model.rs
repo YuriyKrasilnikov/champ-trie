@@ -60,6 +60,7 @@ fn check_agreement(
     model: &BTreeMap<u64, u64>,
     held: &[Held],
     epoch: u64,
+    step: u64,
 ) {
     assert_eq!(contents(map), *model, "map contents must match the model");
     assert_eq!(map.len(), model.len());
@@ -107,26 +108,51 @@ fn check_agreement(
     assert_eq!(report.live.entries, map.len());
     let (nodes, entries, children) = map.arena_len();
     let reusable = report.reusable;
+    let ceiling = map.memory_policy().dead_tracking_bytes;
     // A live slot is never also offered back for reuse: reusable plus live
-    // never exceeds what was allocated, in every arena. A slot a rollback
-    // re-protects for a still-surviving, newer checkpoint rather than
-    // resurrecting or freeing outright can later sit allocated but untracked
-    // by either count, once a further rollback moves past that newer
-    // checkpoint's own window without ever restoring it — the same safe
-    // undercount a reached dead-tracking ceiling already allows elsewhere —
-    // so the two sides need not always be exactly equal.
-    assert!(
-        reusable.nodes + report.live.nodes <= nodes,
-        "a live node must not also be counted reusable"
-    );
-    assert!(
-        reusable.entries + report.live.entries <= entries,
-        "a live entry must not also be counted reusable"
-    );
-    assert!(
-        reusable.children + report.live.children <= children,
-        "a live child block must not also be counted reusable"
-    );
+    // never exceeds what was allocated, in every arena. Below the
+    // dead-tracking ceiling this holds as an exact identity — a rollback's
+    // undo of a reuse a surviving checkpoint still needs is redone, from
+    // the same journal record, once a later rollback reaches that
+    // checkpoint again, so nothing is left allocated but untracked;
+    // reaching the ceiling can still turn an addition away, the same safe
+    // undercount it already allows elsewhere.
+    if report.dead_tracking_bytes.nodes < ceiling {
+        assert_eq!(
+            reusable.nodes + report.live.nodes,
+            nodes,
+            "step {step}: below the ceiling, reusable plus live must equal allocated nodes"
+        );
+    } else {
+        assert!(
+            reusable.nodes + report.live.nodes <= nodes,
+            "a live node must not also be counted reusable"
+        );
+    }
+    if report.dead_tracking_bytes.entries < ceiling {
+        assert_eq!(
+            reusable.entries + report.live.entries,
+            entries,
+            "step {step}: below the ceiling, reusable plus live must equal allocated entries"
+        );
+    } else {
+        assert!(
+            reusable.entries + report.live.entries <= entries,
+            "a live entry must not also be counted reusable"
+        );
+    }
+    if report.dead_tracking_bytes.children < ceiling {
+        assert_eq!(
+            reusable.children + report.live.children,
+            children,
+            "step {step}: below the ceiling, reusable plus live must equal allocated children"
+        );
+    } else {
+        assert!(
+            reusable.children + report.live.children <= children,
+            "a live child block must not also be counted reusable"
+        );
+    }
     assert_eq!(
         map.tracer().user_code_in_write,
         0,
@@ -231,7 +257,7 @@ fn run(seed: u64, steps: u64) {
                 }
             }
         }
-        check_agreement(&map, &model, &held, epoch);
+        check_agreement(&map, &model, &held, epoch, step);
     }
     assert!(
         rollbacks > 0 && rejected > 0,
