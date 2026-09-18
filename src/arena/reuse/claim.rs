@@ -48,23 +48,37 @@ impl<H: Handle> ReuseState<H> {
         self.tracked_bytes += size_of::<DeadBlock<H>>();
     }
 
-    /// Adds `handle` to the front of the dead deque with the given
-    /// protection `window`, unless doing so would push this state's tracking
-    /// bytes past `budget`. Used only by [`restore_claim`](Self::restore_claim):
-    /// a claim taken from the dead deque always came from the front, so
-    /// restoring it there puts it back exactly where [`try_reuse`]'s bounded
-    /// inspection window will reach it again.
-    fn push_dead_front(&mut self, handle: H, window: DeathWindow, budget: usize) {
+    /// Reinserts `handle` into the dead deque at the position its own
+    /// `death_seq` keeps the deque's nondecreasing order at, ahead of
+    /// every entry sharing that same `death_seq`, unless doing so would
+    /// push this state's tracking bytes past `budget`. Used only by
+    /// [`restore_claim`](Self::restore_claim): a claim taken from the dead
+    /// deque always came from the front of that deque as it stood at the
+    /// time, but [`try_reuse`] can have swapped the deferred deque in
+    /// behind it since, so the front is not always where this handle's
+    /// own `death_seq` belongs any more — the first entry whose own
+    /// `death_seq` is at least this one's is, usually the very front,
+    /// where every entry restored from a fresh, unswapped deque shares its
+    /// death with the rest of the round [`try_reuse`] met it in.
+    fn push_dead_ordered(&mut self, handle: H, window: DeathWindow, budget: usize) {
         if self.tracked_bytes + size_of::<DeadBlock<H>>() > budget {
             return;
         }
         let (first, last, death_seq) = window;
-        self.dead.push_front(DeadBlock {
-            handle,
-            first,
-            last,
-            death_seq,
-        });
+        let position = self
+            .dead
+            .iter()
+            .position(|d| d.death_seq >= death_seq)
+            .unwrap_or(self.dead.len());
+        self.dead.insert(
+            position,
+            DeadBlock {
+                handle,
+                first,
+                last,
+                death_seq,
+            },
+        );
         self.tracked_bytes += size_of::<DeadBlock<H>>();
     }
 
@@ -221,15 +235,15 @@ impl<H: Handle> ReuseState<H> {
         self.record_reuse(claim.handle, registry, claim.window, budget);
     }
 
-    /// Returns a claim [`try_reuse`] handed out to the structure and
-    /// position it came from, unclaimed: the free list when it carried no
-    /// window and came from there, the front of the dead deque under its
-    /// original window when it came from there, or the undone list under
-    /// its own `(reuse_seq, first, last)` when it came from there. Used
-    /// when the plan that claimed it discards instead of committing.
-    /// Reverses exactly this one claim; see [`Claim`]'s documentation for
-    /// what the same [`try_reuse`] call may also have done to other
-    /// candidates, which this does not touch.
+    /// Returns a claim [`try_reuse`] handed out to the structure it came
+    /// from, unclaimed: the free list when it carried no window and came
+    /// from there, the dead deque under its original window and
+    /// `death_seq`-ordered position when it came from there, or the
+    /// undone list under its own `(reuse_seq, first, last)` when it came
+    /// from there. Used when the plan that claimed it discards instead of
+    /// committing. Reverses exactly this one claim; see [`Claim`]'s
+    /// documentation for what the same [`try_reuse`] call may also have
+    /// done to other candidates, which this does not touch.
     pub(in crate::arena) fn restore_claim(&mut self, claim: Claim<H>, budget: usize) {
         if let Some((reuse_seq, first, last)) = claim.undone_origin {
             self.push_undone(claim.handle, reuse_seq, first, last, budget);
@@ -237,7 +251,7 @@ impl<H: Handle> ReuseState<H> {
         }
         match claim.window {
             None => self.push_free(claim.handle, budget),
-            Some(window) => self.push_dead_front(claim.handle, window, budget),
+            Some(window) => self.push_dead_ordered(claim.handle, window, budget),
         }
     }
 }

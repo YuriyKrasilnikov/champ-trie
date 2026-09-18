@@ -2,9 +2,9 @@ use std::mem::size_of;
 
 use safe_bump::{Arena, Block, Idx};
 
-use crate::CheckpointArena;
 use crate::arena::EMPTY_BUCKET_RETENTION;
-use crate::registry::Seq;
+use crate::registry::{Registry, Seq};
+use crate::{ArenaCounts, CheckpointArena};
 
 use super::journal::ReuseRecord;
 use super::{Claim, DeadBlock, ReuseState};
@@ -295,5 +295,71 @@ fn a_repeatedly_restored_matching_claim_settles_by_the_documented_bound() {
          itself, since the restored width-1 claim reoccupies one \
          inspection slot every time",
         INSPECTION_BUDGET - 1
+    );
+}
+
+/// Two dead entries, older one protected: `try_reuse` defers the
+/// protected one and matches the newer, unprotected one, emptying the
+/// dead deque and swapping the deferred one back in — the same swap
+/// [`a_repeatedly_restored_matching_claim_settles_by_the_documented_bound`]
+/// exercises at a larger scale. Restoring the claim, as an operation that
+/// fails before committing would, must not put its newer `death_seq`
+/// ahead of the deferred entry's older one: `discard_deaths_after` trusts
+/// nondecreasing order to stop at the first entry it must keep, and a
+/// newer entry left ahead of an older one it should have discarded would
+/// never be visited at all.
+#[test]
+fn a_restored_claim_keeps_the_dead_deque_in_death_seq_order() {
+    let mut arena: Arena<u64> = Arena::new();
+    let mut state: ReuseState<Idx<u64>> = ReuseState::new();
+    let registry = Registry::new();
+    let ticket = registry.register(ArenaCounts {
+        nodes: 1,
+        entries: 0,
+        children: 0,
+    });
+
+    let older = arena.alloc(0);
+    state.die(
+        older,
+        Some((ticket.seq(), ticket.seq(), Seq(1))),
+        usize::MAX,
+    );
+    let newer = arena.alloc(0);
+    state.die(newer, Some((Seq(5), Seq(5), Seq(2))), usize::MAX);
+    assert_eq!(
+        state.dead_order(),
+        vec![older.slot(), newer.slot()],
+        "the two deaths start in the order they happened"
+    );
+
+    let claim = state
+        .try_reuse(1, &arena, Some(&registry), usize::MAX)
+        .expect("the newer, unprotected death matches width 1");
+    assert_eq!(
+        claim.handle().slot(),
+        newer.slot(),
+        "the older death is still protected and must not be the match"
+    );
+    assert_eq!(
+        state.dead_order(),
+        vec![older.slot()],
+        "the protected death survives, swapped back in from deferred"
+    );
+
+    state.restore_claim(claim, usize::MAX);
+    assert_eq!(
+        state.dead_order(),
+        vec![older.slot(), newer.slot()],
+        "restoring must reinsert by death_seq, not always at the front"
+    );
+
+    state.discard_deaths_after(Seq(1));
+    assert_eq!(
+        state.dead_order(),
+        vec![older.slot()],
+        "a target between the two death_seq values must discard the newer \
+         one even though it was restored after the older one already sat \
+         at the front"
     );
 }
