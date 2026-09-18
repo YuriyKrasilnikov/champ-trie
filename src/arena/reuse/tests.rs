@@ -6,24 +6,18 @@ use crate::arena::EMPTY_BUCKET_RETENTION;
 use crate::registry::{Registry, Seq};
 use crate::{ArenaCounts, CheckpointArena};
 
-use super::journal::ReuseRecord;
-use super::{Claim, DeadBlock, ReuseState};
+use super::{Claim, DeadBlock, DeadGaps, ReuseState};
 
 /// `DeadBlock` holds a protection window of three `Seq` plus its own
-/// `live_from` and its two-stretch `gaps` (four more `Seq`), `UndoneReuse`
-/// one `Seq` plus a two-`Seq` window: at `Seq`'s `u64` width, neither leaves
-/// padding beyond the handle's own 8-byte alignment. `ReuseRecord` adds its
-/// `undone` flag to one `Seq` plus an `Option` of the eight-`Seq`
-/// window-`live_from`-gaps tuple, the flag itself padded out to the same
-/// 8-byte alignment.
+/// `live_from`, four `Seq` total: at `Seq`'s `u64` width, neither the
+/// `Idx`- nor the `Block`-handled version leaves padding beyond the
+/// handle's own 8-byte alignment. A `DeadBlock` carries no stretch table of
+/// its own — that lives out of line, in `ReuseState::dead_gaps`, only for
+/// the rare entry that needs one.
 #[test]
-fn dead_block_and_reuse_record_carry_the_u64_seq_width() {
-    assert_eq!(size_of::<DeadBlock<Idx<()>>>(), 80);
-    assert_eq!(size_of::<DeadBlock<Block<()>>>(), 88);
-    assert_eq!(size_of::<super::journal::UndoneReuse<Idx<()>>>(), 40);
-    assert_eq!(size_of::<super::journal::UndoneReuse<Block<()>>>(), 48);
-    assert_eq!(size_of::<ReuseRecord<Idx<()>>>(), 104);
-    assert_eq!(size_of::<ReuseRecord<Block<()>>>(), 112);
+fn dead_block_carries_the_u64_seq_width_with_no_inline_gaps() {
+    assert_eq!(size_of::<DeadBlock<Idx<()>>>(), 48);
+    assert_eq!(size_of::<DeadBlock<Block<()>>>(), 56);
 }
 
 /// A collision entries block growing one key at a time from width 2 to 64
@@ -67,7 +61,7 @@ fn reclaiming_every_live_width_stays_within_the_retention_bound() {
         let claim = state
             .try_reuse(width, &arena, None, usize::MAX)
             .unwrap_or_else(|| panic!("width {width} must still be free"));
-        state.settle_claim(claim, None, usize::MAX);
+        state.settle_claim(&claim, None, usize::MAX);
     }
 
     assert!(
@@ -101,7 +95,7 @@ fn a_growing_then_shrinking_bucket_stays_within_the_retention_bound() {
         let claim = state
             .try_reuse(width, &arena, None, usize::MAX)
             .unwrap_or_else(|| panic!("width {width} must still be free"));
-        state.settle_claim(claim, None, usize::MAX);
+        state.settle_claim(&claim, None, usize::MAX);
         live_widths -= 1;
 
         let bucket_count = state.free_width_bucket_count();
@@ -139,10 +133,11 @@ impl Rng {
 /// Two of `ReuseState`'s running counters must stay exact after every
 /// mutation: `empty_free_buckets` equal to the number of `free` keys mapped
 /// to an empty `Vec`, and `tracking_bytes` equal to a full recount of the
-/// dead deque, the free lists and the reuse journal. A randomized schedule
-/// of deaths, claims, restores, settlements, discards and budget-driven
-/// trims checks both after each of 40 000 steps, at five budgets (including
-/// one that forces `trim_to_budget` on almost every step) and widths 1..=48.
+/// dead deque, the free lists, the stretch tables and `live_history`. A
+/// randomized schedule of deaths, claims, restores, settlements, discards
+/// and budget-driven trims checks both after each of 40 000 steps, at five
+/// budgets (including one that forces `trim_to_budget` on almost every
+/// step) and widths 1..=48.
 #[test]
 fn reuse_state_counters_match_a_recount_after_every_step() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
@@ -154,7 +149,7 @@ fn reuse_state_counters_match_a_recount_after_every_step() {
 
     for step in 0..40_000_u32 {
         let budget = budgets[rng.below(budgets.len())];
-        match rng.below(8) {
+        match rng.below(7) {
             0 => {
                 let width = 1 + rng.below(48);
                 let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
@@ -179,14 +174,12 @@ fn reuse_state_counters_match_a_recount_after_every_step() {
             }
             4 if !pending.is_empty() => {
                 let claim = pending.remove(rng.below(pending.len()));
-                state.settle_claim(claim, None, budget);
+                state.settle_claim(&claim, None, budget);
             }
             5 => {
-                state.discard_deaths_after(Seq(rng.below_u64(next_seq)), None, budget);
-            }
-            6 => {
-                state.undo_reuses_after(
+                state.discard_deaths_after(
                     Seq(rng.below_u64(next_seq)),
+                    arena.len(),
                     CheckpointArena::Nodes,
                     None,
                     budget,
@@ -245,9 +238,8 @@ fn a_restored_dead_claim_returns_to_the_head_of_the_queue() {
         window: Some((
             (head.first, head.last, head.death_seq),
             head.live_from,
-            head.gaps,
+            DeadGaps::none(),
         )),
-        undone_origin: None,
     };
     state.restore_claim(claim, usize::MAX);
 
@@ -360,7 +352,13 @@ fn a_restored_claim_keeps_the_dead_deque_in_death_seq_order() {
         "restoring must reinsert by death_seq, not always at the front"
     );
 
-    state.discard_deaths_after(Seq(1), None, usize::MAX);
+    state.discard_deaths_after(
+        Seq(1),
+        arena.len(),
+        CheckpointArena::Nodes,
+        None,
+        usize::MAX,
+    );
     assert_eq!(
         state.dead_order(),
         vec![older.slot()],

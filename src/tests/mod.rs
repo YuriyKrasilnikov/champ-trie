@@ -28,6 +28,7 @@ mod registry_protection;
 mod registry_schedule;
 mod remove_promotion;
 mod reuse;
+mod reuse_alternation;
 mod reuse_claim;
 mod reuse_revival;
 mod reuse_undo_redo;

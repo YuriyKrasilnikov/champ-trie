@@ -108,20 +108,18 @@ fn check_agreement(
     assert_eq!(report.live.entries, map.len());
     let (nodes, entries, children) = map.arena_len();
     let reusable = report.reusable;
-    let ceiling = map.memory_policy().dead_tracking_bytes;
+    let evictions = map.budget_evictions();
     // A live slot is never also offered back for reuse: reusable plus live
-    // never exceeds what was allocated, in every arena. Below the
-    // dead-tracking ceiling this holds as an exact identity — a rollback's
-    // undo of a reuse a surviving checkpoint still needs is redone, from
-    // the same journal record, once a later rollback reaches that
-    // checkpoint again, so nothing is left allocated but untracked;
-    // reaching the ceiling can still turn an addition away, the same safe
-    // undercount it already allows elsewhere.
-    if report.dead_tracking_bytes.nodes < ceiling {
+    // never exceeds what was allocated, in every arena. This holds as an
+    // exact identity as long as tracking has never turned an addition away
+    // for exceeding its byte budget; once it has, some position in that
+    // arena is left allocated but untracked forever, and only the
+    // never-overcounts direction can still be asked for.
+    if evictions.0 == 0 {
         assert_eq!(
             reusable.nodes + report.live.nodes,
             nodes,
-            "step {step}: below the ceiling, reusable plus live must equal allocated nodes"
+            "step {step}: with no budget eviction, reusable plus live must equal allocated nodes"
         );
     } else {
         assert!(
@@ -129,11 +127,11 @@ fn check_agreement(
             "a live node must not also be counted reusable"
         );
     }
-    if report.dead_tracking_bytes.entries < ceiling {
+    if evictions.1 == 0 {
         assert_eq!(
             reusable.entries + report.live.entries,
             entries,
-            "step {step}: below the ceiling, reusable plus live must equal allocated entries"
+            "step {step}: with no budget eviction, reusable plus live must equal allocated entries"
         );
     } else {
         assert!(
@@ -141,11 +139,11 @@ fn check_agreement(
             "a live entry must not also be counted reusable"
         );
     }
-    if report.dead_tracking_bytes.children < ceiling {
+    if evictions.2 == 0 {
         assert_eq!(
             reusable.children + report.live.children,
             children,
-            "step {step}: below the ceiling, reusable plus live must equal allocated children"
+            "step {step}: with no budget eviction, reusable plus live must equal allocated children"
         );
     } else {
         assert!(

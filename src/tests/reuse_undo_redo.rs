@@ -1,7 +1,10 @@
-//! Undoing a reuse a surviving checkpoint still needs, and redoing it once
-//! a later rollback reaches that checkpoint again: the journal record
-//! itself survives the round trip, so the slot is neither handed out while
-//! still needed nor stranded, untracked, once it no longer is.
+//! A reuse is an ordinary revival: rolling back before it finds the reused
+//! position dead again, protected by whatever still-held checkpoint needs
+//! the content it displaced, and a later rollback forward past it finds the
+//! same position live again, exactly as it would any other position that
+//! died and came back. The slot is neither handed out while a held
+//! checkpoint's own version still needs it nor left allocated and untracked
+//! once none does.
 
 use crate::ChampMap;
 
@@ -31,9 +34,8 @@ fn a_reused_slot_is_reusable_again_once_every_later_checkpoint_releases() {
     let grown = map.arena_len();
     assert_ne!(grown, lens, "the still-needed slot must not be reused");
 
-    // Rolling forward to `after` redoes the reuse: its own saved value
-    // comes back, from the same journal record the earlier rollback left
-    // undone rather than a reconstructed stand-in.
+    // Rolling forward to `after` finds the reused content live again: its
+    // own saved value comes back.
     map.rollback(after.clone());
     assert_eq!(map.get(&7), Some(&20), "`after` must restore its own value");
 
@@ -93,4 +95,58 @@ fn forward_then_back_then_release_leaves_the_slot_tracked() {
         "once C releases, the slot must be reusable rather than stranded"
     );
     drop(t);
+}
+
+/// insert(1); remove(&1) frees the slot with no checkpoint held yet, so
+/// `u`, taken right after, saves an empty map. insert(2) reuses that same
+/// slot; `c1` is taken with the reuse live; remove(&2) kills it again,
+/// protected by both `u` and `c1`; `c2` is taken over that second death,
+/// also an empty map. Rolling back to `u` and then forward to `c2` crosses
+/// the reused position's entire history — dead, live, dead again — winding
+/// up at another empty version: nothing of key 2 is live at `c2`, so
+/// everything the round allocated for it must read back as reusable, never
+/// stranded allocated but tracked as neither.
+fn assert_reusable_accounts_for_every_slot(map: &ChampMap<u64, u64>) {
+    let report = map.memory_report();
+    let (nodes, entries, children) = map.arena_len();
+    assert_eq!(
+        report.live.nodes + report.reusable.nodes,
+        nodes,
+        "nodes: live plus reusable must equal allocated"
+    );
+    assert_eq!(
+        report.live.entries + report.reusable.entries,
+        entries,
+        "entries: live plus reusable must equal allocated"
+    );
+    assert_eq!(
+        report.live.children + report.reusable.children,
+        children,
+        "children: live plus reusable must equal allocated"
+    );
+}
+
+#[test]
+fn a_rollback_across_a_reused_positions_whole_history_leaves_it_reusable() {
+    let mut map: ChampMap<u64, u64> = ChampMap::new();
+    let mut held = Vec::new();
+
+    for round in 0..200_u64 {
+        map.insert(1, round);
+        map.remove(&1);
+        let u = map.checkpoint();
+        map.insert(2, round);
+        let c1 = map.checkpoint();
+        map.remove(&2);
+        let c2 = map.checkpoint();
+
+        map.rollback(u.clone());
+        map.rollback(c2.clone());
+        assert_eq!(map.get(&2), None, "round {round}: c2 is an empty map");
+        assert_reusable_accounts_for_every_slot(&map);
+
+        held.push((u, c1, c2));
+    }
+
+    drop(held);
 }

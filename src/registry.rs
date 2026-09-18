@@ -401,8 +401,8 @@ impl Registry {
     /// No sequence number below this one names a checkpoint any future
     /// rollback could ever target, since a rollback only targets a
     /// currently held checkpoint: bookkeeping keyed to a sequence number at
-    /// or below this one — reuse journals in particular — can be discarded
-    /// once it falls behind it.
+    /// or below this one — a position's own stretches of dead sequence
+    /// numbers in particular — can be discarded once it falls behind it.
     pub fn oldest_held_seq(&self) -> Option<Seq> {
         self.locked(|slots| (slots.head != NONE).then(|| slots.records[slots.head].seq))
     }

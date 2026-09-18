@@ -277,8 +277,11 @@ impl<K, V> ChampMap<K, V> {
         // the storage beyond the target, whatever the truncation gets to.
         cp.registration.prune_beyond();
         // A block that died after this checkpoint but was never reused is
-        // live again in the version it restores.
-        self.store.discard_dead_after_rollback(target_seq);
+        // live again in the version it restores. `cp.store`'s own saved
+        // lengths are the target's, from before the truncation below ever
+        // touches the arenas.
+        self.store
+            .discard_dead_after_rollback(target_seq, cp.store.lengths());
         let (store, root, size, adhash) = (cp.store, cp.root, cp.size, cp.adhash);
         drop(cp);
 

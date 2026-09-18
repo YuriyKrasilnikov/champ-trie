@@ -5,6 +5,7 @@
 
 use safe_bump::{Block, Idx};
 
+use crate::ArenaCounts;
 use crate::CheckpointArena;
 use crate::node::{self, Entry, Node};
 use crate::registry::{Registry, Seq};
@@ -183,55 +184,34 @@ impl<K, V> ChampArena<K, V> {
         }
     }
 
-    /// Discards, in every arena, the dead entries live under `target_seq`:
-    /// a rollback to that checkpoint's sequence number resurrects exactly
-    /// the blocks its own restored version reaches. Also undoes every reuse
-    /// journaled after `target_seq`: the restored version never asked for
-    /// what a later reuse wrote. Finally, re-examines every position an
-    /// earlier rollback's own target found live against this one: one this
-    /// target does not reach the same way returns to being tracked dead,
-    /// rather than staying invisible to reuse under a version that never
-    /// asked for it either.
-    pub fn discard_dead_after_rollback(&mut self, target_seq: Seq) {
+    /// Reconciles, in every arena, this state's dead and live bookkeeping
+    /// against a rollback to `target_seq`: a position live under that
+    /// target moves out of the dead deque, and one this state currently
+    /// reads as live but that target does not reach moves back into it.
+    /// `truncated_lengths` are the target's own saved lengths, the ones the
+    /// truncation about to follow this call will restore — read from the
+    /// checkpoint being rolled back to, never from the arenas themselves,
+    /// which still hold their pre-truncation lengths at this point.
+    pub fn discard_dead_after_rollback(&mut self, target_seq: Seq, truncated_lengths: ArenaCounts) {
         let budget = self.policy.dead_tracking_bytes;
         let registry = self.registry.get().map(|registry| &**registry);
-        self.reuse_nodes
-            .discard_deaths_after(target_seq, registry, budget);
-        self.reuse_entries
-            .discard_deaths_after(target_seq, registry, budget);
-        self.reuse_children
-            .discard_deaths_after(target_seq, registry, budget);
-        self.reuse_nodes
-            .undo_reuses_after(target_seq, CheckpointArena::Nodes, registry, budget);
-        self.reuse_entries.undo_reuses_after(
+        self.reuse_nodes.discard_deaths_after(
             target_seq,
-            CheckpointArena::Entries,
-            registry,
-            budget,
-        );
-        self.reuse_children.undo_reuses_after(
-            target_seq,
-            CheckpointArena::Children,
-            registry,
-            budget,
-        );
-        self.reuse_nodes.demote_stale_revivals(
-            target_seq,
-            &self.nodes,
+            truncated_lengths.nodes,
             CheckpointArena::Nodes,
             registry,
             budget,
         );
-        self.reuse_entries.demote_stale_revivals(
+        self.reuse_entries.discard_deaths_after(
             target_seq,
-            &self.entries,
+            truncated_lengths.entries,
             CheckpointArena::Entries,
             registry,
             budget,
         );
-        self.reuse_children.demote_stale_revivals(
+        self.reuse_children.discard_deaths_after(
             target_seq,
-            &self.children,
+            truncated_lengths.children,
             CheckpointArena::Children,
             registry,
             budget,
@@ -285,17 +265,17 @@ impl<K, V> ChampArena<K, V> {
             self.dying_children.retain(|_, bucket| !bucket.is_empty());
         }
         // Every claim this operation's plan took from a persistent free list
-        // or dead deque is now published: settle it into the reuse journal
-        // so a rollback to a checkpoint created before this moment can undo
-        // it, the same as an ordinary death recorded by `settle_dying`.
+        // or dead deque is now published: its content is live from this
+        // exact moment on, the same as an ordinary death recorded by
+        // `settle_dying` marks the moment content stops being live.
         for claim in self.claimed_nodes.drain(..) {
-            self.reuse_nodes.settle_claim(claim, registry, budget);
+            self.reuse_nodes.settle_claim(&claim, registry, budget);
         }
         for claim in self.claimed_entries.drain(..) {
-            self.reuse_entries.settle_claim(claim, registry, budget);
+            self.reuse_entries.settle_claim(&claim, registry, budget);
         }
         for claim in self.claimed_children.drain(..) {
-            self.reuse_children.settle_claim(claim, registry, budget);
+            self.reuse_children.settle_claim(&claim, registry, budget);
         }
         // Every within-plan reuse this operation made is now published:
         // reading it is ordinary, no longer a within-plan hazard.

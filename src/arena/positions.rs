@@ -32,6 +32,20 @@ impl<K, V> ChampArena<K, V> {
         )
     }
 
+    /// Additions each arena's dead tracking has turned away for exceeding
+    /// its byte budget, per arena, summed over every call since
+    /// construction: once nonzero for an arena, some position in it is
+    /// left allocated but untracked forever, and no later step can restore
+    /// an exact count of tracked plus live against what that arena has
+    /// allocated.
+    pub(crate) fn budget_evictions(&self) -> (u64, u64, u64) {
+        (
+            self.reuse_nodes.budget_evictions(),
+            self.reuse_entries.budget_evictions(),
+            self.reuse_children.budget_evictions(),
+        )
+    }
+
     /// Each arena's dead deque and deferred deque own reserved capacity, in
     /// entries, nodes then entries then children.
     pub(crate) fn dead_and_deferred_capacity(&self) -> [(usize, usize); 3] {

@@ -12,8 +12,8 @@
 //! may still be exactly what an older held checkpoint's own root names,
 //! since that is what protecting it means, but it must never also be part
 //! of the live trie the current root reaches; and reusable plus live never
-//! exceeds what was allocated, an exact identity below the dead-tracking
-//! ceiling.
+//! exceeds what was allocated, an exact identity as long as tracking has
+//! never turned an addition away for exceeding its byte budget.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
@@ -130,49 +130,48 @@ fn assert_free_unreachable_from(
 }
 
 /// Asserts that a live slot is never also counted reusable, in every arena:
-/// below the dead-tracking ceiling this holds as an exact identity, since a
-/// rollback's undo of a reuse a surviving checkpoint still needs is redone
-/// from the same journal record once a later rollback reaches a checkpoint
-/// that redo's own window names, leaving nothing allocated but untracked;
-/// reaching the ceiling can still turn an addition away, the same safe
-/// undercount it already allows elsewhere.
+/// as long as tracking has never turned an addition away for exceeding its
+/// byte budget, this holds as an exact identity; once it has, some position
+/// in that arena is left allocated but untracked forever, and only the
+/// never-overcounts direction can still be asked for.
 fn check_reuse_accounting(map: &ChampMap<u64, u64>, seed: u64, step: u64) {
     let report = map.memory_report();
     let (nodes, entries, children) = map.arena_len();
-    let ceiling = map.memory_policy().dead_tracking_bytes;
+    let evictions = map.budget_evictions();
 
-    let check = |dead_bytes: usize, reusable: usize, live: usize, allocated: usize, label: &str| {
-        if dead_bytes < ceiling {
-            assert_eq!(
-                reusable + live,
-                allocated,
-                "seed {seed} step {step}: below the ceiling, reusable plus \
-                 live must equal allocated {label}"
-            );
-        } else {
-            assert!(
-                reusable + live <= allocated,
-                "seed {seed} step {step}: a live {label} must not also be \
+    let check =
+        |budget_evictions: u64, reusable: usize, live: usize, allocated: usize, label: &str| {
+            if budget_evictions == 0 {
+                assert_eq!(
+                    reusable + live,
+                    allocated,
+                    "seed {seed} step {step}: with no budget eviction, reusable \
+                 plus live must equal allocated {label}"
+                );
+            } else {
+                assert!(
+                    reusable + live <= allocated,
+                    "seed {seed} step {step}: a live {label} must not also be \
                  counted reusable"
-            );
-        }
-    };
+                );
+            }
+        };
     check(
-        report.dead_tracking_bytes.nodes,
+        evictions.0,
         report.reusable.nodes,
         report.live.nodes,
         nodes,
         "nodes",
     );
     check(
-        report.dead_tracking_bytes.entries,
+        evictions.1,
         report.reusable.entries,
         report.live.entries,
         entries,
         "entries",
     );
     check(
-        report.dead_tracking_bytes.children,
+        evictions.2,
         report.reusable.children,
         report.live.children,
         children,

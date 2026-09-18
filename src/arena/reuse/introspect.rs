@@ -6,27 +6,38 @@ use std::mem::size_of;
 
 use safe_bump::Arena;
 
-use super::journal::{ReuseRecord, UndoneReuse};
-use super::{DeadBlock, Handle, ReuseState};
+use super::{DeadBlock, Handle, ReuseState, dead_gaps_bytes, live_entry_bytes};
 
 impl<H: Handle> ReuseState<H> {
     /// Recomputes [`tracking_bytes`](Self::tracking_bytes) from scratch by
     /// summing the dead deque, the deferred deque, the free lists, the
-    /// reuse journal, the undone list and the revived map: the oracle a
-    /// test checks `tracked_bytes` against, never called by production
-    /// code.
+    /// stretch tables and `live_history`: the oracle a test checks
+    /// `tracked_bytes` against, never called by production code.
     pub(super) fn recomputed_tracking_bytes(&self) -> usize {
         (self.dead.len() + self.deferred.len()) * size_of::<DeadBlock<H>>()
             + self.free.values().map(Vec::len).sum::<usize>() * size_of::<H>()
-            + self.reused.len() * size_of::<ReuseRecord<H>>()
-            + self.undone.len() * size_of::<UndoneReuse<H>>()
-            + self.revived.len() * super::revived_entry_bytes::<H>()
+            + self
+                .dead_gaps
+                .values()
+                .map(|gaps| dead_gaps_bytes::<H>(gaps.len()))
+                .sum::<usize>()
+            + self
+                .live_history
+                .values()
+                .map(|entry| live_entry_bytes::<H>(entry.gaps.len()))
+                .sum::<usize>()
     }
 
     /// Dead entries [`discard_deaths_after`](Self::discard_deaths_after) has
     /// popped so far, summed over every call since construction.
     pub(in crate::arena) const fn discard_visited(&self) -> u64 {
         self.discard_visited
+    }
+
+    /// Additions this state has turned away for exceeding a budget, summed
+    /// over every call since construction.
+    pub(in crate::arena) const fn budget_evictions(&self) -> u64 {
+        self.budget_evictions
     }
 
     /// The dead deque's and the deferred deque's own reserved capacity, in
@@ -55,17 +66,15 @@ impl<H: Handle> ReuseState<H> {
         self.dead.iter().map(|d| d.handle.probe().slot()).collect()
     }
 
-    /// Every arena slot position this state currently holds dead, undone or
-    /// free, each handle expanded across its own width, filtered against
-    /// `arena` the same way [`reusable_slots`](Self::reusable_slots) is: a
-    /// rollback can truncate away a slot, or overwrite its generation,
-    /// before this state has visited it to notice, and such a stale entry
-    /// names no current position at all. A dead or undone position may
-    /// still be exactly what an older held checkpoint's own root names —
-    /// that is what protecting it means — but a free position must never
-    /// be reachable from any root at all. Dead and undone positions are
-    /// reported together: both name a position some surviving checkpoint
-    /// may still need.
+    /// Every arena slot position this state currently holds dead or free,
+    /// each handle expanded across its own width, filtered against `arena`
+    /// the same way [`reusable_slots`](Self::reusable_slots) is: a rollback
+    /// can truncate away a slot, or overwrite its generation, before this
+    /// state has visited it to notice, and such a stale entry names no
+    /// current position at all. A dead position may still be exactly what
+    /// an older held checkpoint's own root names — that is what protecting
+    /// it means — but a free position must never be reachable from any root
+    /// at all.
     pub(in crate::arena) fn dead_and_free_positions(
         &self,
         arena: &Arena<H::Item>,
@@ -75,7 +84,6 @@ impl<H: Handle> ReuseState<H> {
             .iter()
             .map(|d| d.handle)
             .chain(self.deferred.iter().map(|d| d.handle))
-            .chain(self.undone.iter().map(|u| u.handle))
             .filter(|h| arena.is_valid(h.probe()))
             .flat_map(|h| {
                 let start = h.probe().slot();

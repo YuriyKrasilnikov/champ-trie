@@ -292,10 +292,10 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         self.dying_entries.clear();
         self.dying_children.clear();
         // Every claim this plan took from a persistent free list or dead
-        // deque goes back to exactly where it came from: the map and the
-        // reuse journal never saw it, so undoing it here, rather than
-        // through `rollback`'s arena truncation, is the only way it is
-        // undone at all. Restored newest first: within one plan, later
+        // deque goes back to exactly where it came from: the map never saw
+        // it settled as live, so undoing it here, rather than through
+        // `rollback`'s arena truncation, is the only way it is undone at
+        // all. Restored newest first: within one plan, later
         // claims from the dead deque never precede earlier ones in
         // `death_seq`, so undoing them back to front, each to the dead
         // deque's own front in turn, reproduces the nondecreasing order the

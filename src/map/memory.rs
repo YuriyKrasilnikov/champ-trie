@@ -148,6 +148,14 @@ impl<K, V> ChampMap<K, V> {
         self.store.dead_and_deferred_capacity()
     }
 
+    /// Additions each arena's dead tracking has turned away for exceeding
+    /// its byte budget, per arena, summed over every call since
+    /// construction.
+    #[cfg(test)]
+    pub(crate) fn budget_evictions(&self) -> (u64, u64, u64) {
+        self.store.budget_evictions()
+    }
+
     /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
     /// entries then children.
     #[cfg(test)]

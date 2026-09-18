@@ -1,9 +1,10 @@
-//! Free lists, the dead-block deque, and the journal of blocks already
-//! reused: which arena slots a mutation left unreferenced, when one becomes
-//! safe to write again, and how a rollback undoes a reuse that happened
-//! after the checkpoint it restores.
+//! Free lists and the dead-block deque: which arena slots a mutation left
+//! unreferenced, when one becomes safe to write again, and how a rollback
+//! finds a position live or dead under the version it restores.
 //!
-//! A block below its arena's checkpoint front cannot be reclaimed by
+//! Whether a position is live under a rollback target is a function of one
+//! fact: the target's own place, `t`, on the registry's single sequence
+//! line. A block below its arena's checkpoint front cannot be reclaimed by
 //! truncation the way a rollback reclaims the suffix above the front: some
 //! held checkpoint's saved length may still include the block's position.
 //! Whether it actually does depends on when that checkpoint was created
@@ -17,66 +18,60 @@
 //! no held checkpoint's saved length reaches that far, so it is free the
 //! moment it dies.
 //!
-//! Reusing a dead or free handle writes new content into a slot some older,
-//! still-held checkpoint's saved length may reach. Rolling back to a
-//! checkpoint created before that reuse must undo it — the restored version
-//! never asked for the new content — so every reuse is journaled in the
-//! order it happened, and [`undo_reuses_after`](ReuseState::undo_reuses_after)
-//! replays that journal backward. A handle whose original death postdates
-//! the rollback target is simply dropped from the journal: the target's own
-//! version already held it live, and the ordinary live-trie count already
-//! reports it. Otherwise, once the registry has pruned every checkpoint the
-//! rollback discards, a checkpoint that survives with a sequence number at
-//! or after the reuse's may still reference the content the reuse wrote, so
-//! the handle returns to the dead deque under a window rebuilt from the
-//! surviving checkpoints; when none of them reaches that far, the handle
-//! returns to the free list regardless of where it came from — no
-//! checkpoint held at the moment of its original claim can reappear.
-//!
-//! A rollback can also find a dead position live again: [`die`]'s own
-//! `death_seq` alone answers whether a target predates it, but a position
-//! that has already died, revived and died again carries a second fact —
-//! `live_from`, the point its current lifetime began — and, for each
-//! earlier lifetime a revival has since closed off, a range of targets
+//! A position can die, come back live under an earlier rollback, and die
+//! again — reusing a slot is exactly this shape, an ordinary revival at the
+//! moment the reuse settles. [`die`]'s own `death_seq` alone answers
+//! whether a target predates the *current* lifetime, but a position that
+//! has already revived at least once carries a second fact — `live_from`,
+//! the sequence its current lifetime began at — and, for each earlier
+//! lifetime a revival has since closed off, a stretch of sequence numbers
 //! [`discard_deaths_after`](ReuseState::discard_deaths_after) must still
 //! read as dead: those registered while that earlier lifetime was already
-//! over but no rollback had yet found a later one live again. Up to two
-//! such ranges are kept, oldest first; a third folds in by forgetting the
-//! oldest of the two, which can then leave the position dead but untracked
-//! rather than restored for a target that names only that forgotten range
-//! — the same safe direction `dead_tracking_bytes` already allows, never a
-//! wrongly live entry.
+//! over but no rollback had yet found a later one live again. These
+//! stretches live apart from the dead deque's own entries, in a table only
+//! the rare position with one ever occupies, and are pruned losslessly
+//! whenever touched: a future rollback only ever targets a sequence number
+//! some currently held checkpoint already carries, so a stretch no held
+//! checkpoint's own sequence number falls inside can never be asked about
+//! again.
 //!
-//! Tracking a death or a reuse costs bytes of its own — the dead deque, the
-//! free lists and the journal are all bookkeeping, logically sized entries
-//! rather than live data or the containers' own reserved capacity — so
-//! every addition to any of the three is checked against one byte budget
+//! A position currently read as live carries the same two facts —
+//! `live_from` and its own stretches — in a second table, indexed for a
+//! rollback to find every position not live under its own target: one
+//! whose `live_from` is later than the target, or whose stretches cover
+//! it, returns to the dead deque, its `death_seq` set to the rollback's
+//! own moment and a protection window rebuilt from the surviving
+//! checkpoints. A position with neither fact recorded reads as live since
+//! before any checkpoint existed: exact for one truly allocated that early,
+//! and merely conservative for a fresh allocation, whose position no
+//! earlier checkpoint's saved length reaches, so a rollback to one such
+//! checkpoint truncates it away before the question can arise.
+//!
+//! Tracking a death or a live position costs bytes of its own — bookkeeping,
+//! logically sized entries rather than live data or a container's own
+//! reserved capacity — so every addition is checked against one byte budget
 //! (see [`die`], [`try_reuse`](ReuseState::try_reuse), and
 //! [`ReuseState::trim_to_budget`], which re-applies the same budget after it
 //! is lowered): past it, the addition is dropped and the block stays
 //! allocated but untracked, exactly as it would without this bookkeeping at
-//! all. This holds however the block would have been tracked — dead,
-//! free, or as a completed reuse a rollback could otherwise undo — and is
-//! always the same safe direction the model already allows for a
-//! truncated-away entry: `reusable` only ever undercounts `dead`, never
-//! overcounts it.
+//! all. This is always the same safe direction: `reusable` only ever
+//! undercounts `dead`, never overcounts it.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::mem::size_of;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use safe_bump::{Arena, Block, Idx};
 
 use crate::registry::Seq;
 
-use journal::{ReuseRecord, UndoneReuse};
-
 mod claim;
+mod gaps;
 #[cfg(test)]
 mod introspect;
-mod journal;
 #[cfg(test)]
 mod tests;
 mod trim;
+
+use gaps::{DeadGaps, dead_gaps_bytes, live_entry_bytes};
 
 /// A capability naming one already-allocated slot ([`Idx`]) or a contiguous
 /// run of them (a [`Block`]).
@@ -123,93 +118,9 @@ impl<T> Handle for Block<T> {
 /// registry's next sequence number at that moment (see [`DeadBlock`]).
 type DeathWindow = (Seq, Seq, Seq);
 
-/// Logical byte cost of one entry in a state's `revived` map: the stamped
-/// position it names, its own handle (needed to rebuild a dead entry for it
-/// without rereading the arena), the sequence it has been live from, and
-/// its own dead ranges — the same per-entry accounting
-/// [`tracking_bytes`](ReuseState::tracking_bytes) and its budget check
-/// already give every other kind of entry.
-const fn revived_entry_bytes<H: Handle>() -> usize {
-    size_of::<Idx<H::Item>>() + size_of::<(H, Seq, DeadGaps)>()
-}
-
-/// Stretches of sequence numbers a rollback target must not read as
-/// reaching a position whose current lifetime a revival already restored:
-/// each one spans an earlier lifetime's own `death_seq` and the registry's
-/// `next_seq()` at the revival that later found a subsequent lifetime live
-/// again. A checkpoint registered inside such a stretch was registered
-/// while that earlier lifetime was already over but no rollback had yet
-/// found the later one, so its own root reaches neither.
-///
-/// Empty (`(Seq(u64::MAX), Seq(u64::MAX))` in every slot) for a position on
-/// its first lifetime. Beyond [`DEAD_GAP_SLOTS`] stretches, folding one more
-/// in forgets the oldest already kept to make room: a target naming only a
-/// forgotten stretch is then read as reaching the position after all, the
-/// same safe direction `dead_tracking_bytes` already allows elsewhere,
-/// never a target that truly reaches the position read as one that does
-/// not.
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct DeadGaps {
-    /// Oldest stretch first.
-    slots: [(Seq, Seq); DEAD_GAP_SLOTS],
-}
-
-/// Stretches [`DeadGaps`] keeps at once.
-const DEAD_GAP_SLOTS: usize = 2;
-
-impl DeadGaps {
-    const EMPTY: (Seq, Seq) = (Seq(u64::MAX), Seq(u64::MAX));
-
-    /// No stretch recorded yet: the state of a position still on its first
-    /// lifetime.
-    const fn none() -> Self {
-        Self {
-            slots: [Self::EMPTY; DEAD_GAP_SLOTS],
-        }
-    }
-
-    /// Whether `target` falls inside any stretch.
-    fn contains(self, target: Seq) -> bool {
-        self.slots
-            .iter()
-            .any(|&(start, ceiling)| start <= target && target < ceiling)
-    }
-
-    /// Whether two non-empty stretches touch or overlap: their union is then
-    /// itself one contiguous stretch, not two.
-    fn touches(a: (Seq, Seq), b: (Seq, Seq)) -> bool {
-        a != Self::EMPTY && b != Self::EMPTY && a.0 <= b.1 && b.0 <= a.1
-    }
-
-    /// Folds a newly closed stretch in. One touching or overlapping an
-    /// already-kept stretch extends it in place rather than taking a slot
-    /// of its own — the common shape for a position repeatedly found dead
-    /// and live again with no checkpoint registered in between, since every
-    /// such fold closes a stretch immediately following the newest one
-    /// already kept. Otherwise the new stretch takes an empty slot, or,
-    /// once every slot already holds one it neither touches, the oldest is
-    /// forgotten and every other stretch shifts down to make room for it at
-    /// the newest position.
-    fn push(mut self, gap: (Seq, Seq)) -> Self {
-        for slot in self.slots.iter_mut().rev() {
-            if Self::touches(*slot, gap) {
-                *slot = (slot.0.min(gap.0), slot.1.max(gap.1));
-                return self;
-            }
-        }
-        for slot in &mut self.slots {
-            if *slot == Self::EMPTY {
-                *slot = gap;
-                return self;
-            }
-        }
-        self.slots.rotate_left(1);
-        *self.slots.last_mut().expect("DEAD_GAP_SLOTS is nonzero") = gap;
-        self
-    }
-}
-
 /// A dead handle still possibly reachable from a held checkpoint's version.
+/// Carries no stretch table of its own — see [`ReuseState::dead_gaps`],
+/// keyed the same way, for the rare entry that needs one.
 struct DeadBlock<H> {
     handle: H,
     /// Sequence number of the oldest held checkpoint, at the moment this
@@ -223,28 +134,17 @@ struct DeadBlock<H> {
     /// smaller one.
     death_seq: Seq,
     /// The registry's next sequence number at the moment this position last
-    /// became part of the live trie, continuously, up to `death_seq`: zero
-    /// for a position that has never been anything but freshly allocated or
-    /// reused through this state's own journal, or the target of a rollback
-    /// that found this exact position still reachable from the checkpoint it
-    /// restored. A version at or after this point and before `death_seq`
-    /// reaches this position; a version before it does not, whether the
-    /// position had yet to exist or was already dead under an earlier
-    /// lifetime — either way a rollback to it leaves this entry a candidate
-    /// for reuse rather than resurrecting it.
+    /// became part of the live trie, continuously (modulo its own entry in
+    /// [`ReuseState::dead_gaps`]), up to `death_seq`: zero for a position
+    /// that has never been anything but freshly allocated, or the target of
+    /// a rollback that found this exact position still reachable from the
+    /// checkpoint it restored.
     live_from: Seq,
-    /// Stretches of sequence numbers no rollback may name and still have
-    /// this entry read as live even though `live_from <= target <
-    /// death_seq` holds numerically: a position's history can revive more
-    /// than once, and `death_seq` and `live_from` alone describe only its
-    /// current lifetime, not an earlier one some still-held checkpoint was
-    /// registered while it was already over. See [`DeadGaps`].
-    gaps: DeadGaps,
 }
 
 /// A handle [`try_reuse`](ReuseState::try_reuse) removed from the free list
 /// or the dead deque, on loan to the plan that claimed it until that plan
-/// either commits, settling the claim into the persistent reuse journal with
+/// either commits, settling the claim into `live_history` with
 /// [`ReuseState::settle_claim`], or discards, returning the handle to
 /// exactly where it came from with [`ReuseState::restore_claim`].
 ///
@@ -255,32 +155,14 @@ struct DeadBlock<H> {
 /// own reclassification of the other candidates it inspected in the same
 /// call — a still-dead one promoted to the free list, or a still-protected
 /// one moved to the deferred deque — since neither one is this claim.
-/// [`dead_tracking_bytes`](crate::MemoryReport::dead_tracking_bytes) can
-/// therefore come out of a discarded plan lower than it went in, never
-/// higher. Repeating the same failing operation reclassifies up to
-/// [`DEAD_INSPECTION_BUDGET`] more candidates per arena each time — except
-/// when the operation's own claim keeps matching the same still-eligible
-/// candidate: restoring it on every repetition puts it back at the front,
-/// where it occupies one of the budget's own inspection slots the next
-/// time too, leaving only `DEAD_INSPECTION_BUDGET - 1` fresh candidates
-/// examined per repetition in that case. The count stops falling once
-/// every candidate that operation can reach has been reclassified: at most
-/// `⌈dead entries / (DEAD_INSPECTION_BUDGET - 1)⌉` repetitions for a dead
-/// deque of that length.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Claim<H> {
     handle: H,
     /// `None` when claimed from the free list, having died with no held
-    /// checkpoint reaching its position, or from the undone list; `Some`
-    /// with the window that protected it at its original death, paired with
-    /// that death's own `live_from` and [`DeadGaps`], when claimed from the
-    /// dead deque.
+    /// checkpoint reaching its position; `Some` with the window that
+    /// protected it at its original death, paired with that death's own
+    /// `live_from` and stretch table, when claimed from the dead deque.
     window: Option<(DeathWindow, Seq, DeadGaps)>,
-    /// Set when this claim came from the undone list instead of the free
-    /// list or the dead deque: the `(reuse_seq, first, last)` to rebuild
-    /// the entry there from if the claiming plan discards instead of
-    /// committing.
-    undone_origin: Option<(Seq, Seq, Seq)>,
 }
 
 impl<H: Handle> Claim<H> {
@@ -290,7 +172,17 @@ impl<H: Handle> Claim<H> {
     }
 }
 
-/// Per-arena bookkeeping of handles no longer reachable from the live trie.
+/// One position [`ReuseState::live_history`] currently reads as live.
+#[derive(Clone)]
+struct LiveEntry<H> {
+    handle: H,
+    live_from: Seq,
+    gaps: DeadGaps,
+}
+
+/// Per-arena bookkeeping of handles no longer reachable from the live trie,
+/// and of positions this state itself still needs to tell a future rollback
+/// apart from one another.
 pub(super) struct ReuseState<H: Handle> {
     /// Handles possibly still protected by a held checkpoint, nondecreasing
     /// `death_seq` from front to back: [`try_reuse`] always inspects from
@@ -312,44 +204,41 @@ pub(super) struct ReuseState<H: Handle> {
     /// in, or [`trim_to_budget`](Self::trim_to_budget) removes one that was
     /// already empty.
     empty_free_buckets: usize,
-    /// Handles this state has already handed back to an allocation, oldest
-    /// first: [`try_reuse`] always appends, so a rollback undoes the newest
-    /// ones first by popping from the back.
-    reused: VecDeque<ReuseRecord<H>>,
-    /// Reuses a rollback has undone because their own checkpoint still
-    /// needed the content they wrote, tracked apart from `reused` so the
-    /// journal record survives to be redone by a later rollback forward
-    /// past the reuse again. At most one entry per handle.
-    undone: Vec<UndoneReuse<H>>,
-    /// Positions currently read as part of the live trie by this state's
-    /// own bookkeeping, together with the handle needed to name them again
-    /// and each one's own `live_from` and [`DeadGaps`]: written either when
-    /// a rollback declares a dead or reused position live again (carrying
-    /// that same content's own `live_from` forward, folding the lifetime
-    /// it just closed into its gaps, since a rollback never rewrites what
-    /// sits at a position) or when a reuse settles (the position's new
-    /// content is live from that exact moment, with no gaps of its own
-    /// yet). Consulted and removed by the next `die()` of the same
-    /// position, so that death's own `DeadBlock` records the right
-    /// `live_from` instead of assuming the position has been live since
-    /// before any checkpoint ever existed; also consulted and, for one a
-    /// later rollback to a different target finds not live under that
-    /// target after all, removed by
-    /// [`demote_stale_revivals`](Self::demote_stale_revivals) — a position
-    /// this map calls live is only ever live under the one target that
-    /// declared it so until the next rollback checks it again, since a
-    /// rollback changes which version is current without walking every
-    /// position such a change might affect.
+    /// Out-of-line stretch tables for the rare dead or deferred entry that
+    /// carries one, keyed by the same stamped `Idx` its own [`DeadBlock`]
+    /// uses: most positions never revive even once, so most `DeadBlock`s
+    /// never need a row here at all.
+    dead_gaps: BTreeMap<Idx<H::Item>, DeadGaps>,
+    /// Positions this state currently reads as part of the live trie whose
+    /// alive stretch is not simply "since before any checkpoint existed":
+    /// written when a reuse settles (live from that exact moment, with no
+    /// stretches of its own) or when a rollback finds a dead position live
+    /// again (that position's own `live_from` and stretch table carried
+    /// forward, with the lifetime the rollback just closed folded in).
+    /// Consulted and removed by the next [`die`](Self::die) of the same
+    /// position, and re-examined by every later rollback in turn: a
+    /// position read as live under one target is not, in general, live
+    /// under a different one.
     ///
     /// Keyed by the stamped `Idx` the entry names rather than a bare slot
     /// number, so a slot a later truncation and regrowth reuses under a
     /// fresh stamp can never dequeue an entry left behind by an earlier,
     /// unrelated generation at the same position.
-    revived: BTreeMap<Idx<H::Item>, (H, Seq, DeadGaps)>,
+    live_history: BTreeMap<Idx<H::Item>, LiveEntry<H>>,
+    /// The same membership as `live_history`, grouped by `live_from`, so a
+    /// rollback can find every position whose `live_from` is later than its
+    /// own target — not live under it — with one range query instead of a
+    /// walk of every entry.
+    live_from_index: BTreeMap<Seq, Vec<Idx<H::Item>>>,
+    /// The positions in `live_history` currently carrying a nonempty
+    /// stretch table: checked individually by a rollback, rather than
+    /// scanned for, since most positions in `live_history` never accumulate
+    /// one.
+    gapped: BTreeSet<Idx<H::Item>>,
     /// Running total [`tracking_bytes`](Self::tracking_bytes) returns:
-    /// updated by the same amount as `dead`, `deferred`, `free`, `reused`,
-    /// `undone` or `revived` on every push, pop or removal, so reading it
-    /// costs none of them a walk.
+    /// updated by the same amount as `dead`, `deferred`, `free`,
+    /// `dead_gaps` or `live_history` on every push, pop or removal, so
+    /// reading it costs none of them a walk.
     tracked_bytes: usize,
     /// Dead entries [`discard_deaths_after`](Self::discard_deaths_after) has
     /// popped so far, summed over every call: the oracle a test checks
@@ -357,6 +246,12 @@ pub(super) struct ReuseState<H: Handle> {
     /// production code.
     #[cfg(test)]
     discard_visited: u64,
+    /// Additions this state has turned away for exceeding `budget`, summed
+    /// over every call: the oracle a test checks a randomized schedule's
+    /// own accounting against, since a budget-driven refusal is the one
+    /// case an otherwise-exact model must allow to undercount.
+    #[cfg(test)]
+    budget_evictions: u64,
 }
 
 /// Candidates [`try_reuse`](ReuseState::try_reuse) inspects at the head of
@@ -380,25 +275,108 @@ impl<H: Handle> ReuseState<H> {
             deferred: VecDeque::new(),
             free: BTreeMap::new(),
             empty_free_buckets: 0,
-            reused: VecDeque::new(),
-            undone: Vec::new(),
-            revived: BTreeMap::new(),
+            dead_gaps: BTreeMap::new(),
+            live_history: BTreeMap::new(),
+            live_from_index: BTreeMap::new(),
+            gapped: BTreeSet::new(),
             tracked_bytes: 0,
             #[cfg(test)]
             discard_visited: 0,
+            #[cfg(test)]
+            budget_evictions: 0,
         }
     }
 
     /// Logical bookkeeping payload this state holds: the dead deque, the
-    /// free lists and the reuse journal, each counted at one entry's stack
-    /// size times how many are held. This is the entries themselves, not
-    /// the `VecDeque`s' or `BTreeMap`s' own reserved capacity, which can
-    /// exceed it, and not heap payloads inside `H` itself, if any, which
-    /// belong to the arena rather than to this count. O(1): `tracked_bytes`
-    /// is kept current by every push, pop and removal below rather than
-    /// summed here.
+    /// free lists, the stretch tables and `live_history`, each counted at
+    /// one entry's logical size times how many are held. This is the
+    /// entries themselves, not a container's own reserved capacity, which
+    /// can exceed it, and not heap payloads inside `H` itself, if any,
+    /// which belong to the arena rather than to this count. O(1):
+    /// `tracked_bytes` is kept current by every push, pop and removal below
+    /// rather than summed here.
     pub(super) const fn tracking_bytes(&self) -> usize {
         self.tracked_bytes
+    }
+
+    /// Removes and returns `probe`'s own stretch table, if any, crediting
+    /// its bytes back.
+    fn take_dead_gaps(&mut self, probe: Idx<H::Item>) -> DeadGaps {
+        match self.dead_gaps.remove(&probe) {
+            Some(gaps) => {
+                self.tracked_bytes -= dead_gaps_bytes::<H>(gaps.len());
+                gaps
+            }
+            None => DeadGaps::none(),
+        }
+    }
+
+    /// Records `probe`'s own nonempty stretch table, unless doing so would
+    /// push this state's tracking bytes past `budget` — the same safe
+    /// direction as every other addition: a position dropped here is read
+    /// as live across a stretch of history it did not actually cross,
+    /// never the reverse.
+    fn set_dead_gaps(&mut self, probe: Idx<H::Item>, gaps: DeadGaps, budget: usize) {
+        debug_assert!(!gaps.is_empty(), "an empty stretch table needs no row");
+        let cost = dead_gaps_bytes::<H>(gaps.len());
+        if self.tracked_bytes + cost > budget {
+            #[cfg(test)]
+            {
+                self.budget_evictions += 1;
+            }
+            return;
+        }
+        self.dead_gaps.insert(probe, gaps);
+        self.tracked_bytes += cost;
+    }
+
+    /// Replaces `handle`'s own `live_history` entry outright, unless doing
+    /// so would push this state's tracking bytes past `budget`: a position
+    /// dropped here simply reads as live since before any checkpoint
+    /// existed at its next death, the same safe direction as every other
+    /// addition.
+    fn live_history_insert(&mut self, handle: H, live_from: Seq, gaps: DeadGaps, budget: usize) {
+        let probe = handle.probe();
+        self.live_history_remove(probe);
+        let cost = live_entry_bytes::<H>(gaps.len());
+        if self.tracked_bytes + cost > budget {
+            #[cfg(test)]
+            {
+                self.budget_evictions += 1;
+            }
+            return;
+        }
+        if !gaps.is_empty() {
+            self.gapped.insert(probe);
+        }
+        self.live_from_index
+            .entry(live_from)
+            .or_default()
+            .push(probe);
+        self.live_history.insert(
+            probe,
+            LiveEntry {
+                handle,
+                live_from,
+                gaps,
+            },
+        );
+        self.tracked_bytes += cost;
+    }
+
+    /// Removes `probe`'s own `live_history` entry, if any, crediting its
+    /// bytes back and returning its handle, `live_from` and stretch table.
+    fn live_history_remove(&mut self, probe: Idx<H::Item>) -> Option<(H, Seq, DeadGaps)> {
+        let entry = self.live_history.remove(&probe)?;
+        self.tracked_bytes -= live_entry_bytes::<H>(entry.gaps.len());
+        if let Some(group) = self.live_from_index.get_mut(&entry.live_from) {
+            group.retain(|&p| p != probe);
+            if group.is_empty() {
+                self.live_from_index.remove(&entry.live_from);
+            }
+        }
+        self.gapped.remove(&probe);
+        Some((entry.handle, entry.live_from, entry.gaps))
     }
 
     /// Records `handle` as dead, protected by the checkpoints in `window =
@@ -406,24 +384,15 @@ impl<H: Handle> ReuseState<H> {
     /// `None`, free at once: the handle's position was already at or beyond
     /// its arena's front, so no held checkpoint's saved length reaches it.
     ///
-    /// Either addition is dropped instead — untracked, exactly as if reuse
-    /// did not exist for it — when recording it would push this state's
-    /// tracking bytes past `budget`: `dead_tracking_bytes` bounds the bytes
-    /// of the entries this state itself holds, not the free list's or dead
-    /// deque's own container capacity, so every addition to either is
-    /// checked against it the same way.
-    ///
-    /// Consumes this position's own `revived` entry, if any, into the new
-    /// `DeadBlock`'s `live_from` and [`DeadGaps`]: a position
-    /// [`discard_deaths_after`](Self::discard_deaths_after) or an undone
-    /// reuse found live again has been live, continuously, since the
-    /// recorded `live_from`, modulo the gaps it carries. A position with no
-    /// such entry has been live since before any checkpoint existed, with
-    /// no gaps, recorded the same way as `(Seq(0), DeadGaps::none())`.
+    /// Consumes this position's own `live_history` entry, if any, into the
+    /// new `DeadBlock`'s `live_from` and stretch table: a position
+    /// [`discard_deaths_after`](Self::discard_deaths_after) found live
+    /// again has been live, continuously, since the recorded `live_from`,
+    /// modulo the stretches it carries. A position with no such entry has
+    /// been live since before any checkpoint existed, with no stretches.
     pub(super) fn die(&mut self, handle: H, window: Option<DeathWindow>, budget: usize) {
         let (live_from, gaps) = self
-            .revived
-            .remove(&handle.probe())
+            .live_history_remove(handle.probe())
             .map_or((Seq(0), DeadGaps::none()), |(_, live_from, gaps)| {
                 (live_from, gaps)
             });
@@ -454,12 +423,6 @@ impl<H: Handle> ReuseState<H> {
             .filter(|h| arena.is_valid(h.probe()))
             .map(|h| h.width())
             .sum();
-        let undone: usize = self
-            .undone
-            .iter()
-            .filter(|u| arena.is_valid(u.handle.probe()))
-            .map(|u| u.handle.width())
-            .sum();
-        dead + free + undone
+        dead + free
     }
 }

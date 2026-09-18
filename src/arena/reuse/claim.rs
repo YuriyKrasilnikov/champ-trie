@@ -1,6 +1,6 @@
-//! Claiming a handle for reuse from the free list, the dead deque or the
-//! undone list, and reversing that claim if the plan that took it discards
-//! instead of committing.
+//! Claiming a handle for reuse from the free list or the dead deque, and
+//! reversing that claim if the plan that took it discards instead of
+//! committing.
 
 use std::collections::VecDeque;
 use std::mem::size_of;
@@ -10,7 +10,6 @@ use safe_bump::Arena;
 use crate::arena::EMPTY_BUCKET_RETENTION;
 use crate::registry::{Registry, Seq};
 
-use super::journal::UndoneReuse;
 use super::{Claim, DEAD_INSPECTION_BUDGET, DeadBlock, DeadGaps, DeathWindow, Handle, ReuseState};
 
 impl<H: Handle> ReuseState<H> {
@@ -21,6 +20,10 @@ impl<H: Handle> ReuseState<H> {
     /// with no existing entry does not touch that count.
     pub(super) fn push_free(&mut self, handle: H, budget: usize) {
         if self.tracked_bytes + size_of::<H>() > budget {
+            #[cfg(test)]
+            {
+                self.budget_evictions += 1;
+            }
             return;
         }
         let fills_empty_bucket = self.free.get(&handle.width()).is_some_and(Vec::is_empty);
@@ -35,7 +38,9 @@ impl<H: Handle> ReuseState<H> {
     /// `window` and `live_from` (see [`DeadBlock`]), unless doing so would
     /// push this state's tracking bytes past `budget`. Used for a fresh
     /// death: [`try_reuse`] always inspects from the front, so a new death
-    /// takes its place at the end of the queue.
+    /// takes its place at the end of the queue. `gaps`, when nonempty, joins
+    /// [`ReuseState::dead_gaps`] under the same budget check, independent of
+    /// whether the `DeadBlock` itself was recorded.
     pub(super) fn push_dead(
         &mut self,
         handle: H,
@@ -45,6 +50,10 @@ impl<H: Handle> ReuseState<H> {
         budget: usize,
     ) {
         if self.tracked_bytes + size_of::<DeadBlock<H>>() > budget {
+            #[cfg(test)]
+            {
+                self.budget_evictions += 1;
+            }
             return;
         }
         let (first, last, death_seq) = window;
@@ -54,23 +63,26 @@ impl<H: Handle> ReuseState<H> {
             last,
             death_seq,
             live_from,
-            gaps,
         });
         self.tracked_bytes += size_of::<DeadBlock<H>>();
+        if !gaps.is_empty() {
+            self.set_dead_gaps(handle.probe(), gaps, budget);
+        }
     }
 
     /// Reinserts `handle` into the dead deque at the position its own
     /// `death_seq` keeps the deque's nondecreasing order at, ahead of
     /// every entry sharing that same `death_seq`, unless doing so would
     /// push this state's tracking bytes past `budget`. Used only by
-    /// [`restore_claim`](Self::restore_claim): a claim taken from the dead
-    /// deque always came from the front of that deque as it stood at the
-    /// time, but [`try_reuse`] can have swapped the deferred deque in
-    /// behind it since, so the front is not always where this handle's
-    /// own `death_seq` belongs any more — the first entry whose own
-    /// `death_seq` is at least this one's is, usually the very front,
-    /// where every entry restored from a fresh, unswapped deque shares its
-    /// death with the rest of the round [`try_reuse`] met it in.
+    /// [`restore_claim`](Self::restore_claim) and by a rollback rebuilding a
+    /// dead entry from `live_history`: a claim taken from the dead deque
+    /// always came from the front of that deque as it stood at the time,
+    /// but [`try_reuse`] can have swapped the deferred deque in behind it
+    /// since, so the front is not always where this handle's own
+    /// `death_seq` belongs any more — the first entry whose own `death_seq`
+    /// is at least this one's is, usually the very front, where every entry
+    /// restored from a fresh, unswapped deque shares its death with the
+    /// rest of the round [`try_reuse`] met it in.
     pub(super) fn push_dead_ordered(
         &mut self,
         handle: H,
@@ -80,6 +92,10 @@ impl<H: Handle> ReuseState<H> {
         budget: usize,
     ) {
         if self.tracked_bytes + size_of::<DeadBlock<H>>() > budget {
+            #[cfg(test)]
+            {
+                self.budget_evictions += 1;
+            }
             return;
         }
         let (first, last, death_seq) = window;
@@ -96,42 +112,12 @@ impl<H: Handle> ReuseState<H> {
                 last,
                 death_seq,
                 live_from,
-                gaps,
             },
         );
         self.tracked_bytes += size_of::<DeadBlock<H>>();
-    }
-
-    /// Adds `handle` to the undone list under `(reuse_seq, first, last)`,
-    /// replacing any existing entry naming the same handle, unless doing so
-    /// would push this state's tracking bytes past `budget`.
-    pub(super) fn push_undone(
-        &mut self,
-        handle: H,
-        reuse_seq: Seq,
-        first: Seq,
-        last: Seq,
-        budget: usize,
-    ) {
-        if self.tracked_bytes + size_of::<UndoneReuse<H>>() > budget {
-            return;
+        if !gaps.is_empty() {
+            self.set_dead_gaps(handle.probe(), gaps, budget);
         }
-        let slot = handle.probe().slot();
-        if let Some(position) = self
-            .undone
-            .iter()
-            .position(|existing| existing.handle.probe().slot() == slot)
-        {
-            self.undone.remove(position);
-            self.tracked_bytes -= size_of::<UndoneReuse<H>>();
-        }
-        self.undone.push(UndoneReuse {
-            handle,
-            reuse_seq,
-            first,
-            last,
-        });
-        self.tracked_bytes += size_of::<UndoneReuse<H>>();
     }
 
     /// Looks for a handle of exactly `width` to reuse: the free list first,
@@ -144,18 +130,21 @@ impl<H: Handle> ReuseState<H> {
     /// together); then up to [`DEAD_INSPECTION_BUDGET`]
     /// candidates at the head of the dead deque, each validated the same way
     /// and checked against `registry` — one no longer protected becomes
-    /// free and, if its width matches, is returned directly instead of
-    /// round-tripping through the free list; one still protected moves to
-    /// the back of the deferred deque for a later attempt, keeping the dead
-    /// deque itself in nondecreasing `death_seq` order. Once the dead deque
-    /// empties this way, it swaps with the deferred one, so the candidates
-    /// deferred this round become the next round's own inspection order,
-    /// and the now-empty deque left behind — carrying whatever capacity the
-    /// side it swapped from had reserved — releases that reservation, so
-    /// the pair together never holds more than one round's own capacity
-    /// plus whatever the newly active side grows to next.
-    /// A candidate promoted or deferred this way, rather than matched, is
-    /// not part of the returned [`Claim`]: see its documentation for what
+    /// free (its own stretch table, if any, dropped along with it, since a
+    /// free position needs neither `live_from` nor stretches) and, if its
+    /// width matches, is returned directly instead of round-tripping
+    /// through the free list; one still protected moves to the back of the
+    /// deferred deque for a later attempt, its own stretch table (if any)
+    /// left in place under the same key, keeping the dead deque itself in
+    /// nondecreasing `death_seq` order. Once the dead deque empties this
+    /// way, it swaps with the deferred one, so the candidates deferred this
+    /// round become the next round's own inspection order, and the
+    /// now-empty deque left behind — carrying whatever capacity the side it
+    /// swapped from had reserved — releases that reservation, so the pair
+    /// together never holds more than one round's own capacity plus
+    /// whatever the newly active side grows to next. A candidate promoted
+    /// or deferred this way, rather than matched, is not part of the
+    /// returned [`Claim`]: see its documentation for what
     /// [`restore_claim`](Self::restore_claim) does and does not undo.
     /// Returns `None` when neither source has a usable candidate, leaving
     /// the caller to allocate fresh.
@@ -175,7 +164,6 @@ impl<H: Handle> ReuseState<H> {
                     claim = Some(Claim {
                         handle,
                         window: None,
-                        undone_origin: None,
                     });
                     break;
                 }
@@ -200,6 +188,7 @@ impl<H: Handle> ReuseState<H> {
             self.tracked_bytes -= size_of::<DeadBlock<H>>();
             if !arena.is_valid(candidate.handle.probe()) {
                 // A rollback truncated this slot away; it is gone for good.
+                self.take_dead_gaps(candidate.handle.probe());
                 continue;
             }
             let held = registry.is_some_and(|r| r.held_in(candidate.first, candidate.last));
@@ -210,12 +199,13 @@ impl<H: Handle> ReuseState<H> {
             }
             if found.is_none() && candidate.handle.width() == width {
                 let window = (candidate.first, candidate.last, candidate.death_seq);
+                let gaps = self.take_dead_gaps(candidate.handle.probe());
                 found = Some(Claim {
                     handle: candidate.handle,
-                    window: Some((window, candidate.live_from, candidate.gaps)),
-                    undone_origin: None,
+                    window: Some((window, candidate.live_from, gaps)),
                 });
             } else {
+                self.take_dead_gaps(candidate.handle.probe());
                 self.push_free(candidate.handle, budget);
             }
         }
@@ -223,65 +213,32 @@ impl<H: Handle> ReuseState<H> {
             std::mem::swap(&mut self.dead, &mut self.deferred);
             self.deferred = VecDeque::new();
         }
-        if found.is_some() {
-            return found;
-        }
-
-        // A handle a rollback undid because some surviving checkpoint still
-        // needed its reused content: still not part of the live trie now,
-        // so a width match here is as reusable as one from the dead deque,
-        // once no held checkpoint reaches its protecting window any more.
-        let position = self.undone.iter().position(|candidate| {
-            candidate.handle.width() == width
-                && arena.is_valid(candidate.handle.probe())
-                && !registry.is_some_and(|r| r.held_in(candidate.first, candidate.last))
-        });
-        position.map(|position| {
-            let candidate = self.undone.remove(position);
-            self.tracked_bytes -= size_of::<UndoneReuse<H>>();
-            Claim {
-                handle: candidate.handle,
-                window: None,
-                undone_origin: Some((candidate.reuse_seq, candidate.first, candidate.last)),
-            }
-        })
+        found
     }
 
     /// Settles a claim [`try_reuse`] handed out once the plan that claimed it
-    /// has published: the reuse is journaled through
-    /// [`record_reuse`](Self::record_reuse), within `budget`, so a later
-    /// rollback to a checkpoint created before this moment can undo it. The
-    /// content this reuse just wrote is also live from this exact moment on,
-    /// so that a later, ordinary death of this same position — one no
-    /// rollback ever undoes this reuse before — records that as its own
-    /// `live_from` rather than assuming it has been live since before any
-    /// checkpoint existed.
+    /// has published: the content this reuse just wrote is live from this
+    /// exact moment on, recorded in `live_history` under the registry's
+    /// current sequence number, with no stretches of its own yet.
     pub(in crate::arena) fn settle_claim(
         &mut self,
-        claim: Claim<H>,
+        claim: &Claim<H>,
         registry: Option<&Registry>,
         budget: usize,
     ) {
-        if let Some(registry) = registry {
-            self.record_live_from(claim.handle, registry.next_seq(), DeadGaps::none(), budget);
-        }
-        self.record_reuse(claim.handle, registry, claim.window, budget);
+        let Some(registry) = registry else { return };
+        self.live_history_insert(claim.handle, registry.next_seq(), DeadGaps::none(), budget);
     }
 
     /// Returns a claim [`try_reuse`] handed out to the structure it came
     /// from, unclaimed: the free list when it carried no window and came
-    /// from there, the dead deque under its original window and
-    /// `death_seq`-ordered position when it came from there, or the
-    /// undone list under its own `(reuse_seq, first, last)` when it came
-    /// from there. Used when the plan that claimed it discards instead of
+    /// from there, or the dead deque under its original window,
+    /// `death_seq`-ordered position and stretch table when it came from
+    /// there. Used when the plan that claimed it discards instead of
     /// committing. Reverses exactly this one claim; see [`Claim`]'s
     /// documentation for what the same [`try_reuse`] call may also have
     /// done to other candidates, which this does not touch.
     pub(in crate::arena) fn restore_claim(&mut self, claim: Claim<H>, budget: usize) {
-        if let Some((reuse_seq, first, last)) = claim.undone_origin {
-            self.push_undone(claim.handle, reuse_seq, first, last, budget);
-            return;
-        }
         match claim.window {
             None => self.push_free(claim.handle, budget),
             Some((window, live_from, gaps)) => {

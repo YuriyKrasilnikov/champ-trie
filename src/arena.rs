@@ -54,8 +54,8 @@ type DyingBlocks<T> = BTreeMap<usize, Vec<Block<T>>>;
 /// Each retained empty bucket costs its width key's `BTreeMap` node plus its
 /// `Vec`'s own reserved capacity, on top of whatever
 /// `MemoryPolicy::dead_tracking_bytes` already tracks: that ceiling bounds
-/// the dead deque's, the free lists' and the reuse journal's own entries, not
-/// the containers holding them.
+/// the dead deque's, the free lists' and the stretch tables' own entries,
+/// not the containers holding them.
 const EMPTY_BUCKET_RETENTION: usize = 32;
 /// A node handle a running plan has claimed from the persistent reuse state.
 type NodeClaim<K, V> = Claim<Idx<Node<K, V>>>;
@@ -145,8 +145,8 @@ pub struct ChampArena<K, V> {
     reuse_children: ReuseState<Block<Idx<Node<K, V>>>>,
     /// Node handles the running operation's plan has claimed from
     /// `reuse_nodes`, on loan until the operation commits, settling each
-    /// claim into the persistent reuse journal, or discards, returning every
-    /// one to exactly where it came from.
+    /// claim as live content, or discards, returning every one to exactly
+    /// where it came from.
     claimed_nodes: Vec<NodeClaim<K, V>>,
     /// Entry-block handles the running operation's plan has claimed from
     /// `reuse_entries`, the same role as `claimed_nodes`.
@@ -473,10 +473,10 @@ impl<K, V> ChampArena<K, V> {
     }
 
     /// Bytes each arena's own dead-block and reuse bookkeeping occupies:
-    /// the dead deque, the free lists and the reuse journal. Not slot
-    /// counts — these are the fields' own stack sizes times how many
-    /// entries each arena holds, capped independently by
-    /// [`MemoryPolicy::dead_tracking_bytes`].
+    /// the dead deque, the free lists and the stretch tables that record
+    /// when a position last became live. Not slot counts — these are the
+    /// fields' own stack sizes times how many entries each arena holds,
+    /// capped independently by [`MemoryPolicy::dead_tracking_bytes`].
     pub(crate) const fn dead_tracking_bytes(&self) -> ArenaCounts {
         ArenaCounts {
             nodes: self.reuse_nodes.tracking_bytes(),

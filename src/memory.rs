@@ -246,10 +246,11 @@ pub struct MemoryReport {
     /// does not; see [`ScratchCounts`].
     pub scratch: ScratchCounts,
     /// Logical bookkeeping payload each arena's own dead-block and reuse
-    /// tracking holds — the dead deque, the free lists and the reuse
-    /// journal, each entry counted at its own in-memory size — capped
-    /// independently per arena by `MemoryPolicy::dead_tracking_bytes`. Not
-    /// the containers' own reserved capacity, which can exceed this.
+    /// tracking holds — the dead deque, the free lists and the stretch
+    /// tables that record when a position last became live, each entry
+    /// counted at its own in-memory size — capped independently per arena
+    /// by `MemoryPolicy::dead_tracking_bytes`. Not the containers' own
+    /// reserved capacity, which can exceed this.
     pub dead_tracking_bytes: ArenaCounts,
 }
 

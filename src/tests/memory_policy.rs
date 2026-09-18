@@ -288,9 +288,10 @@ fn a_small_dead_tracking_ceiling_undercounts_reusable_but_stays_correct() {
 }
 
 /// A zero dead-tracking ceiling means every addition — a free entry, a
-/// protected dead one, a journaled reuse — is over budget the moment it is
-/// attempted, so the report reads zero after every single operation, not
-/// just in aggregate; the map stays fully correct throughout.
+/// protected dead one, a revived position's own stretch table — is over
+/// budget the moment it is attempted, so the report reads zero after every
+/// single operation, not just in aggregate; the map stays fully correct
+/// throughout.
 #[test]
 fn a_zero_dead_tracking_ceiling_keeps_the_report_at_zero_through_every_operation() {
     let policy = MemoryPolicy::new().with_dead_tracking_bytes(0);
