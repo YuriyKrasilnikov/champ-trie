@@ -6,9 +6,11 @@
 //! longer. Equal lengths do not mean equal contents: a removal that empties
 //! the map allocates nothing and changes only the root, so two checkpoints at
 //! the same lengths can hold different states, and each restores its own. A
-//! whole-map rebuild invalidates every checkpoint. The map must agree with
-//! the model on every held handle after every step, and a valid handle must
-//! restore exactly the contents recorded for it.
+//! whole-map rebuild invalidates every checkpoint, unless the map has no
+//! live entry and no arena has ever allocated a slot, in which case it does
+//! nothing at all. The map must agree with the model on every held handle
+//! after every step, and a valid handle must restore exactly the contents
+//! recorded for it.
 //!
 //! Two judges are checked against the model separately: the three arenas
 //! alone, which inspect the saved prefixes, and the checkpoint registry,
@@ -158,6 +160,15 @@ fn check_agreement(
     );
 }
 
+/// Whether `extend_rebuild_whole_map(std::iter::empty())` actually runs
+/// against a map currently holding `model`'s content at `arena_len`: mirrors
+/// `prepare_rebuild_input`'s own early return, since `run` never calls it
+/// with anything but an empty iterator.
+fn rebuild_runs(model: &BTreeMap<u64, u64>, arena_len: (usize, usize, usize)) -> bool {
+    let (nodes, entries, children) = arena_len;
+    !model.is_empty() || nodes > 0 || entries > 0 || children > 0
+}
+
 fn run(seed: u64, steps: u64) {
     let mut rng = Rng(seed | 1);
     let mut map: ChampMap<u64, u64> = ChampMap::new();
@@ -231,10 +242,13 @@ fn run(seed: u64, steps: u64) {
                 drop(held.swap_remove(i));
             }
             96 => {
+                let runs = rebuild_runs(&model, map.arena_len());
                 map.extend_rebuild_whole_map(std::iter::empty());
-                epoch += 1;
-                for h in &mut held {
-                    h.valid = false;
+                if runs {
+                    epoch += 1;
+                    for h in &mut held {
+                        h.valid = false;
+                    }
                 }
             }
             _ => {
@@ -266,7 +280,7 @@ fn run(seed: u64, steps: u64) {
 
 #[test]
 fn checkpoint_validity_agrees_with_the_history_model() {
-    for seed in 1..=12u64 {
+    for seed in 1..=2000u64 {
         run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 400);
     }
 }
