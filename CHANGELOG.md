@@ -272,10 +272,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   captured when its value is inserted or replaced: changing, while a value
   is in the map, anything its own `Eq` or `Hash` observes is a logic error,
   as it is for the keys of the standard library's maps, and leaves the
-  result of `eq` and `hash` unspecified, never undefined. `Hash` folds
-  `adhash` together with `len`, so two equal maps always hash equally; two
-  unequal maps may still land in the same hash bucket at the rate
-  `adhash`'s own fingerprint collisions occur.
+  result of `eq` and `hash` unspecified. The map adds no undefined behavior
+  of its own: a panic raised by the key's or value's `Eq` or `Hash`
+  propagates to the caller, and `eq` and `hash` leave the map unchanged.
+  `Hash` folds `adhash` together with `len`, so two equal maps always hash
+  equally; two unequal maps may still land in the same hash bucket at the
+  rate `adhash`'s own fingerprint collisions occur.
 
 ## [0.3.0] - 2026-09-03
 

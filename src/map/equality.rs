@@ -10,10 +10,12 @@ use super::ChampMap;
 /// inserted or replaced. Changing, while a value is in the map, anything
 /// that value's own `Eq` or `Hash` observes is a logic error, exactly as the
 /// standard library documents for the keys of its own maps: the result of
-/// `eq` and `hash` on such a map is unspecified, never undefined behavior
-/// and never a panic. Insertion order, checkpoints and rollbacks play no
-/// part; a length or fingerprint mismatch short-circuits before any key is
-/// looked up.
+/// `eq` and `hash` on such a map is unspecified. The map adds no undefined
+/// behavior of its own: a panic raised by the key's or value's `Eq` or
+/// `Hash` propagates to the caller, and `eq` and `hash` leave the map
+/// unchanged. Insertion order, checkpoints and rollbacks play no part; a
+/// length or fingerprint mismatch short-circuits before any key is looked
+/// up.
 impl<K: Hash + Eq, V: Hash + Eq> PartialEq for ChampMap<K, V> {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len()

@@ -322,9 +322,11 @@ the fingerprint is captured when its value was last inserted or replaced.
 Changing, while a value is in the map, anything that value's own `Eq` or
 `Hash` observes is a logic error, exactly as the standard library documents
 for the keys of its own maps: the result of `eq` and `hash` on such a map is
-unspecified, never undefined behavior and never a panic. Insertion order,
-checkpoints and rollbacks play no part; `Hash` folds `adhash` together with
-`len`, so equal maps always hash equally.
+unspecified. The map adds no undefined behavior of its own: a panic raised
+by the key's or value's `Eq` or `Hash` propagates to the caller, and `eq`
+and `hash` leave the map unchanged. Insertion order, checkpoints and
+rollbacks play no part; `Hash` folds `adhash` together with `len`, so equal
+maps always hash equally.
 
 ## Limitations
 
