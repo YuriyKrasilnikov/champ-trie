@@ -39,7 +39,10 @@ impl<H: Handle> ReuseState<H> {
     /// before the truncation this same rollback is about to apply — never
     /// read from the arena itself, which the truncation has not touched
     /// yet): a position at or beyond it is gone with the suffix regardless
-    /// of anything else and is dropped outright, stretch table included.
+    /// of anything else and is dropped outright, stretch table included,
+    /// whether this state reads it as live
+    /// ([`drop_live_above`](Self::drop_live_above), which runs first) or
+    /// holds it dead or deferred.
     ///
     /// Below that length, two symmetric passes decide every remaining
     /// entry's fate. The dead and deferred deques hold their own entries in
@@ -85,6 +88,7 @@ impl<H: Handle> ReuseState<H> {
             arena: checkpoint_arena,
             stretch_bound: registry.and_then(|r| r.newest_before(checkpoint_arena, next_seq)),
         };
+        self.drop_live_above(truncated_len);
         let mut memo: LiveFromBoundMemo = None;
         let dead_visited =
             self.promote_suffix(&target, registry, budget, &mut memo, |s| &mut s.dead);
@@ -99,6 +103,27 @@ impl<H: Handle> ReuseState<H> {
         }
         #[cfg(not(test))]
         let _ = (dead_visited, deferred_visited);
+    }
+
+    /// Removes every `live_history` record naming a position at or beyond
+    /// `truncated_len`, its index entry, its stretch table and its bytes
+    /// with it: the truncation this same rollback is about to apply takes
+    /// those positions away, and the version it restores reaches none of
+    /// them, whatever any record says about them. So no record of a
+    /// position can still be waiting when an allocation is handed that
+    /// position again under a new generation.
+    ///
+    /// `live_history` is keyed by a stamped index ordered by slot first, so
+    /// the records at or beyond a length are exactly a suffix of it: this
+    /// costs one removal per record removed, never a pass over the table.
+    fn drop_live_above(&mut self, truncated_len: usize) {
+        while let Some(&probe) = self.live_history.keys().next_back()
+            && probe.slot() >= truncated_len
+        {
+            self.live_history_remove(probe);
+            #[cfg(test)]
+            self.note(Regime::LiveEntryTruncatedAway);
+        }
     }
 
     /// Walks the suffix of `field(self)` whose `death_seq` exceeds
@@ -206,8 +231,10 @@ impl<H: Handle> ReuseState<H> {
     /// one whose (pruned) stretches cover it, checked only among the
     /// entries `gapped` names — and rebuilds each as a dead entry, or frees
     /// it when no held checkpoint's saved length reaches its position any
-    /// more. The stretches `gapped` names are pruned first, but only once
-    /// per release epoch: a stretch loses its audience only when a
+    /// more. Every entry it sees names a position below the restored
+    /// length, [`drop_live_above`](Self::drop_live_above) having already
+    /// retired the rest. The stretches `gapped` names are pruned first, but
+    /// only once per release epoch: a stretch loses its audience only when a
     /// checkpoint leaves the held list, so repeating that walk at one epoch
     /// could only find again exactly what the walk before it already found.
     /// Whether a stretch covers `target_seq` is still asked of every one of
@@ -272,13 +299,6 @@ impl<H: Handle> ReuseState<H> {
             let Some((handle, live_from, gaps)) = self.live_history_remove(probe) else {
                 continue;
             };
-            if probe.slot() >= target.truncated_len {
-                // Gone with the truncation this same rollback is about to
-                // apply.
-                #[cfg(test)]
-                self.note(Regime::LiveEntryTruncatedAway);
-                continue;
-            }
             match registry.protection_at_or_after(target.arena, probe.slot(), live_from) {
                 None => {
                     self.push_free(handle, budget);

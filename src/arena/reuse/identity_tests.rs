@@ -117,6 +117,23 @@ fn regrown_second_generation(positions: usize) -> Scene {
     scene
 }
 
+/// A rollback restores a length, and every position at or beyond it goes
+/// with the suffix the truncation cuts: none of them is left behind as a
+/// position the bookkeeping still reads as live.
+#[test]
+fn a_rollback_to_nothing_leaves_no_record_of_the_truncated_suffix() {
+    for positions in GENERATIONS {
+        let scene = truncated_first_generation(positions);
+        assert_eq!(
+            scene.state.live_history_len(),
+            0,
+            "over {positions} positions, the reconcile left {} records of a \
+             suffix the truncation takes away",
+            scene.state.live_history_len()
+        );
+    }
+}
+
 /// A record of the table and the index entry naming it are one record: a
 /// slot a regrowth hands out again carries a record of its own, and filing
 /// it neither hides nor displaces whatever the slot's earlier generation

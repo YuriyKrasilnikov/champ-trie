@@ -81,8 +81,8 @@ pub enum Regime {
     /// A `live_history` entry demoted because the rollback target falls
     /// inside one of its own stretches is rebuilt as dead or free.
     DemotedByStretch,
-    /// A `live_history` entry singled out for demotion is at or beyond the
-    /// truncated length and is dropped with the suffix outright.
+    /// A `live_history` entry names a position at or beyond the truncated
+    /// length and is dropped with the suffix outright.
     LiveEntryTruncatedAway,
     /// A sweep step drops a `live_history` entry at or past the visited
     /// bucket's own split point because none of its stretches are needed
