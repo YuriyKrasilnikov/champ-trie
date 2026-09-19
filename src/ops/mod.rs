@@ -12,3 +12,4 @@ pub mod rebuild;
 pub mod remove;
 pub mod trace;
 pub mod tree_builder;
+pub mod trie_order;

@@ -7,6 +7,7 @@ use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
 use crate::ops::trace::TraceCounters;
+use crate::ops::trie_order;
 use crate::store::ChampStore;
 
 /// Entry with a precomputed route hash and `AdHash` contribution.
@@ -212,9 +213,11 @@ impl<K, V> Default for BuildScratch<K, V> {
 /// `entries` is itself on loan from a scratch pool gets it back, empty, once
 /// this returns.
 ///
-/// Sorts `entries` by [`node::trie_order_key`] once, then partitions the
-/// sorted slice into ranges by CHAMP hash fragment as it recurses — the same
-/// technique batch merging uses on its own already-sorted input — so the
+/// Puts `entries` in [`node::trie_order_key`] order once — entries that share
+/// a route hash keeping the order they arrived in, which is the order their
+/// full-hash collision bucket ends up holding them in — then partitions the
+/// ordered slice into ranges by CHAMP hash fragment as it recurses, the same
+/// technique batch merging uses on its own already-ordered input, so the
 /// build touches `scratch`'s per-depth buffers instead of allocating a fresh
 /// set of 32 fragment buckets at every node.
 pub fn build_prepared_node<K, V, S>(
@@ -227,7 +230,7 @@ where
     S: ChampStore<K, V>,
 {
     debug_assert!(!entries.is_empty());
-    entries.sort_unstable_by_key(|entry| node::trie_order_key(entry.route_hash));
+    trie_order::sort_by_trie_order(entries);
     let count = entries.len();
     let mut iter = entries.drain(..);
     build_range(store, &mut iter, count, shift, scratch)
