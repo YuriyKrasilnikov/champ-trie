@@ -10,7 +10,7 @@ use safe_bump::{Arena, Idx};
 use crate::registry::{Registry, Seq, Ticket};
 use crate::{ArenaCounts, CheckpointArena};
 
-use super::{DeadGaps, ReuseState};
+use super::{DeadGaps, ReuseState, live_entry_bytes};
 
 const NODES: CheckpointArena = CheckpointArena::Nodes;
 
@@ -251,4 +251,33 @@ fn idx_orders_by_slot_before_generation() {
         visited.windows(2).all(|pair| pair[0] <= pair[1]),
         "a BTreeSet of the handles must iterate in non-decreasing slot order, got {visited:?}"
     );
+}
+
+/// A refusal inside [`ReuseState::live_history_insert`] still removes the
+/// record already filed under the same handle: filing a second record for
+/// one handle under a budget too small for it leaves the table with no
+/// record at all for that handle, not the record the first filing left.
+#[test]
+fn a_refused_replacement_still_drops_the_record_it_would_have_replaced() {
+    let mut arena: Arena<u64> = Arena::new();
+    let mut state: ReuseState<Idx<u64>> = ReuseState::new();
+    let handle = arena.alloc(0);
+    let cost = live_entry_bytes::<Idx<u64>>(0);
+
+    state.live_history_insert(handle, Seq(0), DeadGaps::none(), cost);
+    assert_eq!(state.live_history_len(), 1);
+    assert_eq!(state.tracking_bytes(), cost);
+
+    state.live_history_insert(handle, Seq(1), DeadGaps::none(), 0);
+    assert_eq!(
+        state.live_history_len(),
+        0,
+        "a refused replacement must not leave the record it would have replaced"
+    );
+    assert_eq!(
+        state.tracking_bytes(),
+        0,
+        "tracked_bytes must go down by the first record's own cost"
+    );
+    state.assert_index_matches_table();
 }

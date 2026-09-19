@@ -209,6 +209,10 @@ impl<H: Handle> ReuseState<H> {
     /// so would push this state's tracking bytes past `budget`: a position
     /// dropped here simply reads as live since before any checkpoint
     /// existed at its next death, the same safe direction as every other
+    /// addition. A refusal drops the record it would have replaced as well:
+    /// the record already filed under `handle` is removed before the
+    /// budget test runs, so the position then reads as live since before
+    /// any checkpoint existed, the same safe direction as every other
     /// addition.
     pub(super) fn live_history_insert(
         &mut self,
