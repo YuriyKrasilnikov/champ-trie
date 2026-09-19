@@ -56,47 +56,52 @@ where
     }
 
     sort_by_trie_order(&mut entries);
-    dedup_last_occurrence(&mut entries, store.tracer_mut());
+    collapse_duplicate_keys(&mut entries, store.tracer_mut());
     store.tracer_mut().batch_dedup();
     entries
 }
 
 /// Collapses `entries`, sorted by
 /// [`trie_order_key`](crate::node::trie_order_key) with the arrival index as
-/// a tiebreaker, to one entry per key.
+/// a tiebreaker, to one entry per key: the position of a key's first
+/// occurrence, holding the key and value of its last one — what a sequence of
+/// inserts of the same occurrences leaves behind.
 ///
 /// Two entries with the same key always share a route hash, so every key's
 /// occurrences fall inside one contiguous run of equal route hashes, in
-/// arrival order within that run. This walks each run once, keeping only the
-/// entries whose key does not recur later in the same run — the run's last
-/// occurrence of each key — and drops every earlier one immediately, here,
-/// rather than deferring it: a panic from a superseded value's own `Drop`
-/// then surfaces during preparation, before any arena write.
-fn dedup_last_occurrence<K: Eq, V>(entries: &mut Vec<Entry<K, V>>, tracer: &mut TraceCounters) {
+/// arrival order within that run. This walks each run once, comparing every
+/// occurrence against the keys the run has kept so far — at most one
+/// comparison per key already kept — and moving a repeat's key and value into
+/// the position its first occurrence already holds. Every superseded key and
+/// value ends up past the collapsed length and is destroyed at the truncation
+/// below: still inside preparation, so a panic from a superseded value's own
+/// `Drop` surfaces before any arena write.
+fn collapse_duplicate_keys<K: Eq, V>(entries: &mut Vec<Entry<K, V>>, tracer: &mut TraceCounters) {
     let len = entries.len();
     let mut write = 0_usize;
     let mut run_start = 0_usize;
     while run_start < len {
         let route_hash = entries[run_start].route_hash;
-        let mut run_end = run_start + 1;
-        while run_end < len && entries[run_end].route_hash == route_hash {
-            run_end += 1;
-        }
-
-        for i in run_start..run_end {
-            let superseded = (i + 1..run_end).any(|j| {
+        let kept_start = write;
+        let mut index = run_start;
+        while index < len && entries[index].route_hash == route_hash {
+            let first = (kept_start..write).find(|&kept| {
                 tracer.compare_key();
-                entries[i].key == entries[j].key
+                entries[kept].key == entries[index].key
             });
-            if !superseded {
-                if write != i {
-                    entries.swap(write, i);
+            if let Some(kept) = first {
+                // The repeat carries the representation that wins; the
+                // superseded one takes its place past the kept prefix.
+                entries.swap(kept, index);
+            } else {
+                if write != index {
+                    entries.swap(write, index);
                 }
                 write += 1;
             }
+            index += 1;
         }
-
-        run_start = run_end;
+        run_start = index;
     }
     entries.truncate(write);
 }
