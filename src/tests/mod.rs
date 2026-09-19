@@ -10,6 +10,7 @@ mod checkpoint_model;
 mod collision;
 mod completeness;
 mod composite_claim_panic;
+mod composite_claim_panic_rollback;
 mod composite_rollback;
 mod dead_deque_capacity;
 mod dead_discard_scale;
