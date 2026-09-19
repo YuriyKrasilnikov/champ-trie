@@ -283,7 +283,7 @@ impl<H: Handle> ReuseState<H> {
             self.note(Regime::SettleNoCheckpointHeld);
             return;
         };
-        let (next_seq, newest_held) = registry.next_seq_and_newest_held(arena);
+        let (next_seq, newest_held, epoch) = registry.next_seq_and_newest_held(arena);
         let position = claim.handle.probe().slot();
         if needed(newest_held, Seq(0), position) {
             self.live_history_insert(claim.handle, next_seq, DeadGaps::none(), budget);
@@ -293,7 +293,7 @@ impl<H: Handle> ReuseState<H> {
             #[cfg(test)]
             self.note(Regime::SettleSkippedNoAudience);
         }
-        self.sweep(arena, Some(registry));
+        self.sweep(arena, Some(registry), epoch);
     }
 
     /// Returns a claim [`try_reuse`] handed out to the structure it came

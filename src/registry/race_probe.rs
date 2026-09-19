@@ -21,7 +21,7 @@ impl Registry {
     ) -> Option<(Seq, Seq, Seq)> {
         let floor = self.locked(|slots| slots.held_seqs.range(seq..).next().map(|(&s, _)| s))?;
         between();
-        let (first, last, next) = self.protection_at(arena, idx)?;
+        let (first, last, next) = self.protection_at(arena, idx).window?;
         Some((first.max(floor), last, next))
     }
 }

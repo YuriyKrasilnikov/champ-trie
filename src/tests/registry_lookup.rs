@@ -49,7 +49,7 @@ fn next_seq_and_newest_held_answers_both_under_one_lock() {
     let registry = Registry::new();
     assert_eq!(
         registry.next_seq_and_newest_held(CheckpointArena::Nodes),
-        (Seq(0), None)
+        (Seq(0), None, 0)
     );
 
     let a = registry.register(ArenaCounts {
@@ -57,8 +57,14 @@ fn next_seq_and_newest_held_answers_both_under_one_lock() {
         entries: 0,
         children: 0,
     });
-    let (next_seq, newest) = registry.next_seq_and_newest_held(CheckpointArena::Nodes);
+    let (next_seq, newest, epoch) = registry.next_seq_and_newest_held(CheckpointArena::Nodes);
     assert_eq!(next_seq, Seq(a.seq().0 + 1));
     assert_eq!(newest, Some((a.seq(), 7)));
+    assert_eq!(epoch, 0, "nothing has left the held list yet");
     registry.release(a);
+    assert_eq!(
+        registry.next_seq_and_newest_held(CheckpointArena::Nodes),
+        (Seq(a.seq().0 + 1), None, 1),
+        "releasing the only held record raises the epoch it reports"
+    );
 }

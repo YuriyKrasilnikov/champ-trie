@@ -75,7 +75,7 @@ impl<H: Handle> ReuseState<H> {
         registry: Option<&Registry>,
         budget: usize,
     ) {
-        let next_seq = registry.map_or(Seq(u64::MAX), Registry::next_seq);
+        let (next_seq, epoch) = registry.map_or((Seq(u64::MAX), 0), Registry::next_seq_and_epoch);
         let target = ReconcileTarget {
             target_seq,
             truncated_len,
@@ -89,7 +89,7 @@ impl<H: Handle> ReuseState<H> {
         let deferred_visited =
             self.promote_suffix(&target, registry, budget, &mut memo, |s| &mut s.deferred);
         self.demote_stale_live(&target, registry, budget);
-        self.sweep(checkpoint_arena, registry);
+        self.sweep(checkpoint_arena, registry, epoch);
         #[cfg(test)]
         {
             self.discard_visited +=

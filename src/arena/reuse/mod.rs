@@ -62,7 +62,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use safe_bump::{Arena, Block, Idx};
 
 use crate::CheckpointArena;
-use crate::registry::{Registry, Seq};
+use crate::registry::{Protection, Registry, Seq};
 
 mod claim;
 mod gaps;
@@ -80,7 +80,7 @@ mod tests;
 mod trim;
 
 use gaps::{DeadGaps, dead_gaps_bytes, live_entry_bytes};
-use history::LiveEntry;
+use history::{LiveEntry, SweepLap};
 #[cfg(test)]
 use regimes::{REGIME_COUNT, Regime};
 
@@ -258,14 +258,14 @@ pub(super) struct ReuseState<H: Handle> {
     /// scanned for, since most positions in `live_history` never accumulate
     /// one.
     gapped: BTreeSet<Idx<H::Item>>,
-    /// The last record [`sweep`](Self::sweep) examined, as the
-    /// `(live_from, slot)` pair `live_from_index` orders it by, so the next
-    /// call resumes after it rather than always starting from the front: a
-    /// record a held checkpoint still legitimately needs must not be able
-    /// to block every record behind it from ever being examined, and a
-    /// group larger than one step must be crossed a step at a time rather
-    /// than from its start every call.
-    sweep_cursor: Option<(Seq, usize)>,
+    /// Where [`sweep`](Self::sweep) stands in its walk of `live_history`:
+    /// the record it last examined, so the next call resumes after it
+    /// rather than starting from the front — a record a held checkpoint
+    /// still legitimately needs must not be able to block every record
+    /// behind it from ever being examined, and a group larger than one step
+    /// must be crossed a step at a time — together with what the current
+    /// lap of that walk has already proved.
+    sweep: SweepLap,
     /// Running total [`tracking_bytes`](Self::tracking_bytes) returns:
     /// updated by the same amount as `dead`, `deferred`, `free`,
     /// `dead_gaps` or `live_history` on every push, pop or removal, so
@@ -343,7 +343,7 @@ impl<H: Handle> ReuseState<H> {
             live_history: BTreeMap::new(),
             live_from_index: BTreeMap::new(),
             gapped: BTreeSet::new(),
-            sweep_cursor: None,
+            sweep: SweepLap::new(),
             tracked_bytes: 0,
             #[cfg(test)]
             discard_visited: 0,
@@ -420,15 +420,18 @@ impl<H: Handle> ReuseState<H> {
     /// same incremental step [`settle_claim`](Self::settle_claim) runs: a
     /// workload that never rolls back still wants `live_history` bounded by
     /// how much of it a held checkpoint could still ask about, not by
-    /// however many reuses have ever settled.
+    /// however many reuses have ever settled. `protection` carries the
+    /// release epoch that step needs beside the window itself, both read
+    /// from one look at the registry.
     pub(super) fn die(
         &mut self,
         handle: H,
-        window: Option<DeathWindow>,
+        protection: Protection,
         arena: CheckpointArena,
         registry: Option<&Registry>,
         budget: usize,
     ) {
+        let Protection { window, epoch } = protection;
         #[cfg(test)]
         let had_record = self.live_history.contains_key(&handle.probe());
         let (live_from, gaps) = self
@@ -447,7 +450,7 @@ impl<H: Handle> ReuseState<H> {
             None => self.push_free(handle, budget),
             Some(window) => self.push_dead(handle, window, live_from, gaps, budget),
         }
-        self.sweep(arena, registry);
+        self.sweep(arena, registry, epoch);
     }
 
     /// Total slots held dead or free that are still part of `arena`: a

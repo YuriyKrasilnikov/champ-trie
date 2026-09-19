@@ -8,7 +8,7 @@ use safe_bump::{Block, Idx};
 use crate::ArenaCounts;
 use crate::CheckpointArena;
 use crate::node::{self, Entry, Node};
-use crate::registry::{Registry, Seq};
+use crate::registry::{Protection, Registry, Seq};
 
 use super::reuse::{Handle, ReuseState};
 use super::{ChampArena, DyingBlocks, EMPTY_BUCKET_RETENTION};
@@ -26,10 +26,12 @@ const fn node_blocks<K, V>(node: &Node<K, V>) -> NodeBlocks<K, V> {
     }
 }
 
-/// Window of protection a position in `arena` currently has: `None` when no
-/// held checkpoint's saved length reaches it, in which case it is free the
+/// Protection a position in `arena` currently has: no window when no held
+/// checkpoint's saved length reaches it, in which case it is free the
 /// moment it dies; otherwise the oldest and newest held checkpoint whose
-/// saved length reaches it, and the registry's next sequence number.
+/// saved length reaches it, and the registry's next sequence number. The
+/// release epoch of the same look comes with it, for the bookkeeping step
+/// that follows a death.
 ///
 /// Delegates entirely to [`Registry::protection_at`], which answers from one
 /// lock acquisition: a decision assembled from several separate registry
@@ -37,12 +39,14 @@ const fn node_blocks<K, V>(node: &Node<K, V>) -> NodeBlocks<K, V> {
 /// taken under a later, independent lock) could observe a checkpoint held at
 /// the first read and released by the second, disagreeing about whether this
 /// position is protected at all.
-fn protecting_window(
-    registry: Option<&Registry>,
-    arena: CheckpointArena,
-    idx: usize,
-) -> Option<(Seq, Seq, Seq)> {
-    registry?.protection_at(arena, idx)
+fn protection_of(registry: Option<&Registry>, arena: CheckpointArena, idx: usize) -> Protection {
+    registry.map_or_else(
+        || Protection {
+            window: None,
+            epoch: 0,
+        },
+        |registry| registry.protection_at(arena, idx),
+    )
 }
 
 /// Whether a block the running plan just marked dying at `idx` may be
@@ -50,7 +54,7 @@ fn protecting_window(
 /// checkpoint's saved length reaches it, or when every one that did has
 /// since released it.
 fn dying_reusable_now(registry: Option<&Registry>, arena: CheckpointArena, idx: usize) -> bool {
-    match protecting_window(registry, arena, idx) {
+    match protection_of(registry, arena, idx).window {
         None => true,
         Some((first, last, _)) => !registry
             .expect("a window implies a registry")
@@ -81,7 +85,7 @@ fn settle_dying<H, I>(
         let idx = handle.probe().slot();
         reuse.die(
             handle,
-            protecting_window(registry, arena, idx),
+            protection_of(registry, arena, idx),
             arena,
             registry,
             budget,

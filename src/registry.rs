@@ -19,6 +19,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::ArenaCounts;
@@ -30,6 +32,7 @@ mod race_probe;
 mod slots;
 
 pub use handle::Registration;
+pub use query::Protection;
 use slots::{Front, LenIndices, Record, Slots};
 
 /// Checkpoints issued in one storage epoch of a map.
@@ -40,6 +43,11 @@ use slots::{Front, LenIndices, Record, Slots};
 pub struct Registry {
     front: Front,
     slots: Mutex<Slots>,
+    /// Acquisitions of that lock, counted: the oracle a test checks a
+    /// caller's claimed cost against, read without the lock so that
+    /// reading it cannot change it.
+    #[cfg(test)]
+    locks: AtomicU64,
 }
 
 /// A checkpoint's position in its registry's issuance order.
@@ -96,8 +104,11 @@ impl Registry {
                 entries: AtomicUsize::new(0),
                 children: AtomicUsize::new(0),
             },
+            #[cfg(test)]
+            locks: AtomicU64::new(0),
             slots: Mutex::new(Slots {
                 next_seq: Seq::ZERO,
+                release_epoch: 0,
                 held: 0,
                 records: Vec::new(),
                 free: Vec::new(),
@@ -196,6 +207,7 @@ impl Registry {
                 slots.unlink(ticket.slot);
                 slots.held_seqs.remove(&ticket.seq);
                 slots.by_len.remove(lens, ticket.seq);
+                slots.release_epoch += 1;
                 self.front.store(slots.tail_lens());
             }
             slots.free.push(ticket.slot);
@@ -219,7 +231,9 @@ impl Registry {
         self.locked(|slots| {
             let lens = slots.record(target).lens;
             let mut cursor = slots.tail;
+            let mut discarded = false;
             while cursor != NONE && slots.records[cursor].lens.exceeds(lens) {
+                discarded = true;
                 #[cfg(test)]
                 {
                     slots.visited += 1;
@@ -237,6 +251,9 @@ impl Registry {
                 cursor == NONE || slots.records[cursor].lens.at_most(lens),
                 "the remaining newest record must not exceed the target"
             );
+            if discarded {
+                slots.release_epoch += 1;
+            }
             if cursor == NONE {
                 slots.held_seqs.clear();
                 slots.by_len.clear();
@@ -276,11 +293,41 @@ impl Registry {
         self.front.load()
     }
 
-    /// The registry's next sequence number: no checkpoint issued so far
+    /// The registry's next sequence number — no checkpoint issued so far
     /// carries it, and it is the one the next registered checkpoint
-    /// receives. O(1).
+    /// receives — together with the release epoch of the same locked
+    /// snapshot. O(1).
+    pub fn next_seq_and_epoch(&self) -> (Seq, u64) {
+        self.locked(|slots| (slots.next_seq, slots.release_epoch))
+    }
+
+    /// The registry's next sequence number alone.
+    ///
+    /// Exercised directly by the schedule model in the test suite;
+    /// production code reads it through
+    /// [`next_seq_and_epoch`](Self::next_seq_and_epoch) or
+    /// [`protection_at`](Self::protection_at), which answer it together
+    /// with what the caller needs it for.
+    #[cfg(test)]
     pub fn next_seq(&self) -> Seq {
         self.locked(|slots| slots.next_seq)
+    }
+
+    /// Times a record has left the list of held, undiscarded records.
+    ///
+    /// Exercised directly by the test suite; production code reads it from
+    /// whichever query it is already making.
+    #[cfg(test)]
+    pub fn release_epoch(&self) -> u64 {
+        self.locked(|slots| slots.release_epoch)
+    }
+
+    /// Times this registry's lock has been acquired. Read without it, so a
+    /// test can bracket a call with two reads and see only that call's own
+    /// acquisitions.
+    #[cfg(test)]
+    pub fn locks(&self) -> u64 {
+        self.locks.load(Ordering::Relaxed)
     }
 
     /// Test-only: sets the next sequence number directly, to exercise
@@ -341,6 +388,10 @@ impl Registry {
         // follows its checks, so a panic while the lock is held leaves the
         // records either untouched or completely updated; the state behind a
         // poisoned lock is therefore sound to keep using.
+        #[cfg(test)]
+        {
+            self.locks.fetch_add(1, Ordering::Relaxed);
+        }
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut slots)
     }

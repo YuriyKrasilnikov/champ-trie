@@ -6,7 +6,12 @@ use std::mem::size_of;
 
 use safe_bump::Arena;
 
+use crate::registry::Seq;
+
 use super::{DeadBlock, Handle, ReuseState, dead_gaps_bytes, live_entry_bytes};
+
+/// Every `live_history` record as `(slot, live_from, stretches)`.
+pub(super) type LiveHistorySnapshot = Vec<(usize, Seq, Vec<(Seq, Seq)>)>;
 
 impl<H: Handle> ReuseState<H> {
     /// Recomputes [`tracking_bytes`](Self::tracking_bytes) from scratch by
@@ -68,6 +73,15 @@ impl<H: Handle> ReuseState<H> {
     /// never rolls back has ever settled.
     pub(in crate::arena) fn live_history_len(&self) -> usize {
         self.live_history.len()
+    }
+
+    /// Every `live_history` record, in the order the table holds them: the
+    /// oracle a test compares two runs of one schedule against.
+    pub(super) fn live_history_snapshot(&self) -> LiveHistorySnapshot {
+        self.live_history
+            .iter()
+            .map(|(probe, entry)| (probe.slot(), entry.live_from, entry.gaps.0.clone()))
+            .collect()
     }
 
     /// Width buckets currently held in the free list, empty ones kept warm

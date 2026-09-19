@@ -220,7 +220,7 @@ fn check(run: &Run, history: &[Step]) {
                 )
             });
             assert_eq!(
-                run.registry.protection_at(arena, idx),
+                run.registry.protection_at(arena, idx).window,
                 expected_protection,
                 "protection_at({arena:?}, {idx}) after {history:?}"
             );

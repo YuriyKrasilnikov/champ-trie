@@ -95,9 +95,13 @@ pub enum Regime {
     /// A sweep step keeps a split-off entry because some stretch of its own
     /// is still needed.
     SweepKeptForStretch,
-    /// A sweep step's cursor has passed every bucket currently recorded and
+    /// A sweep step's cursor has passed every record currently recorded and
     /// wraps back to the smallest one.
     SweepCursorWrapped,
+    /// A sweep call returns at once: a whole lap of the table closed under
+    /// the release epoch still in force, so nothing in it can be droppable
+    /// and the registry is not read at all.
+    SweepIdleUntilRelease,
     /// An addition to the free list is skipped for exceeding the byte
     /// budget.
     RefusedPushFree,
@@ -119,7 +123,7 @@ pub enum Regime {
 
 /// Number of [`Regime`] variants: the length of the count array every
 /// [`ReuseState`] carries in a test build.
-pub const REGIME_COUNT: usize = 34;
+pub const REGIME_COUNT: usize = 35;
 
 /// Every [`Regime`], in declaration order, matching [`Regime::index`].
 pub const ALL_REGIMES: [Regime; REGIME_COUNT] = [
@@ -151,6 +155,7 @@ pub const ALL_REGIMES: [Regime; REGIME_COUNT] = [
     Regime::SweepKeptForLiveFrom,
     Regime::SweepKeptForStretch,
     Regime::SweepCursorWrapped,
+    Regime::SweepIdleUntilRelease,
     Regime::RefusedPushFree,
     Regime::RefusedPushDead,
     Regime::RefusedPushDeadOrdered,
@@ -198,6 +203,7 @@ impl Regime {
             Self::SweepKeptForLiveFrom => "SweepKeptForLiveFrom",
             Self::SweepKeptForStretch => "SweepKeptForStretch",
             Self::SweepCursorWrapped => "SweepCursorWrapped",
+            Self::SweepIdleUntilRelease => "SweepIdleUntilRelease",
             Self::RefusedPushFree => "RefusedPushFree",
             Self::RefusedPushDead => "RefusedPushDead",
             Self::RefusedPushDeadOrdered => "RefusedPushDeadOrdered",

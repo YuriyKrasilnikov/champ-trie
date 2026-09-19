@@ -1,11 +1,11 @@
 //! Unit witnesses for [`super::history`]: the four shapes `needed` tells
-//! apart, the sweep's cursor reaching a droppable bucket that sits behind a
+//! apart, the sweep's cursor reaching a droppable record that sits behind a
 //! legitimately kept one, and a revival that records no stretch when
 //! nothing currently held falls inside it.
 
 use safe_bump::{Arena, Idx};
 
-use crate::registry::{Registry, Seq};
+use crate::registry::{Protection, Registry, Seq};
 use crate::{ArenaCounts, CheckpointArena};
 
 use super::history::needed;
@@ -118,7 +118,7 @@ fn sweep_reaches_a_droppable_record_behind_a_kept_one() {
     // The step examines the smaller `live_from` first (kept): the anchor
     // predates it and reaches slot 0, so it survives untouched. The cursor
     // then moves on to the droppable one, which the anchor does not reach.
-    state.sweep(NODES, Some(&registry));
+    state.sweep(NODES, Some(&registry), registry.release_epoch());
     assert!(
         state.live_history.contains_key(&kept),
         "the anchor still needs the kept record"
@@ -139,7 +139,7 @@ fn sweep_reaches_a_droppable_record_behind_a_kept_one() {
 /// reaches the position, stays held throughout so the revived record
 /// itself survives the sweep the rollback reconcile also runs: without it,
 /// this low a `live_from` would need no record at all (the same shape
-/// `sweep_reaches_a_droppable_bucket_behind_a_kept_one` exercises), and
+/// `sweep_reaches_a_droppable_record_behind_a_kept_one` exercises), and
 /// this witness needs the record to still be there to check its stretches.
 #[test]
 fn a_revival_records_no_stretch_when_nothing_held_falls_inside_it() {
@@ -157,7 +157,10 @@ fn a_revival_records_no_stretch_when_nothing_held_falls_inside_it() {
     let death_seq = registry.next_seq();
     state.die(
         handle,
-        Some((outer.seq(), outer.seq(), death_seq)),
+        Protection {
+            window: Some((outer.seq(), outer.seq(), death_seq)),
+            epoch: registry.release_epoch(),
+        },
         NODES,
         Some(&registry),
         usize::MAX,
@@ -203,7 +206,10 @@ fn pruning_a_live_entrys_stretch_credits_its_bytes_back() {
     let next_seq = registry.next_seq();
     state.die(
         handle,
-        Some((outer.seq(), outer.seq(), next_seq)),
+        Protection {
+            window: Some((outer.seq(), outer.seq(), next_seq)),
+            epoch: registry.release_epoch(),
+        },
         NODES,
         Some(&registry),
         usize::MAX,

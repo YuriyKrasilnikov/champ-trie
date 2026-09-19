@@ -21,6 +21,16 @@
 //! below that length is one no held checkpoint can be missing anything
 //! about, and one at or past it survives only on its own stretches — the
 //! rare position that has any.
+//!
+//! A record stops being needed only when a held checkpoint goes away, so
+//! the walk can leave any record unexamined for as long as it likes without
+//! ever reading one wrongly: the only effect of not examining a record is
+//! that a record nothing needs is kept a while longer. What that costs is
+//! bytes, which the table's own byte ceiling still bounds; what it cannot
+//! cost is an answer. A kept record still answers every later question
+//! about its position exactly as it did, the dead and free slots it does
+//! not take part in still add up to what an arena has allocated, and the
+//! bytes it holds are still counted one for one.
 
 use std::mem::size_of;
 use std::ops::Bound;
@@ -54,6 +64,87 @@ pub(super) fn needed(bound: Option<(Seq, usize)>, floor: Seq, position: usize) -
 /// `live_from`, the arena slot it names, and the stamped index it is keyed
 /// by.
 type SweptRecord<H> = (Seq, usize, Idx<<H as Handle>::Item>);
+
+/// Where [`ReuseState::sweep`] stands in its walk of the live-history
+/// table: the record it last examined, where the lap it is on began, and
+/// the release epoch that lap began under.
+///
+/// A record, a stretch, or a candidate's protection stops being needed only
+/// when a held checkpoint goes away, which is exactly what the release
+/// epoch counts; a record filed while the epoch stood still was tested as
+/// needed when it was filed. So a lap that comes back to its own start
+/// under the epoch it began at has proved that nothing in the table is
+/// droppable, and every further call can return without reading the
+/// registry at all until the epoch moves.
+pub(super) struct SweepLap {
+    /// The `(live_from, slot)` pair of the record last examined.
+    cursor: Option<(Seq, usize)>,
+    /// The cursor as the current lap began.
+    anchor: Option<(Seq, usize)>,
+    /// Whether this lap has already passed the end of the order and come
+    /// back to its start.
+    wrapped: bool,
+    /// The release epoch this lap began under.
+    epoch: u64,
+    /// Whether the current lap closed without the epoch moving, so nothing
+    /// in the table can be droppable.
+    idle: bool,
+    /// Whether closing a lap is allowed to idle at all: a test compares the
+    /// table this walk leaves against the one the same schedule leaves
+    /// without it.
+    #[cfg(test)]
+    idling: bool,
+}
+
+impl SweepLap {
+    pub(super) const fn new() -> Self {
+        Self {
+            cursor: None,
+            anchor: None,
+            wrapped: false,
+            epoch: 0,
+            idle: false,
+            #[cfg(test)]
+            idling: true,
+        }
+    }
+
+    /// Starts a lap here, at the cursor, under `epoch`: whatever the
+    /// previous lap proved is no longer known, since a checkpoint has gone
+    /// away since.
+    const fn restart(&mut self, epoch: u64) {
+        self.anchor = self.cursor;
+        self.wrapped = false;
+        self.epoch = epoch;
+        self.idle = false;
+    }
+
+    /// Closes the current lap: every record was examined under one epoch,
+    /// so none of them is droppable until the epoch moves.
+    const fn close(&mut self) {
+        #[cfg(test)]
+        if !self.idling {
+            self.anchor = self.cursor;
+            self.wrapped = false;
+            return;
+        }
+        self.idle = true;
+    }
+
+    /// Whether the walk has come back to the start of a lap that began
+    /// before the first record of the order: such a lap closes at the wrap
+    /// itself, before the record it wrapped to is examined a second time.
+    const fn closed_at_wrap(&self) -> bool {
+        self.wrapped && self.anchor.is_none()
+    }
+
+    /// Whether the record just examined, at `at`, was the start of a lap
+    /// that began at one — or the first record past that start, once it is
+    /// gone — so the lap closes with it.
+    fn closed_at(&self, at: (Seq, usize)) -> bool {
+        self.wrapped && self.anchor.is_some_and(|anchor| at >= anchor)
+    }
+}
 
 /// The most recent `(live_from, newest_before(arena, live_from))` pair read
 /// from the registry: records sharing a `live_from` — the common case,
@@ -187,6 +278,14 @@ impl<H: Handle> ReuseState<H> {
         Some(after > 0)
     }
 
+    /// Stops the sweep from ever idling on a closed lap, so a test can
+    /// compare the table one schedule leaves against the table the same
+    /// schedule leaves with the idle rule in force.
+    #[cfg(test)]
+    pub(super) const fn disable_sweep_idling(&mut self) {
+        self.sweep.idling = false;
+    }
+
     /// The first record at or after `start` in `(live_from, slot)` order.
     fn first_record_from(&self, start: Bound<Seq>) -> Option<SweptRecord<H>> {
         self.live_from_index
@@ -209,7 +308,7 @@ impl<H: Handle> ReuseState<H> {
     /// cursor back to the smallest record rather than continuing past the
     /// one last visited.
     fn next_sweep_record(&self) -> (Option<SweptRecord<H>>, bool) {
-        let after_cursor = self.sweep_cursor.and_then(|(live_from, slot)| {
+        let after_cursor = self.sweep.cursor.and_then(|(live_from, slot)| {
             let within_group = self.live_from_index.get(&live_from).and_then(|group| {
                 group
                     .range((Bound::Excluded(slot), Bound::Unbounded))
@@ -222,7 +321,7 @@ impl<H: Handle> ReuseState<H> {
             || {
                 (
                     self.first_record_from(Bound::Unbounded),
-                    self.sweep_cursor.is_some(),
+                    self.sweep.cursor.is_some(),
                 )
             },
             |record| (Some(record), false),
@@ -244,24 +343,51 @@ impl<H: Handle> ReuseState<H> {
     /// individually, this being the rare position that carries any at all —
     /// and dropped otherwise.
     ///
+    /// `epoch` is the registry's release epoch, read by whichever query the
+    /// caller was already making. Once a whole lap of the ring has closed
+    /// under one epoch, every record in the table has been examined and
+    /// kept under that epoch, and nothing filed since could have been
+    /// droppable when it was filed, so further calls return in O(1)
+    /// without reading the registry at all until the epoch moves; a moved
+    /// epoch starts a fresh lap from wherever the cursor stands.
+    ///
     /// Called from [`settle_claim`](Self::settle_claim), [`die`](Self::die)
     /// and a rollback reconcile. O(log n) in the size of `live_history` per
     /// record examined, plus one registry query per distinct `live_from`
     /// among them and one per stretch they carry.
-    pub(super) fn sweep(&mut self, arena: CheckpointArena, registry: Option<&Registry>) {
+    pub(super) fn sweep(
+        &mut self,
+        arena: CheckpointArena,
+        registry: Option<&Registry>,
+        epoch: u64,
+    ) {
         let Some(registry) = registry else { return };
+        if self.sweep.epoch != epoch {
+            self.sweep.restart(epoch);
+        }
+        if self.sweep.idle {
+            #[cfg(test)]
+            self.note(Regime::SweepIdleUntilRelease);
+            return;
+        }
         let mut memo: LiveFromBoundMemo = None;
         for _ in 0..SWEEP_STEP {
             let (next, wrapped) = self.next_sweep_record();
             if wrapped {
+                self.sweep.wrapped = true;
                 #[cfg(test)]
                 self.note(Regime::SweepCursorWrapped);
             }
             let Some((live_from, slot, probe)) = next else {
-                self.sweep_cursor = None;
+                self.sweep.cursor = None;
+                self.sweep.close();
                 return;
             };
-            self.sweep_cursor = Some((live_from, slot));
+            if self.sweep.closed_at_wrap() {
+                self.sweep.close();
+                return;
+            }
+            self.sweep.cursor = Some((live_from, slot));
             #[cfg(test)]
             {
                 self.sweep_visits += 1;
@@ -270,9 +396,7 @@ impl<H: Handle> ReuseState<H> {
             if needed(bound, Seq(0), slot) {
                 #[cfg(test)]
                 self.note(Regime::SweepKeptForLiveFrom);
-                continue;
-            }
-            if self
+            } else if self
                 .prune_live_gaps(probe, registry, arena)
                 .unwrap_or(false)
             {
@@ -282,6 +406,10 @@ impl<H: Handle> ReuseState<H> {
                 self.live_history_remove(probe);
                 #[cfg(test)]
                 self.note(Regime::SweepDroppedEntries);
+            }
+            if self.sweep.closed_at((live_from, slot)) {
+                self.sweep.close();
+                return;
             }
         }
     }

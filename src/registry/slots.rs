@@ -16,6 +16,13 @@ const RETAINED_RECORDS: usize = 64;
 
 pub(super) struct Slots {
     pub(super) next_seq: Seq,
+    /// Times a record has left the list of held, undiscarded records,
+    /// counted: a release of its last handle, or a rollback discarding it.
+    /// Every answer read from that list stays the answer for as long as
+    /// this count is unchanged — a registration can only add a sequence
+    /// number at or past `next_seq`, above every sequence number an already
+    /// answered question named.
+    pub(super) release_epoch: u64,
     /// Records with at least one handle, discarded or not.
     pub(super) held: usize,
     pub(super) records: Vec<Record>,
