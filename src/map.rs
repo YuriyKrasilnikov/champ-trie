@@ -56,7 +56,10 @@ mod test_support;
 /// (the clone of the old value for `insert`, the removed value for
 /// `remove`) is dropped while that panic unwinds — a destructor that
 /// panics there as well aborts the process, as any panic during unwinding
-/// does. [`batch_extend`](Self::batch_extend) instead drains any entry an
+/// does. What the drain destroys is a whole key-value pair at a time: a
+/// key whose destructor panics leaves its own value to be destroyed as
+/// that panic unwinds, since the two go together.
+/// [`batch_extend`](Self::batch_extend) instead drains any entry an
 /// earlier call's interrupted cleanup left behind as its first step, before
 /// hashing, comparing or cloning a single key or value of its own batch, so
 /// that leftover's destructor can never run alongside this call's own
@@ -66,7 +69,23 @@ mod test_support;
 /// still waiting in the buffer destroyed while a panic unwinds: it is drained
 /// one value at a time, and a destructor that panics leaves the rest in
 /// place for a later call, never swept away together in bulk to keep the
-/// buffer's own reserved capacity down. A user `Drop` implementation that
+/// buffer's own reserved capacity down.
+/// [`extend_rebuild_whole_map`](Self::extend_rebuild_whole_map) hands what
+/// the storage it retires still owes to the storage that takes over, so
+/// the same drain owns it afterwards. That promise holds for as long as
+/// the map is alive: dropping the map destroys everything it holds,
+/// whatever it still owes included, in one pass.
+///
+/// Values an operation's own preparation still owns are not part of it.
+/// Entries a batch merge holds in its own scratch, a value it has already
+/// cloned, the pairs the caller's iterator argument has yet to hand over:
+/// each of those is an ordinary Rust value on the stack, destroyed as the
+/// panic unwinds like any other local, all of them together, and a
+/// destructor that panics among them aborts the process the same way any
+/// panic during unwinding does. What the map owes destructors to is what
+/// it has taken into its own storage.
+///
+/// A user `Drop` implementation that
 /// panics during a rollback is the boundary documented by
 /// [`rollback`](Self::rollback): logical state remains valid, but an
 /// unreachable arena suffix may remain retained.
