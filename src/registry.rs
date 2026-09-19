@@ -17,14 +17,14 @@
 //! The front is therefore the tail of the list, a release unlinks one
 //! record, and a rollback walks only the records it discards.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex, PoisonError};
 
 use crate::ArenaCounts;
-use crate::checkpoint_error::CheckpointArena;
 
 mod handle;
+mod query;
 #[cfg(test)]
 mod race_probe;
 mod slots;
@@ -103,7 +103,7 @@ impl Registry {
                 free: Vec::new(),
                 head: NONE,
                 tail: NONE,
-                held_seqs: BTreeSet::new(),
+                held_seqs: BTreeMap::new(),
                 by_len: LenIndices::new(),
                 #[cfg(test)]
                 visited: 0,
@@ -152,7 +152,7 @@ impl Registry {
             };
             slots.held += 1;
             slots.link_tail(slot);
-            slots.held_seqs.insert(seq);
+            slots.held_seqs.insert(seq, slot);
             slots.by_len.insert(lens, seq);
             self.front.store(lens);
             Ticket { slot, seq }
@@ -283,130 +283,6 @@ impl Registry {
         self.locked(|slots| slots.next_seq)
     }
 
-    /// Whether any held, undiscarded checkpoint has a sequence number in
-    /// `[first, last]`. O(log H): one range probe of the ordered set of
-    /// held sequence numbers.
-    pub fn held_in(&self, first: Seq, last: Seq) -> bool {
-        self.locked(|slots| slots.held_seqs.range(first..=last).next().is_some())
-    }
-
-    /// Sequence number of the oldest held, undiscarded checkpoint whose
-    /// saved length in `arena` exceeds `idx`, or `None` when none does.
-    ///
-    /// Held checkpoints' saved lengths are nondecreasing in sequence order
-    /// (see the module doc), so the first match walking from the oldest
-    /// member is the answer. Cost is proportional to how many held
-    /// checkpoints already have a saved length at or below `idx`: O(1) when
-    /// the oldest one already exceeds it, O(H) when none does.
-    ///
-    /// Exercised directly by the schedule model in the test suite;
-    /// production code answers the same question through
-    /// [`protection_at`](Self::protection_at), under one lock acquisition.
-    #[cfg(test)]
-    pub fn oldest_held_with_lens_above(&self, arena: CheckpointArena, idx: usize) -> Option<Seq> {
-        self.locked(|slots| {
-            let mut cursor = slots.head;
-            while cursor != NONE {
-                let record = &slots.records[cursor];
-                if arena_lens(record.lens, arena) > idx {
-                    return Some(record.seq);
-                }
-                cursor = record.next;
-            }
-            None
-        })
-    }
-
-    /// Whether a position `idx` in `arena` is currently protected by some
-    /// held, undiscarded checkpoint, computed under one lock acquisition:
-    /// `None` when the newest held checkpoint's saved length in `arena` —
-    /// read here from the same locked records as the rest of the answer,
-    /// never from the lock-free front — does not reach `idx` ("not
-    /// protected", a legal answer, not a violated invariant), otherwise the
-    /// sequence numbers of the oldest and newest held checkpoint whose saved
-    /// length in `arena` exceeds `idx`, together with the registry's next
-    /// sequence number.
-    ///
-    /// Every value in the result reflects one consistent snapshot of the
-    /// held set: a release on another thread either happens entirely before
-    /// or entirely after this call observes it, never halfway through.
-    /// O(log H): one range probe of the by-length index, the same
-    /// nondecreasing-length invariant [`held_in`](Self::held_in) already
-    /// relies on for its own range probe, applied per arena instead of to
-    /// the sequence numbers alone.
-    pub fn protection_at(&self, arena: CheckpointArena, idx: usize) -> Option<(Seq, Seq, Seq)> {
-        self.locked(|slots| {
-            #[cfg(test)]
-            {
-                slots.probes += 1;
-            }
-            if idx >= arena_lens(slots.tail_lens(), arena) {
-                return None;
-            }
-            let first = slots
-                .by_len
-                .oldest_above(arena, idx)
-                .expect("the tail's saved length covers idx, so some held record's does too");
-            let last = slots.records[slots.tail].seq;
-            Some((first, last, slots.next_seq))
-        })
-    }
-
-    /// Like [`protection_at`](Self::protection_at), but the oldest sequence
-    /// number the result names is never below `seq`: `None` under the same
-    /// condition `protection_at` returns `None` under, or when no held,
-    /// undiscarded checkpoint has a sequence number at or after `seq`
-    /// either. One lock acquisition answers both conditions together,
-    /// where a caller that needs this floor would otherwise take the lock
-    /// twice — once for a range probe of the held sequence numbers, once
-    /// for `protection_at` itself — and could read two different, if each
-    /// individually consistent, snapshots of the held set across the two.
-    pub fn protection_at_or_after(
-        &self,
-        arena: CheckpointArena,
-        idx: usize,
-        seq: Seq,
-    ) -> Option<(Seq, Seq, Seq)> {
-        self.locked(|slots| {
-            #[cfg(test)]
-            {
-                slots.probes += 1;
-            }
-            if idx >= arena_lens(slots.tail_lens(), arena) {
-                return None;
-            }
-            let floor = slots.held_seqs.range(seq..).next().copied()?;
-            let first = slots
-                .by_len
-                .oldest_above(arena, idx)
-                .expect("the tail's saved length covers idx, so some held record's does too");
-            let last = slots.records[slots.tail].seq;
-            Some((first.max(floor), last, slots.next_seq))
-        })
-    }
-
-    /// Sequence number of the newest held, undiscarded checkpoint, or
-    /// `None` when none is held. O(1).
-    ///
-    /// Exercised directly by the schedule model in the test suite; see
-    /// [`protection_at`](Self::protection_at) for the production path.
-    #[cfg(test)]
-    pub fn newest_held_seq(&self) -> Option<Seq> {
-        self.locked(|slots| (slots.tail != NONE).then(|| slots.records[slots.tail].seq))
-    }
-
-    /// Sequence number of the oldest held, undiscarded checkpoint, or
-    /// `None` when none is held. O(1).
-    ///
-    /// No sequence number below this one names a checkpoint any future
-    /// rollback could ever target, since a rollback only targets a
-    /// currently held checkpoint: bookkeeping keyed to a sequence number at
-    /// or below this one — a position's own stretches of dead sequence
-    /// numbers in particular — can be discarded once it falls behind it.
-    pub fn oldest_held_seq(&self) -> Option<Seq> {
-        self.locked(|slots| (slots.head != NONE).then(|| slots.records[slots.head].seq))
-    }
-
     /// Test-only: sets the next sequence number directly, to exercise
     /// [`register`](Self::register)'s `u64` boundary without registering and
     /// releasing quintillions of real checkpoints first.
@@ -467,15 +343,6 @@ impl Registry {
         // poisoned lock is therefore sound to keep using.
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut slots)
-    }
-}
-
-/// Projects `lens` onto the one field naming `arena`.
-const fn arena_lens(lens: ArenaCounts, arena: CheckpointArena) -> usize {
-    match arena {
-        CheckpointArena::Nodes => lens.nodes,
-        CheckpointArena::Entries => lens.entries,
-        CheckpointArena::Children => lens.children,
     }
 }
 

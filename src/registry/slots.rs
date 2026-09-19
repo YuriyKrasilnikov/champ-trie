@@ -2,7 +2,7 @@
 //! by-length index answering `protection_at`, and the front of lengths the
 //! newest held, undiscarded record saved.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,9 +24,10 @@ pub(super) struct Slots {
     /// Oldest and newest record of the list of held, undiscarded records.
     pub(super) head: usize,
     pub(super) tail: usize,
-    /// Sequence numbers of the held, undiscarded records — the same
-    /// membership as the `head`..`tail` list, ordered for a range query.
-    pub(super) held_seqs: BTreeSet<Seq>,
+    /// Sequence numbers of the held, undiscarded records, mapped to each
+    /// record's own slot — the same membership as the `head`..`tail` list,
+    /// ordered for a range query.
+    pub(super) held_seqs: BTreeMap<Seq, usize>,
     /// The same membership again, ordered by saved length per arena, so
     /// `protection_at` answers by range query.
     pub(super) by_len: LenIndices,

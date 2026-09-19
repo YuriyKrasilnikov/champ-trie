@@ -19,7 +19,7 @@ impl Registry {
         seq: Seq,
         between: impl FnOnce(),
     ) -> Option<(Seq, Seq, Seq)> {
-        let floor = self.locked(|slots| slots.held_seqs.range(seq..).next().copied())?;
+        let floor = self.locked(|slots| slots.held_seqs.range(seq..).next().map(|(&s, _)| s))?;
         between();
         let (first, last, next) = self.protection_at(arena, idx)?;
         Some((first.max(floor), last, next))
