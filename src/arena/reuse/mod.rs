@@ -127,6 +127,24 @@ impl<T> Handle for Block<T> {
 /// registry's next sequence number at that moment (see [`DeadBlock`]).
 type DeathWindow = (Seq, Seq, Seq);
 
+/// Where a handle joining the dead deque belongs among the entries already
+/// holding its own `death_seq` — the deque's nondecreasing order leaves
+/// that one choice open, and the two callers of
+/// [`push_dead_ordered`](ReuseState::push_dead_ordered) want opposite ends
+/// of it.
+#[derive(Clone, Copy)]
+enum AmongEqualDeaths {
+    /// Ahead of them, which for a claim returning unclaimed is exactly
+    /// where [`try_reuse`](ReuseState::try_reuse) found it: at the front of
+    /// the round it was inspected in, reachable again by the next call's
+    /// own bounded inspection.
+    Ahead,
+    /// Behind them, which for an entry a rollback rebuilt is the back of
+    /// the deque: it died at that rollback's own moment, at or past every
+    /// death already recorded, so nothing has to move to make room.
+    Behind,
+}
+
 /// A dead handle still possibly reachable from a held checkpoint's version.
 /// Carries no stretch table of its own — see [`ReuseState::dead_gaps`],
 /// keyed the same way, for the rare entry that needs one.
@@ -266,6 +284,12 @@ pub(super) struct ReuseState<H: Handle> {
     /// work one sweep step actually does.
     #[cfg(test)]
     sweep_visits: u64,
+    /// Entries an ordered reinsertion into the dead deque has had to shift
+    /// along to keep the deque's nondecreasing order, summed over every
+    /// call: the oracle a test checks against how much a reinsertion
+    /// actually moves.
+    #[cfg(test)]
+    ordered_insert_moves: u64,
     /// Additions this state has turned away for exceeding `budget`, summed
     /// over every call: the oracle a test checks a randomized schedule's
     /// own accounting against, since a budget-driven refusal is the one
@@ -322,6 +346,8 @@ impl<H: Handle> ReuseState<H> {
             reconcile_visited: 0,
             #[cfg(test)]
             sweep_visits: 0,
+            #[cfg(test)]
+            ordered_insert_moves: 0,
             #[cfg(test)]
             budget_evictions: 0,
             #[cfg(test)]

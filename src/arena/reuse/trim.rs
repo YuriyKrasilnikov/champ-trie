@@ -11,7 +11,7 @@ use crate::registry::{Registry, Seq};
 use super::history::needed;
 #[cfg(test)]
 use super::regimes::Regime;
-use super::{DeadBlock, Handle, ReuseState};
+use super::{AmongEqualDeaths, DeadBlock, Handle, ReuseState};
 
 /// What one rollback reconcile needs everywhere below, gathered once so no
 /// pass here takes more than a handful of its own parameters: the target
@@ -238,7 +238,12 @@ impl<H: Handle> ReuseState<H> {
     /// one whose (pruned) stretches cover it, checked only among the
     /// entries `gapped` names — and rebuilds each as a dead entry, or frees
     /// it when no held checkpoint's saved length reaches its position any
-    /// more. A stretch's `start` is never below its own entry's
+    /// more. A rebuilt entry's own `death_seq` is this rollback's own
+    /// moment, at or past every `death_seq` the dead deque already holds, so
+    /// the place the deque's nondecreasing order leaves it is the back
+    /// (see [`AmongEqualDeaths::Behind`]) and no entry has to move aside,
+    /// however many one rollback rebuilds at once.
+    /// A stretch's `start` is never below its own entry's
     /// `live_from` (every stretch closes a lifetime that began no earlier
     /// than it), so `target_seq < live_from` and `target_seq` inside a
     /// stretch never both hold for the same entry: the two passes below
@@ -308,12 +313,19 @@ impl<H: Handle> ReuseState<H> {
                         first >= live_from,
                         "a rebuilt protection window must start at or after live_from"
                     );
+                    debug_assert!(
+                        self.dead
+                            .back()
+                            .is_none_or(|back| back.death_seq <= target.next_seq),
+                        "this rollback's own moment is at or past every recorded death"
+                    );
                     self.push_dead_ordered(
                         handle,
                         (first, last, target.next_seq),
                         live_from,
                         gaps,
                         budget,
+                        AmongEqualDeaths::Behind,
                     );
                     #[cfg(test)]
                     self.note(if from_stretch {

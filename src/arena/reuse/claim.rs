@@ -14,7 +14,10 @@ use crate::registry::{Registry, Seq};
 use super::history::needed;
 #[cfg(test)]
 use super::regimes::Regime;
-use super::{Claim, DEAD_INSPECTION_BUDGET, DeadBlock, DeadGaps, DeathWindow, Handle, ReuseState};
+use super::{
+    AmongEqualDeaths, Claim, DEAD_INSPECTION_BUDGET, DeadBlock, DeadGaps, DeathWindow, Handle,
+    ReuseState,
+};
 
 impl<H: Handle> ReuseState<H> {
     /// Adds `handle` to the free list, grouped by width, unless doing so
@@ -77,11 +80,13 @@ impl<H: Handle> ReuseState<H> {
     }
 
     /// Reinserts `handle` into the dead deque at the position its own
-    /// `death_seq` keeps the deque's nondecreasing order at, ahead of
-    /// every entry sharing that same `death_seq`, unless doing so would
-    /// push this state's tracking bytes past `budget`. Used only by
-    /// [`restore_claim`](Self::restore_claim) and by a rollback rebuilding a
-    /// dead entry from `live_history`: a claim taken from the dead deque
+    /// `death_seq` keeps the deque's nondecreasing order at, `among`
+    /// choosing which end of the entries already holding that same
+    /// `death_seq` it lands on, unless doing so would push this state's
+    /// tracking bytes past `budget`.
+    ///
+    /// [`restore_claim`](Self::restore_claim) files a claim
+    /// [`AmongEqualDeaths::Ahead`]: a claim taken from the dead deque
     /// always came from the front of that deque as it stood at the time,
     /// but [`try_reuse`] can have swapped the deferred deque in behind it
     /// since, so the front is not always where this handle's own
@@ -89,6 +94,12 @@ impl<H: Handle> ReuseState<H> {
     /// is at least this one's is, usually the very front, where every entry
     /// restored from a fresh, unswapped deque shares its death with the
     /// rest of the round [`try_reuse`] met it in.
+    ///
+    /// A rollback rebuilding a dead entry files it
+    /// [`AmongEqualDeaths::Behind`] instead: its `death_seq` is that
+    /// rollback's own moment, at or past every death already recorded, so
+    /// the place it belongs is the back of the deque and no entry has to
+    /// move aside for it, however many one rollback rebuilds at once.
     pub(super) fn push_dead_ordered(
         &mut self,
         handle: H,
@@ -96,6 +107,7 @@ impl<H: Handle> ReuseState<H> {
         live_from: Seq,
         gaps: DeadGaps,
         budget: usize,
+        among: AmongEqualDeaths,
     ) {
         if self.tracked_bytes + size_of::<DeadBlock<H>>() > budget {
             #[cfg(test)]
@@ -106,7 +118,15 @@ impl<H: Handle> ReuseState<H> {
             return;
         }
         let (first, last, death_seq) = window;
-        let position = self.dead.partition_point(|d| d.death_seq < death_seq);
+        let position = match among {
+            AmongEqualDeaths::Ahead => self.dead.partition_point(|d| d.death_seq < death_seq),
+            AmongEqualDeaths::Behind => self.dead.partition_point(|d| d.death_seq <= death_seq),
+        };
+        #[cfg(test)]
+        {
+            let moved = position.min(self.dead.len() - position);
+            self.ordered_insert_moves += u64::try_from(moved).expect("a move count fits u64");
+        }
         self.dead.insert(
             position,
             DeadBlock {
@@ -292,7 +312,14 @@ impl<H: Handle> ReuseState<H> {
                 self.note(Regime::RestoreToFreeList);
             }
             Some((window, live_from, gaps)) => {
-                self.push_dead_ordered(claim.handle, window, live_from, gaps, budget);
+                self.push_dead_ordered(
+                    claim.handle,
+                    window,
+                    live_from,
+                    gaps,
+                    budget,
+                    AmongEqualDeaths::Ahead,
+                );
                 #[cfg(test)]
                 self.note(Regime::RestoreToDeadDeque);
             }

@@ -308,6 +308,69 @@ fn a_repeatedly_restored_matching_claim_settles_by_the_documented_bound() {
     );
 }
 
+/// A rollback demoting many live records at once files every one of them
+/// with the same `death_seq` — the rollback's own moment, at or past every
+/// death the deque already holds — so each belongs behind everything
+/// already there. Searching for that place instead of appending shifts the
+/// demotions already filed, once per demotion, behind however many older
+/// deaths sit in front of them.
+#[test]
+fn a_mass_demotion_appends_every_record_without_shifting() {
+    const OLDER: usize = 512;
+    const DEMOTED: usize = 512;
+
+    let registry = Registry::new();
+    let lens = ArenaCounts {
+        nodes: OLDER + DEMOTED,
+        entries: 0,
+        children: 0,
+    };
+    let target = registry.register(lens);
+    let _middle = registry.register(lens);
+    let newest = registry.register(lens);
+
+    let mut arena: Arena<u64> = Arena::new();
+    let mut state: ReuseState<Idx<u64>> = ReuseState::new();
+
+    let mut older = Vec::with_capacity(OLDER);
+    for _ in 0..OLDER {
+        let handle = arena.alloc(0);
+        older.push(handle.slot());
+        state.push_dead(
+            handle,
+            (target.seq(), target.seq(), target.seq()),
+            Seq(0),
+            DeadGaps::none(),
+            usize::MAX,
+        );
+    }
+    let mut demoted = Vec::with_capacity(DEMOTED);
+    for _ in 0..DEMOTED {
+        let handle = arena.alloc(0);
+        demoted.push(handle.slot());
+        state.live_history_insert(handle, newest.seq(), DeadGaps::none(), usize::MAX);
+    }
+
+    state.discard_deaths_after(
+        target.seq(),
+        arena.len(),
+        CheckpointArena::Nodes,
+        Some(&registry),
+        usize::MAX,
+    );
+
+    assert_eq!(
+        state.ordered_insert_moves, 0,
+        "every demotion belongs at the back, where nothing has to move"
+    );
+    let expected: Vec<usize> = older.into_iter().chain(demoted).collect();
+    assert_eq!(
+        state.dead_order(),
+        expected,
+        "the demotions must follow the older deaths, in slot order"
+    );
+}
+
 /// Two dead entries, older one protected: `try_reuse` defers the
 /// protected one and matches the newer, unprotected one, emptying the
 /// dead deque and swapping the deferred one back in — the same swap
