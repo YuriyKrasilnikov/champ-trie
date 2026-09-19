@@ -17,15 +17,16 @@ type CollisionScratch<'a, K, V> = (&'a mut Vec<u32>, &'a mut Vec<Entry<K, V>>);
 /// Fragment scratch for one trie depth, reused by every node visited at that
 /// depth: a depth-first merge rebuilds at most one node per depth at a time,
 /// so the whole operation needs one buffer pair per trie level rather than a
-/// fresh pair for every node it visits. Capacity is fixed at 32, the most an
-/// inner node's bitmap can ever hold, so neither buffer ever regrows.
+/// fresh pair for every node it visits. Each buffer holds what the widest
+/// node rebuilt at that depth so far asked for through
+/// [`reserve_level`](MergeScratch::reserve_level).
 pub(super) struct LevelScratch<K, V> {
     pub(super) inline_entries: Vec<PendingInlineEntry<K, V>>,
     pub(super) children: Vec<Idx<Node<K, V>>>,
     /// Child-pointer positions this depth's rebuild found actually changed,
     /// drained straight into [`replace_children`](super::replace_children)
-    /// instead of a fresh `Vec` per node: capacity fixed at 32, the same
-    /// bound as `children`, so it never regrows either.
+    /// rather than a fresh `Vec` per node, and bounded by the same fragment
+    /// count as `children`.
     pub(super) child_changes: Vec<(usize, Idx<Node<K, V>>)>,
 }
 
@@ -76,10 +77,11 @@ pub struct MergeScratch<K, V> {
 }
 
 impl<K, V> MergeScratch<K, V> {
-    /// Returns a scratch pool sized for every live trie depth, each level's
-    /// buffers pre-sized to 32, the most an inner node's bitmap can ever
-    /// hold, so neither buffer ever regrows. The collision-merge buffers
-    /// start empty: most operations touch no collision node at all.
+    /// Returns a scratch pool with one empty buffer set per live trie depth:
+    /// a depth no merge ever visits holds no storage at all, and a depth one
+    /// does visit takes what [`reserve_level`](Self::reserve_level) asks for
+    /// there. The collision-merge buffers start empty too: most operations
+    /// touch no collision node at all.
     #[must_use]
     pub fn new() -> Self {
         let levels = node::MAX_SHIFT / node::BITS_PER_LEVEL + 1;
@@ -87,9 +89,9 @@ impl<K, V> MergeScratch<K, V> {
         Self {
             levels: (0..levels)
                 .map(|_| LevelScratch {
-                    inline_entries: Vec::with_capacity(32),
-                    children: Vec::with_capacity(32),
-                    child_changes: Vec::with_capacity(32),
+                    inline_entries: Vec::new(),
+                    children: Vec::new(),
+                    child_changes: Vec::new(),
                 })
                 .collect(),
             collision_matched: Vec::new(),
@@ -97,6 +99,35 @@ impl<K, V> MergeScratch<K, V> {
             collision_incoming: Vec::new(),
             growth_rebuild: Vec::new(),
             subtree_entries: Vec::new(),
+        }
+    }
+
+    /// Reserves this depth's buffers for a node rebuilt over `positions`
+    /// fragment positions — the fragments its own bitmaps name together with
+    /// the ones its share of the batch lands on, which is every position the
+    /// rebuilt node can hold an inline entry or a child at.
+    ///
+    /// Growing a buffer only when it holds less than that, and then to
+    /// exactly that, leaves each depth holding what the widest node rebuilt
+    /// there needed: a merge that touches two positions per node never
+    /// reserves for thirty-two.
+    fn reserve_level(&mut self, shift: u32, positions: usize) {
+        let level = self.level_mut(shift);
+        debug_assert!(
+            level.inline_entries.is_empty()
+                && level.children.is_empty()
+                && level.child_changes.is_empty(),
+            "a depth's buffers are empty when the node rebuilt there starts"
+        );
+        debug_assert!(positions <= node::NODE_WIDTH);
+        if level.inline_entries.capacity() < positions {
+            level.inline_entries.reserve_exact(positions);
+        }
+        if level.children.capacity() < positions {
+            level.children.reserve_exact(positions);
+        }
+        if level.child_changes.capacity() < positions {
+            level.child_changes.reserve_exact(positions);
         }
     }
 
@@ -239,6 +270,12 @@ impl<K, V> MergeCtx<K, V> {
     /// Returns this depth's reusable [`LevelScratch`].
     pub(super) fn level_mut(&mut self, shift: u32) -> &mut LevelScratch<K, V> {
         self.scratch.level_mut(shift)
+    }
+
+    /// Reserves this depth's buffers for a node rebuilt over `positions`
+    /// fragment positions.
+    pub(super) fn reserve_level(&mut self, shift: u32, positions: usize) {
+        self.scratch.reserve_level(shift, positions);
     }
 
     /// Returns the collision-merge matched-position buffer.

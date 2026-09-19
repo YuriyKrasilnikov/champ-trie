@@ -76,9 +76,10 @@ pub struct BuildScratch<K, V> {
 }
 
 impl<K, V> BuildScratch<K, V> {
-    /// Returns a scratch pool sized for every live trie depth, each level's
-    /// buffers pre-sized to 32, the most an inner node's bitmap can ever
-    /// hold, so neither buffer ever regrows.
+    /// Returns a scratch pool with one empty buffer pair per live trie
+    /// depth: a depth no build ever reaches holds no storage at all, and a
+    /// depth one does reach takes what [`reserve_level`](Self::reserve_level)
+    /// asks for there.
     #[must_use]
     pub fn new() -> Self {
         let levels = node::MAX_SHIFT / node::BITS_PER_LEVEL + 1;
@@ -86,11 +87,38 @@ impl<K, V> BuildScratch<K, V> {
         Self {
             levels: (0..levels)
                 .map(|_| LevelBuildScratch {
-                    inline_entries: Vec::with_capacity(32),
-                    children: Vec::with_capacity(32),
+                    inline_entries: Vec::new(),
+                    children: Vec::new(),
                 })
                 .collect(),
         }
+    }
+
+    /// Returns this depth's buffers with room for a node built from
+    /// `entries` entries.
+    ///
+    /// Such a node names at most one fragment position per entry and at most
+    /// one per bitmap position, so `min(entries, NODE_WIDTH)` bounds its
+    /// inline entries and its children alike. Growing a buffer only when it
+    /// holds less than that, and then to exactly that, leaves each depth
+    /// holding what the widest node built there needed: a build that stops
+    /// at two entries per node never reserves for thirty-two, and one that
+    /// does reach thirty-two grows to it a handful of times over the whole
+    /// pool's life.
+    fn reserve_level(&mut self, shift: u32, entries: usize) -> &mut LevelBuildScratch<K, V> {
+        let level = self.level_mut(shift);
+        debug_assert!(
+            level.inline_entries.is_empty() && level.children.is_empty(),
+            "a depth's buffers are empty when the node built there starts"
+        );
+        let bound = entries.min(node::NODE_WIDTH);
+        if level.inline_entries.capacity() < bound {
+            level.inline_entries.reserve_exact(bound);
+        }
+        if level.children.capacity() < bound {
+            level.children.reserve_exact(bound);
+        }
+        level
     }
 
     fn level_mut(&mut self, shift: u32) -> &mut LevelBuildScratch<K, V> {
@@ -168,6 +196,7 @@ where
         let entries: Vec<PreparedEntry<K, V>> = iter.by_ref().take(count).collect();
         return build_prepared_collision_node(store, entries);
     }
+    scratch.reserve_level(shift, count);
 
     let mut data_map = 0_u32;
     let mut node_map = 0_u32;

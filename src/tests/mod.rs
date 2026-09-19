@@ -3,6 +3,7 @@ mod adhash_oracle;
 mod anchor_rolling_bound;
 mod basic;
 mod batch;
+mod build_scratch;
 mod bulk;
 mod canonical;
 mod checkpoint_errors;

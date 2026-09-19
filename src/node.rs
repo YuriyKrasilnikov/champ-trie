@@ -10,6 +10,10 @@ pub const BITS_PER_LEVEL: u32 = 5;
 /// Maximum bit-shift value (depth 12, last level uses 4 bits).
 pub const MAX_SHIFT: u32 = 60;
 
+/// Fragment positions one inner node's bitmaps name between them, and so the
+/// most inline entries or children a single node can hold.
+pub const NODE_WIDTH: usize = 1 << BITS_PER_LEVEL;
+
 /// Inline entry storing a key-value pair with its precomputed route hash.
 pub struct Entry<K, V> {
     /// Precomputed 64-bit route hash of the key.

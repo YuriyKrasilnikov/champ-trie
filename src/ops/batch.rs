@@ -192,6 +192,10 @@ where
         let entry = ctx.prepared.peek(store, offset);
         touched |= node::mask(node::fragment(entry.route_hash, shift));
     }
+    ctx.reserve_level(
+        shift,
+        usize::try_from(touched.count_ones()).expect("bitmap popcount fits usize"),
+    );
 
     let mut merged = MergeAccumulator::new();
     let mut remaining = touched;
