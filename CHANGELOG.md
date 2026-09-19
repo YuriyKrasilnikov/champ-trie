@@ -103,7 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   available for that reuse. One million single inserts of `u64` pairs
   followed by overwriting every key allocates 1.13x the live footprint
   where the same run needs 5.8x without reuse; the same build under a
-  checkpoint taken and released every 1000 keys allocates 1.19x where it
+  checkpoint taken and released every 1000 keys allocates 1.20x where it
   needs 13.3x without reuse; a checkpoint held for the whole build
   allocates the same either way, since nothing below it is ever free to
   reuse; measured on one host with `examples/memprobe.rs`.
@@ -115,18 +115,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   way, only the bookkeeping for it is skipped. `MemoryReport` gains
   `dead_tracking_bytes: ArenaCounts`, included in `capacity_bytes`. A
   build of 1 000 000 single inserts holding every one of 1000 checkpoints
-  to the end peaks at 783 MiB resident under the eight-mebibyte default,
-  against 924 MiB with the cap disabled; a build releasing each
-  checkpoint before the next one peaks at 72 MiB either way, since a
-  live-history record is discarded as soon as no held checkpoint could
-  still need it, well before any cap is reached; measured on one host with
-  `examples/memprobe.rs`. The eight-mebibyte default is the largest of
-  three per-arena ceilings measured on the same held-checkpoint build
-  whose resident peak stays at or under 807 MiB: 783 MiB at eight
-  mebibytes, 884 MiB at thirty-two, 924 MiB at sixty-four (level with the
-  cap disabled: only the nodes arena's bookkeeping reaches sixty-four
-  mebibytes on this build, the other two arenas' stays under it); measured
-  on one host with `examples/memprobe.rs`. The free lists and a plan's
+  to the end allocates 738 to 739 MiB in its arenas whatever the ceiling
+  and peaks at 859 MiB resident under the eight-mebibyte default, 991 MiB at
+  thirty-two mebibytes, 1094 MiB at sixty-four and 1165 MiB with the cap
+  disabled (single runs; only the nodes arena's bookkeeping reaches
+  sixty-four mebibytes on this build): with every checkpoint held, nothing
+  the bookkeeping tracks can be reused yet, so on this build the ceiling
+  only bounds a cost, and the default is the lowest of the three measured.
+  A build releasing each checkpoint before the next one peaks at 76 MiB
+  either way, since a live-history record is discarded as soon as no held
+  checkpoint could still need it, well before any cap is reached. A build
+  that also holds one checkpoint from its first 100 000 inserts on peaks
+  at 99 MiB and allocates 76 MiB for 56 MiB live: a record about a
+  position is kept only for held checkpoints whose saved length reaches
+  that position, so a long-held checkpoint costs what it protects and
+  nothing for what is reused above it. Measured on one host with
+  `examples/memprobe.rs`. The free lists and a plan's
   dying blocks group handles by width; at most 32 emptied width buckets
   stay allocated for the next handle of the same width, so a collision
   bucket's history of widths never leaves more than 32 empty keys behind.
