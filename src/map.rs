@@ -186,6 +186,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             t.update_root();
             t.update_adhash();
         }
+        map.store.enforce_scratch_retention();
         map
     }
 
@@ -315,6 +316,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         // there take the rest with it.
         let debt = retired.take_cleanup_debt();
         self.store.adopt_cleanup_debt(debt);
+        self.store.enforce_scratch_retention();
         drop(retired);
     }
 
