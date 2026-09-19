@@ -106,7 +106,7 @@ fn prepared_from_live<K: Clone, V: Clone>(
         key: entry.key.clone(),
         value: entry.value.clone(),
         contribution: entry.contribution,
-        arrival: u32::try_from(arrival).expect("a live entry count fits u32"),
+        arrival,
     }
 }
 

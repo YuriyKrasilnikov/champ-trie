@@ -37,8 +37,10 @@ pub fn merge_empty_position<K, V, S>(
         let mut bucket = mem::take(ctx.subtree_entries_mut());
         debug_assert!(bucket.is_empty(), "subtree scratch starts each build empty");
         for position in 0..count {
-            let arrival = u32::try_from(position).expect("a batch bucket's length fits u32");
-            bucket.push(PreparedEntry::from_entry(ctx.prepared.next(store), arrival));
+            bucket.push(PreparedEntry::from_entry(
+                ctx.prepared.next(store),
+                position,
+            ));
         }
         let (child, bucket) = build_subtree(store, bucket, shift);
         *ctx.subtree_entries_mut() = bucket;
@@ -186,8 +188,7 @@ where
         } else {
             // The entry already in the map takes arrival zero below, so the
             // incoming keys follow it.
-            let arrival = u32::try_from(position + 1).expect("a batch bucket's length fits u32");
-            bucket.push(PreparedEntry::from_entry(entry, arrival));
+            bucket.push(PreparedEntry::from_entry(entry, position + 1));
         }
     }
 

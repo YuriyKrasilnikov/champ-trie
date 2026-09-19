@@ -90,7 +90,7 @@ where
         let value_fingerprint = adhash::value_fingerprint(&value);
         let contribution = adhash::entry_adhash(key_hashes.fingerprint, value_fingerprint);
         store.tracer_mut().create_entry();
-        let arrival = u32::try_from(entries.len()).expect("a prepared entry count fits u32");
+        let arrival = entries.len();
         entries.push(PreparedEntry {
             route_hash: key_hashes.route_hash,
             key,
@@ -102,9 +102,8 @@ where
 
     trie_order::sort_by_trie_order(&mut entries);
     if entries.len() > seeded {
-        let distinct = u32::try_from(seeded).expect("a prepared entry count fits u32");
         let largest_bucket =
-            trie_order::collapse_duplicate_keys(&mut entries, distinct, store.tracer_mut());
+            trie_order::collapse_duplicate_keys(&mut entries, seeded, store.tracer_mut());
         assert!(
             u32::try_from(largest_bucket).is_ok(),
             "collision node length exceeds u32 capacity"

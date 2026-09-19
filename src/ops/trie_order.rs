@@ -15,7 +15,7 @@ pub trait Routed {
     /// Every item of a type that carries it holds a distinct ordinal,
     /// ascending in arrival order; every item of a type that does not
     /// answers `None`.
-    fn arrival(&self) -> Option<u32> {
+    fn arrival(&self) -> Option<usize> {
         None
     }
 }
@@ -49,7 +49,7 @@ impl<K, V> Routed for PreparedEntry<K, V> {
         self.route_hash
     }
 
-    fn arrival(&self) -> Option<u32> {
+    fn arrival(&self) -> Option<usize> {
         Some(self.arrival)
     }
 }
@@ -128,7 +128,7 @@ fn sort_by_carried_arrival<T: Routed>(items: &mut [T]) {
 /// form.
 pub fn collapse_duplicate_keys<T: Keyed>(
     items: &mut Vec<T>,
-    distinct_arrivals: u32,
+    distinct_arrivals: usize,
     tracer: &mut TraceCounters,
 ) -> usize {
     let len = items.len();
@@ -191,47 +191,40 @@ fn order_in_place<T: Routed>(items: &mut [T]) {
     }
 }
 
-/// Orders a long slice by sorting one 128-bit key per item — the order key
-/// above the item's arrival index, so tied items sort by arrival — inverting
-/// the sorted keys into the destination of each arrival position, and moving
-/// every item there directly by following that permutation's cycles.
+/// Orders a long slice by sorting one (order key, arrival index) pair per
+/// item, so tied items sort by arrival, inverting the sorted pairs into the
+/// destination of each arrival position, and moving every item there
+/// directly by following that permutation's cycles.
 ///
 /// The sort itself therefore reads one contiguous array of plain integers
 /// rather than reaching back into the items for every comparison, and each
-/// item moves exactly once.
+/// item moves exactly once. The pairs hold an index as wide as the slice can
+/// be indexed, so no length beyond the slice's own is ruled out.
 fn permute_into_trie_order<T: Routed>(items: &mut [T]) {
     let len = items.len();
-    let to_u32 = |index: usize| u32::try_from(index).expect("batch length fits u32");
-    let to_usize = |index: u32| usize::try_from(index).expect("u32 index fits usize");
 
     let mut destination = {
-        let mut order: Vec<u128> = items
+        let mut order: Vec<(u64, usize)> = items
             .iter()
             .enumerate()
-            .map(|(index, item)| {
-                let key = u128::from(node::trie_order_key(item.route_hash()));
-                (key << u32::BITS) | u128::from(to_u32(index))
-            })
+            .map(|(index, item)| (node::trie_order_key(item.route_hash()), index))
             .collect();
         order.sort_unstable();
 
-        // `order[new]` carries, in its low 32 bits, the arrival position of
-        // the item that belongs at sorted position `new`. Inverted,
-        // `destination[arrival]` names where that item must end up — the form
-        // the swap loop below needs to walk each permutation cycle and place
-        // every item directly.
-        let mut destination = vec![0_u32; len];
-        for (new, packed) in order.iter().enumerate() {
-            let arrival = u32::try_from(packed & u128::from(u32::MAX))
-                .expect("an arrival index packed from u32 fits u32");
-            destination[to_usize(arrival)] = to_u32(new);
+        // `order[new]` names the arrival position of the item that belongs
+        // at sorted position `new`. Inverted, `destination[arrival]` names
+        // where that item must end up — the form the swap loop below needs
+        // to walk each permutation cycle and place every item directly.
+        let mut destination = vec![0_usize; len];
+        for (new, &(_, arrival)) in order.iter().enumerate() {
+            destination[arrival] = new;
         }
         destination
     };
 
     for index in 0..len {
         loop {
-            let target = to_usize(destination[index]);
+            let target = destination[index];
             if target == index {
                 break;
             }
@@ -250,8 +243,8 @@ mod tests {
 
     /// Item built from a route hash and the position it arrived in.
     trait Arrived: Routed + Clone + Debug + PartialEq {
-        fn new(route_hash: u64, position: u32) -> Self;
-        fn position(&self) -> u32;
+        fn new(route_hash: u64, position: usize) -> Self;
+        fn position(&self) -> usize;
     }
 
     /// Item that keeps its arrival position to itself, the shape of a stored
@@ -260,7 +253,7 @@ mod tests {
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct Silent {
         route_hash: u64,
-        position: u32,
+        position: usize,
     }
 
     impl Routed for Silent {
@@ -270,14 +263,14 @@ mod tests {
     }
 
     impl Arrived for Silent {
-        fn new(route_hash: u64, position: u32) -> Self {
+        fn new(route_hash: u64, position: usize) -> Self {
             Self {
                 route_hash,
                 position,
             }
         }
 
-        fn position(&self) -> u32 {
+        fn position(&self) -> usize {
             self.position
         }
     }
@@ -287,7 +280,7 @@ mod tests {
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct Carried {
         route_hash: u64,
-        position: u32,
+        position: usize,
     }
 
     impl Routed for Carried {
@@ -295,20 +288,20 @@ mod tests {
             self.route_hash
         }
 
-        fn arrival(&self) -> Option<u32> {
+        fn arrival(&self) -> Option<usize> {
             Some(self.position)
         }
     }
 
     impl Arrived for Carried {
-        fn new(route_hash: u64, position: u32) -> Self {
+        fn new(route_hash: u64, position: usize) -> Self {
             Self {
                 route_hash,
                 position,
             }
         }
 
-        fn position(&self) -> u32 {
+        fn position(&self) -> usize {
             self.position
         }
     }
@@ -317,12 +310,7 @@ mod tests {
         route_hashes
             .iter()
             .enumerate()
-            .map(|(position, &route_hash)| {
-                T::new(
-                    route_hash,
-                    u32::try_from(position).expect("test size fits u32"),
-                )
-            })
+            .map(|(position, &route_hash)| T::new(route_hash, position))
             .collect()
     }
 
