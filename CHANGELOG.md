@@ -60,8 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bound checks its own protection against that length index in O(log H),
   one range probe over the held checkpoints ordered by that length, so a
   mutation's own registry work is O(D log H) for the D nodes and blocks it
-  copies. `rollback` is O(q + k + log H) for q discarded checkpoints, k
-  truncated items, and one split of the ordered set and the length index.
+  copies. A rollback's own registry work is O(q + log H) for q discarded
+  checkpoints: one split of the ordered set and the length index.
   The registry gives its storage back once the last handle is gone. A
   checkpoint still holds no key or value and may outlive borrowed keys or
   values of its map, as in 0.3.0.
@@ -136,10 +136,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of rotating it back into the dead deque, both stay in
   nondecreasing death order, so discarded entries are always a suffix of
   one or the other, found by popping from the back. `rollback` and
-  `try_rollback` are O(q + k + log H + (d + s) log n + g): d = dead entries
-  in the walked suffix, s = live-history records demoted back to dead, n =
-  the size of the live-history table, g = of those s that carry a stretch
-  of their own. Ten rollbacks to a checkpoint taken after 100 000
+  `try_rollback` are O(q + k + (d + s)(log n + log H) + g log H): d = dead
+  entries in the walked suffix, s = live-history records demoted back to
+  dead, n = the size of the live-history table, g = live-history records
+  that carry a stretch, each re-examined whether or not the rollback
+  demotes it. Ten rollbacks to a checkpoint taken after 100 000
   protected overwrites under an older, still-held checkpoint visit zero of
   those older dead entries.
 - A batch or single-key write plan checks that no two planned writes into
