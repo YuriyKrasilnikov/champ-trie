@@ -13,7 +13,7 @@ impl<H: Handle> ReuseState<H> {
     /// summing the dead deque, the deferred deque, the free lists, the
     /// stretch tables and `live_history`: the oracle a test checks
     /// `tracked_bytes` against, never called by production code.
-    pub(super) fn recomputed_tracking_bytes(&self) -> usize {
+    pub(in crate::arena) fn recomputed_tracking_bytes(&self) -> usize {
         (self.dead.len() + self.deferred.len()) * size_of::<DeadBlock<H>>()
             + self.free.values().map(Vec::len).sum::<usize>() * size_of::<H>()
             + self

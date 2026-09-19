@@ -158,6 +158,12 @@ fn check_agreement(
         0,
         "no user callback may run inside a write window"
     );
+    let tracked = report.dead_tracking_bytes;
+    assert_eq!(
+        (tracked.nodes, tracked.entries, tracked.children),
+        map.recomputed_dead_tracking_bytes(),
+        "step {step}: dead_tracking_bytes must match a full recount"
+    );
 }
 
 /// Whether `extend_rebuild_whole_map(std::iter::empty())` actually runs

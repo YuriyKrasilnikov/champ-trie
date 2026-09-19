@@ -193,13 +193,13 @@ impl<H: Handle> ReuseState<H> {
                 u64::try_from(stale.len() + gapped.len()).expect("a step count fits u64");
         }
         for probe in gapped {
-            let Some(entry) = self.live_history.get_mut(&probe) else {
+            let Some(has_gaps) = self.prune_live_gaps(probe, registry, target.arena) else {
                 continue;
             };
-            entry.gaps.prune(Some(registry), target.arena, probe.slot());
-            if entry.gaps.is_empty() {
-                self.gapped.remove(&probe);
-            } else if entry.live_from <= target.target_seq && entry.gaps.contains(target.target_seq)
+            if has_gaps
+                && let Some(entry) = self.live_history.get(&probe)
+                && entry.live_from <= target.target_seq
+                && entry.gaps.contains(target.target_seq)
             {
                 stale.push(probe);
             }

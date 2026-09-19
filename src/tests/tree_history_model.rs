@@ -81,6 +81,12 @@ fn assert_strict_identity(map: &ChampMap<u64, u64>, seed: u64, step: usize) {
         children,
         "children",
     );
+    let tracked = report.dead_tracking_bytes;
+    assert_eq!(
+        (tracked.nodes, tracked.entries, tracked.children),
+        map.recomputed_dead_tracking_bytes(),
+        "seed {seed} step {step}: dead_tracking_bytes must match a full recount"
+    );
 }
 
 /// Runs one randomized history of `steps` steps over `keys` distinct keys,

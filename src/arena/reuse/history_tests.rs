@@ -184,3 +184,52 @@ fn a_revival_records_no_stretch_when_nothing_held_falls_inside_it() {
     );
     assert!(!state.gapped.contains(&handle));
 }
+
+/// Pruning a live entry's own stretches in place must credit back exactly
+/// the bytes the pruned stretches no longer cost: `outermost` keeps the
+/// revived position needed throughout, so it is `sibling`, held only
+/// across the first reconcile, that first makes the closing stretch
+/// needed — recorded — and then, once released, makes it not — pruned by
+/// the second reconcile. `tracking_bytes` must equal a full recount after
+/// each step, including the one that shrinks a stretch table in place
+/// rather than removing the whole entry.
+#[test]
+fn pruning_a_live_entrys_stretch_credits_its_bytes_back() {
+    let registry = Registry::new();
+    let _outermost = registry.register(lens(1));
+    let outer = registry.register(lens(10));
+
+    let mut arena: Arena<u64> = Arena::new();
+    let mut state: ReuseState<Idx<u64>> = ReuseState::new();
+    let handle = arena.alloc(0);
+
+    state.live_history_insert(handle, outer.seq(), DeadGaps::none(), usize::MAX);
+    let next_seq = registry.next_seq();
+    state.die(
+        handle,
+        Some((outer.seq(), outer.seq(), next_seq)),
+        NODES,
+        Some(&registry),
+        usize::MAX,
+    );
+
+    let sibling = registry.register(lens(10));
+    state.discard_deaths_after(outer.seq(), arena.len(), NODES, Some(&registry), usize::MAX);
+    assert!(
+        state.gapped.contains(&handle),
+        "sibling is held across the closing stretch, so it must be recorded"
+    );
+    assert_eq!(
+        state.tracking_bytes(),
+        state.recomputed_tracking_bytes(),
+        "byte accounting must be exact with the stretch still needed"
+    );
+
+    registry.release(sibling);
+    state.discard_deaths_after(outer.seq(), arena.len(), NODES, Some(&registry), usize::MAX);
+    assert_eq!(
+        state.tracking_bytes(),
+        state.recomputed_tracking_bytes(),
+        "pruning the now-unneeded stretch in place must credit its bytes back"
+    );
+}

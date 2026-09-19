@@ -23,6 +23,7 @@
 //! checking individually.
 
 use std::collections::BTreeMap;
+use std::mem::size_of;
 use std::ops::Bound;
 
 use safe_bump::Idx;
@@ -111,6 +112,36 @@ impl<H: Handle> ReuseState<H> {
         Some((entry.handle, entry.live_from, entry.gaps))
     }
 
+    /// Prunes `probe`'s own stretch table in place and credits back the
+    /// bytes the stretches it drops no longer cost — the one place both
+    /// [`sweep`](Self::sweep) and a rollback reconcile shrink a live
+    /// entry's own stretches, so `tracked_bytes` is adjusted exactly once
+    /// per shrink instead of drifting from a second copy of this
+    /// bookkeeping. Also keeps `gapped` in step: inserted while `probe`
+    /// still carries a stretch, removed once it carries none. Returns
+    /// `None` when `probe` names no `live_history` entry, otherwise
+    /// whether it still carries any stretch.
+    pub(super) fn prune_live_gaps(
+        &mut self,
+        probe: Idx<H::Item>,
+        registry: &Registry,
+        arena: CheckpointArena,
+    ) -> Option<bool> {
+        let entry = self.live_history.get_mut(&probe)?;
+        let before = entry.gaps.len();
+        entry.gaps.prune(Some(registry), arena, probe.slot());
+        let after = entry.gaps.len();
+        if after < before {
+            self.tracked_bytes -= (before - after) * size_of::<(Seq, Seq)>();
+        }
+        if after > 0 {
+            self.gapped.insert(probe);
+        } else {
+            self.gapped.remove(&probe);
+        }
+        Some(after > 0)
+    }
+
     /// The next `live_from` bucket a sweep step should visit: the smallest
     /// one still recorded strictly after the cursor's own last visit, or,
     /// once the cursor has passed every bucket currently recorded, the
@@ -160,10 +191,9 @@ impl<H: Handle> ReuseState<H> {
             self.sweep_visits += u64::try_from(candidates.len()).expect("a step count fits u64");
         }
         for (slot, probe) in candidates {
-            let still_needed = self.live_history.get_mut(&probe).is_some_and(|entry| {
-                entry.gaps.prune(Some(registry), arena, slot);
-                !entry.gaps.is_empty()
-            });
+            let still_needed = self
+                .prune_live_gaps(probe, registry, arena)
+                .unwrap_or(false);
             if still_needed {
                 self.live_from_index
                     .entry(r)

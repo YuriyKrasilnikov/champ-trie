@@ -87,6 +87,21 @@ impl<K, V> ChampArena<K, V> {
         )
     }
 
+    /// Each arena's dead-block and reuse bookkeeping, recomputed from
+    /// scratch by summing the dead deque, the deferred deque, the free
+    /// lists, the stretch tables and `live_history`: the oracle
+    /// [`dead_tracking_bytes`](Self::dead_tracking_bytes) is checked
+    /// against, so a running total that drifts from a full recount — a
+    /// stretch pruned in place without crediting its own bytes back, in
+    /// particular — cannot go unnoticed.
+    pub(crate) fn recomputed_dead_tracking_bytes(&self) -> (usize, usize, usize) {
+        (
+            self.reuse_nodes.recomputed_tracking_bytes(),
+            self.reuse_entries.recomputed_tracking_bytes(),
+            self.reuse_children.recomputed_tracking_bytes(),
+        )
+    }
+
     /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
     /// entries then children: the oracle a test checks the documented
     /// `⌈reserved / 64⌉`-plus-minimum bound against.

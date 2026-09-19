@@ -178,6 +178,14 @@ impl<K, V> ChampMap<K, V> {
         self.store.sweep_visits()
     }
 
+    /// Each arena's dead-block and reuse bookkeeping, recomputed from
+    /// scratch: the oracle `memory_report().dead_tracking_bytes` is
+    /// checked against.
+    #[cfg(test)]
+    pub(crate) fn recomputed_dead_tracking_bytes(&self) -> (usize, usize, usize) {
+        self.store.recomputed_dead_tracking_bytes()
+    }
+
     /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
     /// entries then children.
     #[cfg(test)]
