@@ -1,6 +1,8 @@
-//! Arrival-stable ordering of entries by their route hash.
+//! Arrival-stable ordering of entries by their route hash, and the collapse
+//! of repeated keys that order makes a single pass.
 
 use crate::node::{self, Entry};
+use crate::ops::trace::TraceCounters;
 use crate::ops::tree_builder::PreparedEntry;
 
 /// An item CHAMP places in the trie by a 64-bit route hash.
@@ -9,15 +11,41 @@ pub trait Routed {
     fn route_hash(&self) -> u64;
 }
 
+/// A routed item that carries the key its route hash comes from, so repeats
+/// of one key can be found among the items that share its route hash.
+pub trait Keyed: Routed {
+    /// The key type this item is placed by.
+    type Key: Eq;
+
+    /// The key this item holds.
+    fn key(&self) -> &Self::Key;
+}
+
 impl<K, V> Routed for Entry<K, V> {
     fn route_hash(&self) -> u64 {
         self.route_hash
     }
 }
 
+impl<K: Eq, V> Keyed for Entry<K, V> {
+    type Key = K;
+
+    fn key(&self) -> &K {
+        &self.key
+    }
+}
+
 impl<K, V> Routed for PreparedEntry<K, V> {
     fn route_hash(&self) -> u64 {
         self.route_hash
+    }
+}
+
+impl<K: Eq, V> Keyed for PreparedEntry<K, V> {
+    type Key = K;
+
+    fn key(&self) -> &K {
+        &self.key
     }
 }
 
@@ -47,8 +75,59 @@ pub fn sort_by_trie_order<T: Routed>(items: &mut [T]) {
     }
 }
 
+/// Collapses `items`, in [`node::trie_order_key`] order with items that share
+/// a route hash still in the order they arrived in, to one item per key: the
+/// position of a key's first occurrence, holding the key and value of its last
+/// one — what a sequence of inserts of the same occurrences leaves behind.
+///
+/// Two items with the same key always share a route hash, so every key's
+/// occurrences fall inside one contiguous run of equal route hashes, in
+/// arrival order within that run. This walks each run once, comparing every
+/// occurrence against the keys the run has kept so far — at most one
+/// comparison per key already kept — and moving a repeat's key and value into
+/// the position its first occurrence already holds. Every superseded key and
+/// value ends up past the collapsed length and is destroyed at the truncation
+/// below: still inside preparation, so a panic from a superseded value's own
+/// `Drop` surfaces before any arena write.
+///
+/// Returns the longest run of items that share a route hash once the repeats
+/// are gone — the size of the largest full-hash collision bucket these items
+/// form.
+pub fn collapse_duplicate_keys<T: Keyed>(items: &mut Vec<T>, tracer: &mut TraceCounters) -> usize {
+    let len = items.len();
+    let mut longest_run = 0_usize;
+    let mut write = 0_usize;
+    let mut run_start = 0_usize;
+    while run_start < len {
+        let route_hash = items[run_start].route_hash();
+        let kept_start = write;
+        let mut index = run_start;
+        while index < len && items[index].route_hash() == route_hash {
+            let first = (kept_start..write).find(|&kept| {
+                tracer.compare_key();
+                items[kept].key() == items[index].key()
+            });
+            if let Some(kept) = first {
+                // The repeat carries the representation that wins; the
+                // superseded one takes its place past the kept prefix.
+                items.swap(kept, index);
+            } else {
+                if write != index {
+                    items.swap(write, index);
+                }
+                write += 1;
+            }
+            index += 1;
+        }
+        longest_run = longest_run.max(write - kept_start);
+        run_start = index;
+    }
+    items.truncate(write);
+    longest_run
+}
+
 /// Whether every item's order key is at least its predecessor's.
-fn is_in_trie_order<T: Routed>(items: &[T]) -> bool {
+pub fn is_in_trie_order<T: Routed>(items: &[T]) -> bool {
     items.windows(2).all(|pair| {
         node::trie_order_key(pair[0].route_hash()) <= node::trie_order_key(pair[1].route_hash())
     })

@@ -1,12 +1,8 @@
 //! Shared preparation primitives and recursive CHAMP subtree construction.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry as HashMapEntry;
-
 use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
-use crate::ops::trace::TraceCounters;
 use crate::ops::trie_order;
 use crate::store::ChampStore;
 
@@ -20,96 +16,6 @@ pub struct PreparedEntry<K, V> {
     pub value: V,
     /// Precomputed `AdHash` contribution for this key-value pair.
     pub contribution: u64,
-}
-
-/// Deduplication index over already-observed route hashes.
-///
-/// Key `Hash` implementations are user code and may be stateful, expensive or
-/// panic. Preparation observes each input key exactly once through
-/// `adhash::observe_key`; indexing `K` in a second `HashMap<K, _>` would invoke
-/// that code again. Route buckets avoid the second observation while `Eq`
-/// within a bucket preserves exact key identity and last-write-wins semantics.
-pub struct PreparedEntryIndex {
-    by_route: HashMap<u64, RouteIndices>,
-}
-
-/// One inline index in the common case; a heap vector only for a real route
-/// collision. Storing `Vec<usize>` unconditionally would allocate once per
-/// unique input key and erase much of direct-build's allocation advantage.
-enum RouteIndices {
-    One(usize),
-    Many(Vec<usize>),
-}
-
-impl PreparedEntryIndex {
-    /// Returns an empty prepared-entry index.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            by_route: HashMap::new(),
-        }
-    }
-
-    /// Finds an equal prepared key within its already-observed route bucket.
-    #[must_use]
-    pub fn find<K: Eq, V>(
-        &self,
-        entries: &[PreparedEntry<K, V>],
-        route_hash: u64,
-        key: &K,
-        tracer: &mut TraceCounters,
-    ) -> Option<usize> {
-        let mut matches = |index: usize| {
-            tracer.compare_key();
-            entries[index].key.eq(key)
-        };
-        match self.by_route.get(&route_hash)? {
-            RouteIndices::One(index) => matches(*index).then_some(*index),
-            RouteIndices::Many(indices) => indices.iter().copied().find(|&index| matches(index)),
-        }
-    }
-
-    /// Records a newly appended entry in its route bucket.
-    pub fn record(&mut self, route_hash: u64, index: usize) {
-        match self.by_route.entry(route_hash) {
-            HashMapEntry::Vacant(slot) => {
-                slot.insert(RouteIndices::One(index));
-            }
-            HashMapEntry::Occupied(mut slot) => match slot.get_mut() {
-                RouteIndices::One(first) => {
-                    let first = *first;
-                    slot.insert(RouteIndices::Many(vec![first, index]));
-                }
-                RouteIndices::Many(indices) => indices.push(index),
-            },
-        }
-    }
-
-    /// Validates that no route bucket gathered more entries than a
-    /// collision node's `u32` length field can hold.
-    ///
-    /// Reuses the route buckets `record` already grouped during input
-    /// preparation instead of re-scanning the deduplicated entries into a
-    /// second, freshly built `route_hash -> count` map: every bucket's size
-    /// is already exactly `RouteIndices::One`'s implicit `1` or
-    /// `RouteIndices::Many`'s vector length.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any route hash gathered more than `u32::MAX` colliding
-    /// entries — the same boundary [`build_prepared_node`] enforces at
-    /// actual collision-node construction, checked here first so bulk
-    /// preparation can fail before any arena mutation begins.
-    pub fn validate_collision_capacity(&self) {
-        for indices in self.by_route.values() {
-            if let RouteIndices::Many(indices) = indices {
-                assert!(
-                    u32::try_from(indices.len()).is_ok(),
-                    "collision node length exceeds u32 capacity"
-                );
-            }
-        }
-    }
 }
 
 impl<K, V> PreparedEntry<K, V> {
@@ -213,13 +119,13 @@ impl<K, V> Default for BuildScratch<K, V> {
 /// `entries` is itself on loan from a scratch pool gets it back, empty, once
 /// this returns.
 ///
-/// Puts `entries` in [`node::trie_order_key`] order once — entries that share
-/// a route hash keeping the order they arrived in, which is the order their
-/// full-hash collision bucket ends up holding them in — then partitions the
-/// ordered slice into ranges by CHAMP hash fragment as it recurses, the same
-/// technique batch merging uses on its own already-ordered input, so the
-/// build touches `scratch`'s per-depth buffers instead of allocating a fresh
-/// set of 32 fragment buckets at every node.
+/// `entries` arrive in [`node::trie_order_key`] order — entries that share a
+/// route hash in the order they arrived in, which is the order their
+/// full-hash collision bucket ends up holding them in. The build partitions
+/// that ordered sequence into ranges by CHAMP hash fragment as it recurses,
+/// the same technique batch merging uses on its own already-ordered input, so
+/// it touches `scratch`'s per-depth buffers instead of allocating a fresh set
+/// of 32 fragment buckets at every node.
 pub fn build_prepared_node<K, V, S>(
     store: &mut S,
     entries: &mut Vec<PreparedEntry<K, V>>,
@@ -230,7 +136,10 @@ where
     S: ChampStore<K, V>,
 {
     debug_assert!(!entries.is_empty());
-    trie_order::sort_by_trie_order(entries);
+    debug_assert!(
+        trie_order::is_in_trie_order(entries),
+        "prepared entries reach the builder in trie order"
+    );
     let count = entries.len();
     let mut iter = entries.drain(..);
     build_range(store, &mut iter, count, shift, scratch)
