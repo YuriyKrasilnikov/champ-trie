@@ -3,17 +3,15 @@
 use crate::adhash;
 use crate::arena::ChampArena;
 use crate::iter::Iter;
-use crate::ops::batch;
-use crate::ops::bulk;
 use crate::ops::get::get_recursive;
 use crate::ops::insert::{insert_root, prepare_entry};
-use crate::ops::rebuild;
 use crate::ops::remove::{RemoveOutcome, promote_root, remove_recursive};
 use crate::store::{ChampStore, rollback_allocations_on_unwind};
 use std::fmt;
 use std::hash::Hash;
 use std::ops;
 
+mod bulk;
 mod checkpoint;
 mod equality;
 mod memory;
@@ -168,158 +166,6 @@ impl<K: Hash + Eq, V> ChampMap<K, V> {
 // ---------------------------------------------------------------------------
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
-    /// Builds a map directly from an iterator without repeated COW inserts.
-    ///
-    /// Duplicate keys keep their first structural position and the last key-value representation wins.
-    #[must_use]
-    pub fn build_from_iter<I>(iter: I) -> Self
-    where
-        I: IntoIterator<Item = (K, V)>,
-    {
-        let mut map = Self::new();
-        let outcome = bulk::build_root(&mut map.store, iter);
-        map.root = outcome.root;
-        map.size = outcome.size;
-        map.adhash = outcome.adhash;
-        if map.root.is_some() {
-            let t = map.store.tracer_mut();
-            t.update_root();
-            t.update_adhash();
-        }
-        map.store.enforce_scratch_retention();
-        map
-    }
-
-    /// Extends the map with a batch-aware merge that rewrites each touched
-    /// node in place when no live checkpoint covers it and copies it once
-    /// when one does.
-    ///
-    /// Entries the batch overwrites in place are dropped at the end of this
-    /// call; a panic in the iterator or in `Clone` before the first write
-    /// leaves the map unchanged.
-    ///
-    /// Duplicate keys in the batch keep their first structural position and
-    /// the last key-value representation wins.
-    pub fn batch_extend<I>(&mut self, iter: I)
-    where
-        I: IntoIterator<Item = (K, V)>,
-    {
-        self.store.assert_usable();
-        // Drains any entry an earlier commit displaced and left undropped
-        // before anything below builds this call's own batch: preparation
-        // runs arbitrary `Hash`/`Eq`/`Clone` user code, and adopting the
-        // fresh batch afterward must never put it behind a leftover
-        // destructor on the unwind path.
-        self.store.drop_displaced();
-        // Hashing and duplicate-key collapsing (`bulk::prepare_entries` /
-        // `batch::collect_batch`) touch only the input iterator and plain
-        // scratch space (a `Vec`, plus a `HashMap` for a first build), never
-        // the arena, so a panic there has nothing to unwind. Only the
-        // construction/merge step that follows allocates and needs
-        // `rollback_allocations_on_unwind`.
-        let Some(old_root) = self.root else {
-            let prepared = bulk::prepare_entries(&mut self.store, Vec::new(), iter);
-            if prepared.entries.is_empty() {
-                return;
-            }
-            self.store.begin_operation();
-            let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
-                bulk::build_prepared_root(store, prepared)
-            });
-            self.store.commit();
-            if let Some(new_root) = outcome.root {
-                self.root = Some(new_root);
-                self.size += outcome.size;
-                self.adhash = self.adhash.wrapping_add(outcome.adhash);
-                let t = self.store.tracer_mut();
-                t.update_root();
-                t.update_adhash();
-            }
-            self.store.end_write();
-            self.store.drop_displaced();
-            self.store.enforce_scratch_retention();
-            return;
-        };
-
-        let entries = batch::collect_batch(&mut self.store, iter);
-        if entries.is_empty() {
-            return;
-        }
-        let count = entries.len();
-        self.store.reserve_plan(count);
-        self.store.begin_operation();
-        let base = self.store.adopt_entries(entries);
-        let mut ctx = batch::MergeCtx::new(&mut self.store, base, count);
-        let outcome = rollback_allocations_on_unwind(&mut self.store, |store| {
-            batch::merge_node(store, old_root, &mut ctx, 0, count)
-        });
-        ctx.finish(&mut self.store);
-        self.store.commit();
-
-        self.root = Some(outcome.node);
-        self.size += outcome.added;
-        self.adhash = self.adhash.wrapping_add(outcome.adhash_delta);
-        {
-            let t = self.store.tracer_mut();
-            t.update_root();
-            t.update_adhash();
-        }
-        self.store.end_write();
-        self.store.drop_displaced();
-        self.store.enforce_scratch_retention();
-    }
-
-    /// Extends the map by rebuilding all live entries into compact storage.
-    ///
-    /// This is an explicit whole-map rebuild for reclaiming storage that
-    /// earlier updates left behind. It is not the default `Extend` behavior and
-    /// invalidates checkpoints taken before a rebuild that actually runs.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a single 64-bit hash would gather more than `u32::MAX`
-    /// colliding entries.
-    pub fn extend_rebuild_whole_map<I>(&mut self, iter: I)
-    where
-        I: IntoIterator<Item = (K, V)>,
-    {
-        self.store.assert_usable();
-        let entries: Vec<(K, V)> = iter.into_iter().collect();
-        let Some(prepared) = rebuild::prepare_rebuild_input(&mut self.store, self.root, entries)
-        else {
-            return;
-        };
-
-        // Build into independent storage. If user code or allocation panics,
-        // the currently published map remains untouched.
-        let mut replacement = ChampArena::new();
-        replacement.set_memory_policy(self.store.memory_policy());
-        *replacement.tracer_mut() = *self.store.tracer();
-        replacement.tracer_mut().rebuild_subtree();
-        let outcome = bulk::build_prepared_root(&mut replacement, prepared);
-        if outcome.root.is_some() {
-            let t = replacement.tracer_mut();
-            t.update_root();
-            t.update_adhash();
-        }
-
-        // Publish the complete replacement before dropping old user values.
-        let mut retired = std::mem::replace(&mut self.store, replacement);
-        self.root = outcome.root;
-        self.size = outcome.size;
-        self.adhash = outcome.adhash;
-        // Whatever the retired storage still owed a destructor to is now the
-        // live map's own cleanup debt, handed over as a move of the values
-        // themselves: one drain of the live map takes them one at a time,
-        // where retiring them with the storage would destroy every one of
-        // them in the same call and let the first destructor that panics
-        // there take the rest with it.
-        let debt = retired.take_cleanup_debt();
-        self.store.adopt_cleanup_debt(debt);
-        self.store.enforce_scratch_retention();
-        drop(retired);
-    }
-
     /// Inserts a key-value pair into the map.
     ///
     /// Returns `None` if the key was new, or `Some(old_value)` if an existing
