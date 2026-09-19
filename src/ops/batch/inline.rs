@@ -148,9 +148,15 @@ struct InlineMerge<K, V> {
 
 /// Merges `count` entries taken from the front of `ctx`'s prepared cursor
 /// against the single inline entry at `old_entry_idx`: a bucket that only
-/// overwrites it keeps it inline, otherwise it becomes the first entry of a
-/// fresh subtree alongside the incoming keys, left in `ctx`'s pooled
-/// subtree-entries buffer for the caller to build from.
+/// overwrites it keeps it inline, otherwise it joins the incoming keys in a
+/// fresh subtree, left in `ctx`'s pooled subtree-entries buffer for the
+/// caller to build from.
+///
+/// The incoming entries arrive in [`node::trie_order_key`] order, and the
+/// entry already there takes the place that order gives it — ahead of every
+/// incoming key it collides with, so a full-hash collision bucket the split
+/// creates holds the entry that was already in the map first, as a sequence
+/// of inserts would leave it.
 fn merge_inline_bucket<K, V, S>(
     store: &mut S,
     old_entry_idx: Idx<Entry<K, V>>,
@@ -206,7 +212,9 @@ where
     let child_adhash = bucket.iter().fold(old_prepared.contribution, |sum, entry| {
         sum.wrapping_add(entry.contribution)
     });
-    bucket.push(PreparedEntry::from_entry(old_prepared));
+    let order_key = node::trie_order_key(old_prepared.route_hash);
+    let at = bucket.partition_point(|entry| node::trie_order_key(entry.route_hash) < order_key);
+    bucket.insert(at, PreparedEntry::from_entry(old_prepared));
     *ctx.subtree_entries_mut() = bucket;
 
     InlineMerge {

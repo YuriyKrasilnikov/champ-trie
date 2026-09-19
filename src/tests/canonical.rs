@@ -16,6 +16,8 @@
 
 mod build_paths;
 mod collision_buckets;
+mod exhaustive_paths;
+mod random_paths;
 mod support;
 mod sync_paths;
 mod write_order;

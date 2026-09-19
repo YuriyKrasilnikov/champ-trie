@@ -95,6 +95,109 @@ where
     map
 }
 
+pub(super) fn sync_insert_loop<K, V>(pairs: &[(K, V)]) -> ChampMapSync<K, V>
+where
+    K: Hash + Eq + Clone,
+    V: Hash + Clone,
+{
+    let mut map = ChampMapSync::new();
+    for (key, value) in pairs {
+        map.insert(key.clone(), value.clone());
+    }
+    map
+}
+
+/// Runs `base` followed by `batch` through every public construction and
+/// extension path and compares each one with the sequential insert loop over
+/// the same sequence, on all four witnesses.
+///
+/// Construction paths take the whole sequence at once; extension paths take a
+/// map the insert loop built from `base` and hand them `batch`.
+pub(super) fn assert_paths_match_insert_loop<K, V>(base: &[(K, V)], batch: &[(K, V)])
+where
+    K: Hash + Eq + Clone + Debug,
+    V: Hash + Clone + Debug + PartialEq,
+{
+    let merged: Vec<(K, V)> = base.iter().chain(batch).cloned().collect();
+    let expected = witnesses(&insert_loop(&merged));
+
+    assert_witnesses_eq(
+        "build_from_iter",
+        &witnesses(&ChampMap::build_from_iter(merged.clone())),
+        &expected,
+    );
+    let collected: ChampMap<K, V> = merged.iter().cloned().collect();
+    assert_witnesses_eq("FromIterator", &witnesses(&collected), &expected);
+    let mut from_empty = ChampMap::new();
+    from_empty.batch_extend(merged.clone());
+    assert_witnesses_eq("empty-map batch_extend", &witnesses(&from_empty), &expected);
+
+    let mut extended = insert_loop(base);
+    extended.extend(batch.to_vec());
+    assert_witnesses_eq("Extend", &witnesses(&extended), &expected);
+
+    let mut batched = insert_loop(base);
+    batched.batch_extend(batch.to_vec());
+    assert_witnesses_eq("batch_extend", &witnesses(&batched), &expected);
+
+    let mut rebuilt = insert_loop(base);
+    rebuilt.extend_rebuild_whole_map(batch.to_vec());
+    assert_witnesses_eq("extend_rebuild_whole_map", &witnesses(&rebuilt), &expected);
+
+    let base_witnesses = witnesses(&insert_loop(base));
+    let mut held = insert_loop(base);
+    let checkpoint = held.checkpoint();
+    held.batch_extend(batch.to_vec());
+    assert_witnesses_eq(
+        "batch_extend under a checkpoint",
+        &witnesses(&held),
+        &expected,
+    );
+    held.rollback(checkpoint);
+    assert_witnesses_eq("rollback of that batch", &witnesses(&held), &base_witnesses);
+
+    assert_sync_paths_match_insert_loop(base, batch, &merged, &expected);
+}
+
+/// The same comparison through the compatibility facade.
+fn assert_sync_paths_match_insert_loop<K, V>(
+    base: &[(K, V)],
+    batch: &[(K, V)],
+    merged: &[(K, V)],
+    expected: &Witnesses<K, V>,
+) where
+    K: Hash + Eq + Clone + Debug,
+    V: Hash + Clone + Debug + PartialEq,
+{
+    let built = ChampMapSync::build_from_iter(merged.to_vec());
+    assert_witnesses_eq("sync build_from_iter", &sync_witnesses(&built), expected);
+    let collected: ChampMapSync<K, V> = merged.iter().cloned().collect();
+    assert_witnesses_eq("sync FromIterator", &sync_witnesses(&collected), expected);
+    let mut from_empty = ChampMapSync::new();
+    from_empty.batch_extend(merged.to_vec());
+    assert_witnesses_eq(
+        "sync empty-map batch_extend",
+        &sync_witnesses(&from_empty),
+        expected,
+    );
+
+    let mut extended = sync_insert_loop(base);
+    extended.extend(batch.to_vec());
+    assert_witnesses_eq("sync Extend", &sync_witnesses(&extended), expected);
+
+    let mut batched = sync_insert_loop(base);
+    batched.batch_extend(batch.to_vec());
+    assert_witnesses_eq("sync batch_extend", &sync_witnesses(&batched), expected);
+
+    let mut rebuilt = sync_insert_loop(base);
+    rebuilt.extend_rebuild_whole_map(batch.to_vec());
+    assert_witnesses_eq(
+        "sync extend_rebuild_whole_map",
+        &sync_witnesses(&rebuilt),
+        expected,
+    );
+}
+
 /// Builds one input through every public construction path.
 pub(super) fn assert_build_path_equivalence<K, V>(pairs: &[(K, V)])
 where
