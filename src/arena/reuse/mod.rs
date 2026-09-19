@@ -74,6 +74,8 @@ mod introspect;
 #[cfg(test)]
 pub(in crate::arena) mod regimes;
 #[cfg(test)]
+mod sweep_tests;
+#[cfg(test)]
 mod tests;
 mod trim;
 
@@ -256,11 +258,14 @@ pub(super) struct ReuseState<H: Handle> {
     /// scanned for, since most positions in `live_history` never accumulate
     /// one.
     gapped: BTreeSet<Idx<H::Item>>,
-    /// The last `live_from` bucket [`sweep`](Self::sweep) visited, so the
-    /// next call resumes after it rather than always starting from the
-    /// front: a bucket a held checkpoint still legitimately needs must not
-    /// be able to block every bucket behind it from ever being visited.
-    sweep_cursor: Option<Seq>,
+    /// The last record [`sweep`](Self::sweep) examined, as the
+    /// `(live_from, slot)` pair `live_from_index` orders it by, so the next
+    /// call resumes after it rather than always starting from the front: a
+    /// record a held checkpoint still legitimately needs must not be able
+    /// to block every record behind it from ever being examined, and a
+    /// group larger than one step must be crossed a step at a time rather
+    /// than from its start every call.
+    sweep_cursor: Option<(Seq, usize)>,
     /// Running total [`tracking_bytes`](Self::tracking_bytes) returns:
     /// updated by the same amount as `dead`, `deferred`, `free`,
     /// `dead_gaps` or `live_history` on every push, pop or removal, so

@@ -88,9 +88,10 @@ pub enum Regime {
     /// bucket's own split point because none of its stretches are needed
     /// any more.
     SweepDroppedEntries,
-    /// A sweep step visits a bucket whose split leaves nothing at or past
-    /// the split point: every position in it stays untouched.
-    SweepKeptWholeBucket,
+    /// A sweep step keeps an examined record untouched because some held
+    /// checkpoint older than its own `live_from` still reaches its
+    /// position, whatever stretches it carries.
+    SweepKeptForLiveFrom,
     /// A sweep step keeps a split-off entry because some stretch of its own
     /// is still needed.
     SweepKeptForStretch,
@@ -147,7 +148,7 @@ pub const ALL_REGIMES: [Regime; REGIME_COUNT] = [
     Regime::DemotedByStretch,
     Regime::LiveEntryTruncatedAway,
     Regime::SweepDroppedEntries,
-    Regime::SweepKeptWholeBucket,
+    Regime::SweepKeptForLiveFrom,
     Regime::SweepKeptForStretch,
     Regime::SweepCursorWrapped,
     Regime::RefusedPushFree,
@@ -194,7 +195,7 @@ impl Regime {
             Self::DemotedByStretch => "DemotedByStretch",
             Self::LiveEntryTruncatedAway => "LiveEntryTruncatedAway",
             Self::SweepDroppedEntries => "SweepDroppedEntries",
-            Self::SweepKeptWholeBucket => "SweepKeptWholeBucket",
+            Self::SweepKeptForLiveFrom => "SweepKeptForLiveFrom",
             Self::SweepKeptForStretch => "SweepKeptForStretch",
             Self::SweepCursorWrapped => "SweepCursorWrapped",
             Self::RefusedPushFree => "RefusedPushFree",

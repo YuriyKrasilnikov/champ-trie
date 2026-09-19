@@ -16,13 +16,12 @@
 //! checkpoint the tightest one available, so no wider search ever changes
 //! the answer.
 //!
-//! [`ReuseState::sweep`] applies the same test to whole buckets: every
-//! position sharing one `live_from` splits, by that length alone, into a
-//! prefix no held checkpoint can be missing anything about and a suffix
-//! whose own stretches — the rare position that has any — still need
-//! checking individually.
+//! [`ReuseState::sweep`] applies the same test record by record, a bounded
+//! [`SWEEP_STEP`] of them per call, walking the table as a ring: a record
+//! below that length is one no held checkpoint can be missing anything
+//! about, and one at or past it survives only on its own stretches — the
+//! rare position that has any.
 
-use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::ops::Bound;
 
@@ -35,6 +34,12 @@ use crate::registry::{Registry, Seq};
 use super::regimes::Regime;
 use super::{DeadGaps, Handle, ReuseState, live_entry_bytes};
 
+/// Records one [`ReuseState::sweep`] call examines, whatever the table's
+/// own size: the cursor resumes at the record the call before it stopped
+/// at, so the whole table is still covered, a step at a time, and no single
+/// call carries more of it than this.
+pub(super) const SWEEP_STEP: usize = 8;
+
 /// Whether some checkpoint reflected by `bound` — the newest held,
 /// undiscarded checkpoint at or before some reference sequence number,
 /// together with its own saved length in one arena — both names a sequence
@@ -43,6 +48,43 @@ use super::{DeadGaps, Handle, ReuseState, live_entry_bytes};
 /// sequence number is at or after it.
 pub(super) fn needed(bound: Option<(Seq, usize)>, floor: Seq, position: usize) -> bool {
     bound.is_some_and(|(seq, len)| seq >= floor && len > position)
+}
+
+/// One record of the live-history table as a walk of it meets one: its
+/// `live_from`, the arena slot it names, and the stamped index it is keyed
+/// by.
+type SweptRecord<H> = (Seq, usize, Idx<<H as Handle>::Item>);
+
+/// The most recent `(live_from, newest_before(arena, live_from))` pair read
+/// from the registry: records sharing a `live_from` — the common case,
+/// since every reuse settled between the same two checkpoint registrations
+/// carries the same one — share this answer too, so consecutive records
+/// with the one just read need no query of their own.
+pub(super) type LiveFromBoundMemo = Option<(Seq, Option<(Seq, usize)>)>;
+
+/// The newest held checkpoint strictly before `live_from`, together with
+/// its own saved length in `arena` — the [`needed`] input for whether a
+/// record's `live_from` alone still puts a checkpoint old enough in its
+/// audience. `Seq(0)` names nothing: no sequence number is smaller, so no
+/// query can ever find a checkpoint that old, and `memo` is read or written
+/// only for a nonzero `live_from`.
+pub(super) fn live_from_bound(
+    memo: &mut LiveFromBoundMemo,
+    registry: &Registry,
+    arena: CheckpointArena,
+    live_from: Seq,
+) -> Option<(Seq, usize)> {
+    if live_from == Seq(0) {
+        return None;
+    }
+    if let Some((cached_from, cached_bound)) = *memo
+        && cached_from == live_from
+    {
+        return cached_bound;
+    }
+    let bound = registry.newest_before(arena, live_from);
+    *memo = Some((live_from, bound));
+    bound
 }
 
 /// One position [`ReuseState::live_history`] currently reads as live.
@@ -145,83 +187,95 @@ impl<H: Handle> ReuseState<H> {
         Some(after > 0)
     }
 
-    /// The next `live_from` bucket a sweep step should visit: the smallest
-    /// one still recorded strictly after the cursor's own last visit, or,
-    /// once the cursor has passed every bucket currently recorded, the
-    /// smallest one overall — a ring that revisits every bucket in turn
-    /// however long any one of them stays legitimately kept, so a bucket an
-    /// old checkpoint still needs can never hide a droppable one behind it.
-    /// The second field is whether reaching it wrapped the cursor back to
-    /// the smallest bucket rather than continuing past the one last
-    /// visited.
-    fn next_sweep_bucket(&self) -> (Option<Seq>, bool) {
-        let after_cursor = self.sweep_cursor.and_then(|cursor| {
-            self.live_from_index
-                .range((Bound::Excluded(cursor), Bound::Unbounded))
-                .next()
-                .map(|(&seq, _)| seq)
+    /// The first record at or after `start` in `(live_from, slot)` order.
+    fn first_record_from(&self, start: Bound<Seq>) -> Option<SweptRecord<H>> {
+        self.live_from_index
+            .range((start, Bound::Unbounded))
+            .find_map(|(&live_from, group)| {
+                group
+                    .iter()
+                    .next()
+                    .map(|(&slot, &probe)| (live_from, slot, probe))
+            })
+    }
+
+    /// The next record a sweep step should examine: the smallest
+    /// `(live_from, slot)` still recorded strictly after the cursor's own
+    /// last visit, or, once the cursor has passed every record currently
+    /// recorded, the smallest one overall — a ring that revisits every
+    /// record in turn however long any one of them stays legitimately kept,
+    /// so a record an old checkpoint still needs can never hide a droppable
+    /// one behind it. The second field is whether reaching it wrapped the
+    /// cursor back to the smallest record rather than continuing past the
+    /// one last visited.
+    fn next_sweep_record(&self) -> (Option<SweptRecord<H>>, bool) {
+        let after_cursor = self.sweep_cursor.and_then(|(live_from, slot)| {
+            let within_group = self.live_from_index.get(&live_from).and_then(|group| {
+                group
+                    .range((Bound::Excluded(slot), Bound::Unbounded))
+                    .next()
+                    .map(|(&slot, &probe)| (live_from, slot, probe))
+            });
+            within_group.or_else(|| self.first_record_from(Bound::Excluded(live_from)))
         });
         after_cursor.map_or_else(
             || {
                 (
-                    self.live_from_index.keys().next().copied(),
+                    self.first_record_from(Bound::Unbounded),
                     self.sweep_cursor.is_some(),
                 )
             },
-            |seq| (Some(seq), false),
+            |record| (Some(record), false),
         )
     }
 
-    /// Visits one `live_from` bucket, advancing the cursor
-    /// [`next_sweep_bucket`](Self::next_sweep_bucket) reads: every position
-    /// in it below `L`, the saved length of the newest held checkpoint
-    /// strictly before that bucket's own `live_from` (zero when none),
-    /// stays untouched — some held checkpoint predating `live_from` still
-    /// reaches it, so the record is needed regardless of its stretches.
-    /// Every position at or past `L` is split off in one step and, for
-    /// each, kept only if some stretch of its own is still needed (checked
-    /// individually — this is the rare position that carries any at all) or
-    /// dropped otherwise. Called from [`settle_claim`](Self::settle_claim),
-    /// [`die`](Self::die) and a rollback reconcile; one registry lock when
-    /// there is a bucket to visit, none otherwise. Amortized O(log n +
-    /// dropped) in the size of `live_history`, plus one query per stretch
-    /// among whatever this call actually finds at or past `L`.
+    /// Examines up to [`SWEEP_STEP`] records, in `(live_from, slot)` order
+    /// from wherever the cursor [`next_sweep_record`](Self::next_sweep_record)
+    /// reads left off, so one call costs the same bounded amount of work
+    /// however large the table it walks.
+    ///
+    /// A record at a position below `L`, the saved length of the newest
+    /// held checkpoint strictly before its own `live_from` (zero when none
+    /// is that old), stays untouched: that checkpoint predates `live_from`
+    /// and still reaches the position, so the record is needed regardless
+    /// of its stretches. `L` is read once per run of consecutive records
+    /// sharing a `live_from`, not once per record. A record at or past `L`
+    /// is kept only if some stretch of its own is still needed — checked
+    /// individually, this being the rare position that carries any at all —
+    /// and dropped otherwise.
+    ///
+    /// Called from [`settle_claim`](Self::settle_claim), [`die`](Self::die)
+    /// and a rollback reconcile. O(log n) in the size of `live_history` per
+    /// record examined, plus one registry query per distinct `live_from`
+    /// among them and one per stretch they carry.
     pub(super) fn sweep(&mut self, arena: CheckpointArena, registry: Option<&Registry>) {
         let Some(registry) = registry else { return };
-        let (next, wrapped) = self.next_sweep_bucket();
-        let Some(r) = next else {
-            self.sweep_cursor = None;
-            return;
-        };
-        if wrapped {
-            #[cfg(test)]
-            self.note(Regime::SweepCursorWrapped);
-        }
-        self.sweep_cursor = Some(r);
-        let split_at = registry.newest_before(arena, r).map_or(0, |(_, len)| len);
-        let candidates: BTreeMap<usize, Idx<H::Item>> = {
-            let Some(bucket) = self.live_from_index.get_mut(&r) else {
+        let mut memo: LiveFromBoundMemo = None;
+        for _ in 0..SWEEP_STEP {
+            let (next, wrapped) = self.next_sweep_record();
+            if wrapped {
+                #[cfg(test)]
+                self.note(Regime::SweepCursorWrapped);
+            }
+            let Some((live_from, slot, probe)) = next else {
+                self.sweep_cursor = None;
                 return;
             };
-            bucket.split_off(&split_at)
-        };
-        #[cfg(test)]
-        {
-            self.sweep_visits += u64::try_from(candidates.len()).expect("a step count fits u64");
-        }
-        if candidates.is_empty() {
+            self.sweep_cursor = Some((live_from, slot));
             #[cfg(test)]
-            self.note(Regime::SweepKeptWholeBucket);
-        }
-        for (slot, probe) in candidates {
-            let still_needed = self
+            {
+                self.sweep_visits += 1;
+            }
+            let bound = live_from_bound(&mut memo, registry, arena, live_from);
+            if needed(bound, Seq(0), slot) {
+                #[cfg(test)]
+                self.note(Regime::SweepKeptForLiveFrom);
+                continue;
+            }
+            if self
                 .prune_live_gaps(probe, registry, arena)
-                .unwrap_or(false);
-            if still_needed {
-                self.live_from_index
-                    .entry(r)
-                    .or_default()
-                    .insert(slot, probe);
+                .unwrap_or(false)
+            {
                 #[cfg(test)]
                 self.note(Regime::SweepKeptForStretch);
             } else {
@@ -229,9 +283,6 @@ impl<H: Handle> ReuseState<H> {
                 #[cfg(test)]
                 self.note(Regime::SweepDroppedEntries);
             }
-        }
-        if self.live_from_index.get(&r).is_some_and(BTreeMap::is_empty) {
-            self.live_from_index.remove(&r);
         }
     }
 }

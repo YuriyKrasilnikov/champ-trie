@@ -93,12 +93,12 @@ fn needed_shape_gap_audience_versus_short_saved_length() {
     );
 }
 
-/// The sweep visits one bucket per call along a ring that cycles through
-/// every distinct `live_from`, so a droppable bucket with a later
-/// `live_from` than one a held checkpoint still legitimately needs is not
-/// hidden behind it forever.
+/// The sweep walks a ring that cycles through every record in
+/// `(live_from, slot)` order, so a droppable record with a later
+/// `live_from` than one a held checkpoint still legitimately needs is
+/// neither hidden behind it nor dropped along with it.
 #[test]
-fn sweep_reaches_a_droppable_bucket_behind_a_kept_one() {
+fn sweep_reaches_a_droppable_record_behind_a_kept_one() {
     let registry = Registry::new();
     let _anchor = registry.register(lens(10));
 
@@ -115,22 +115,18 @@ fn sweep_reaches_a_droppable_bucket_behind_a_kept_one() {
     state.live_history_insert(droppable, Seq(10), DeadGaps::none(), usize::MAX);
     assert_eq!(state.live_history_len(), 2);
 
-    // First step visits the smaller `live_from` bucket (kept): the anchor
-    // predates it and reaches slot 0, so it survives untouched.
+    // The step examines the smaller `live_from` first (kept): the anchor
+    // predates it and reaches slot 0, so it survives untouched. The cursor
+    // then moves on to the droppable one, which the anchor does not reach.
     state.sweep(NODES, Some(&registry));
-    assert_eq!(
-        state.live_history_len(),
-        2,
-        "the anchor still needs the kept bucket"
+    assert!(
+        state.live_history.contains_key(&kept),
+        "the anchor still needs the kept record"
     );
-
-    // Second step's cursor moves past the kept bucket to the droppable one:
-    // the anchor does not reach slot 13, so it is dropped.
-    state.sweep(NODES, Some(&registry));
     assert_eq!(
         state.live_history_len(),
         1,
-        "the cursor must reach the droppable bucket despite the kept one sitting in front of it"
+        "the cursor must reach the droppable record despite the kept one sitting in front of it"
     );
 }
 

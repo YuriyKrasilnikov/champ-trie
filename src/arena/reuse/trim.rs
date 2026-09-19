@@ -8,7 +8,7 @@ use std::ops::Bound;
 use crate::CheckpointArena;
 use crate::registry::{Registry, Seq};
 
-use super::history::needed;
+use super::history::{LiveFromBoundMemo, live_from_bound, needed};
 #[cfg(test)]
 use super::regimes::Regime;
 use super::{AmongEqualDeaths, DeadBlock, Handle, ReuseState};
@@ -30,40 +30,6 @@ struct ReconcileTarget {
     next_seq: Seq,
     arena: CheckpointArena,
     stretch_bound: Option<(Seq, usize)>,
-}
-
-/// The most recent `(live_from, newest_before(arena, live_from))` pair
-/// [`ReuseState::promote_suffix`] has read from the registry, shared across
-/// both the dead and the deferred pass of one reconcile: entries sharing a
-/// `live_from` — the common case, since every reuse settled between the
-/// same two checkpoint registrations carries the same one — share this
-/// answer too, so consecutive entries with the one just read need no
-/// query of their own.
-type LiveFromBoundMemo = Option<(Seq, Option<(Seq, usize)>)>;
-
-/// The newest held checkpoint strictly before `live_from`, together with
-/// its own saved length in `arena` — the [`needed`] input for whether a
-/// revived record's `live_from` alone still puts a checkpoint old enough
-/// in its audience. `Seq(0)` names nothing: no sequence number is smaller,
-/// so no query can ever find a checkpoint that old, and `memo` is read or
-/// written only for a nonzero `live_from`.
-fn live_from_bound(
-    memo: &mut LiveFromBoundMemo,
-    registry: &Registry,
-    arena: CheckpointArena,
-    live_from: Seq,
-) -> Option<(Seq, usize)> {
-    if live_from == Seq(0) {
-        return None;
-    }
-    if let Some((cached_from, cached_bound)) = *memo
-        && cached_from == live_from
-    {
-        return cached_bound;
-    }
-    let bound = registry.newest_before(arena, live_from);
-    *memo = Some((live_from, bound));
-    bound
 }
 
 impl<H: Handle> ReuseState<H> {
