@@ -23,12 +23,13 @@
 //! cargo run --release --example memprobe -- overlap 1000000
 //! cargo run --release --example memprobe -- overlap_max 1000000
 //! cargo run --release --example memprobe -- every1000_held 1000000 32
+//! cargo run --release --example memprobe -- anchor_rolling 1000000
 //! ```
 //!
 //! A third, optional argument overrides
 //! `MemoryPolicy::dead_tracking_bytes` in mebibytes for the modes that build
-//! a map (`growth`, `every1000`, `every1000_held`, `checkpoints`); omitted,
-//! those modes keep the library's own default.
+//! a map (`growth`, `every1000`, `every1000_held`, `anchor_rolling`,
+//! `checkpoints`); omitted, those modes keep the library's own default.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
@@ -268,6 +269,31 @@ fn checkpoints(count: u64, policy: MemoryPolicy) -> Windows {
     ]
 }
 
+/// Holds the very first checkpoint for the whole run and additionally rolls
+/// a second one every 1000 inserts, releasing the previous rolling
+/// checkpoint each time it takes a new one.
+fn anchor_rolling(count: u64, policy: MemoryPolicy) -> Windows {
+    let mut map: ChampMap<u64, u64> = ChampMap::with_policy(policy);
+    let anchor = map.checkpoint();
+    let mut rolling: Option<ChampCheckpoint<u64, u64>> = None;
+    for key in keys(count) {
+        if key % 1000 == 0 {
+            rolling = Some(map.checkpoint());
+        }
+        map.insert(key, key);
+    }
+    let built = window(Some(&map.memory_report()));
+    drop(rolling);
+    let worked = window(Some(&map.memory_report()));
+    drop(anchor);
+    drop(map);
+    vec![
+        ("built", built),
+        ("worked", worked),
+        ("torn_down", window(None)),
+    ]
+}
+
 /// Builds `count` keys in bulk, overwrites every one of them in a single
 /// batch, inserts one fresh key, then drops the map. `policy` governs
 /// scratch retention throughout.
@@ -308,6 +334,7 @@ fn main() {
         "bulk" => bulk(count),
         "every1000" => every_1000(count, false, policy),
         "every1000_held" => every_1000(count, true, policy),
+        "anchor_rolling" => anchor_rolling(count, policy),
         "checkpoints" => checkpoints(count, policy),
         "overlap" => overlap(count, MemoryPolicy::default()),
         "overlap_max" => overlap(
@@ -316,7 +343,7 @@ fn main() {
         ),
         other => panic!(
             "unknown mode {other}: growth, bulk, every1000, every1000_held, \
-             checkpoints, overlap, overlap_max"
+             anchor_rolling, checkpoints, overlap, overlap_max"
         ),
     };
     let mut sections = window_json("baseline", &baseline);
