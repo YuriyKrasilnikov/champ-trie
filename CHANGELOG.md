@@ -201,6 +201,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing under the default memory policy, at any map size: the
   retention ceiling governs only plan-proportional scratch, never the
   per-arena distinctness bitmaps.
+- A destructor that panics while displaced entries are dropped leaves the
+  rest waiting in the map, and every later call destroys them one pair at
+  a time: `rollback` and `try_rollback` drain them before they release
+  scratch space, a discarded plan puts back every block it had claimed and
+  only then destroys the entries it had staged, and a whole-map rebuild
+  hands what the retired storage still owed to the storage that replaces
+  it. A panic raised while a plan is being discarded is the one the caller
+  sees; the panic it supersedes is disposed of first, where nothing is
+  unwinding. The guarantee lasts as long as the map: dropping the map
+  destroys whatever is still waiting in one pass.
 - `batch_extend` drains any entry an earlier commit's interrupted
   cleanup left in the entry buffer as its first step, before it builds
   its own batch, so a leftover value's panicking destructor can never
