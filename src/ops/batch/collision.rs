@@ -13,13 +13,19 @@ use super::{BatchMergeOutcome, MergeCtx};
 /// Merges a non-empty batch bucket into a full-hash collision node.
 ///
 /// `incoming` carries this bucket's own entries, on loan from `ctx` for this
-/// call; each old position is checked against whatever remains of it, and a
-/// match is [`Vec::swap_remove`]d in place — order among the still-unmatched
-/// candidates does not matter, since every one of them carries a distinct
-/// key. Whatever is left once every old position has been checked is exactly
-/// the bucket's own additions to this node. Every scratch buffer this merge
-/// uses comes from `ctx`, on loan for the whole operation, so a full-hash
-/// collision never allocates its own working storage.
+/// call, in the order they arrived in. Each old position is checked against
+/// the candidates that have not matched an earlier one, and a match moves to
+/// the front of `incoming`, behind the matches of the older positions and
+/// ahead of every candidate still unmatched, which keep their arrival order
+/// among themselves. Once every old position has been checked, `incoming`
+/// therefore holds the entries that overwrite an old position, in that
+/// position's order, followed by exactly the bucket's own additions to this
+/// node, in arrival order — which is where the node appends them, so the
+/// bucket reads back as a sequence of inserts would leave it.
+///
+/// Every scratch buffer this merge uses comes from `ctx`, on loan for the
+/// whole operation, so a full-hash collision never allocates its own working
+/// storage.
 pub fn merge_collision<K, V, S>(
     store: &mut S,
     idx: Idx<Node<K, V>>,
@@ -38,43 +44,47 @@ where
     let len = old_entries.len();
     let mut adhash_delta = 0_u64;
 
-    let matched = ctx.collision_changes_mut();
+    let matched = ctx.collision_matched_mut();
     debug_assert!(
         matched.is_empty(),
         "collision scratch starts each merge empty"
     );
+    let mut overwrites = 0_usize;
     for old_position in 0..len {
         let old_entry_idx = node::block_index(old_entries, old_position);
         let old_contribution = store.get_entry(old_entry_idx).contribution;
         store.tracer_mut().read_entry();
         let mut matched_at = None;
-        for (candidate_index, candidate) in incoming.iter().enumerate() {
+        for (offset, candidate) in incoming[overwrites..].iter().enumerate() {
             store.tracer_mut().compare_key();
             let old_entry = store.get_entry(old_entry_idx);
             if candidate.route_hash == old_entry.route_hash && candidate.key == old_entry.key {
-                matched_at = Some(candidate_index);
+                matched_at = Some(overwrites + offset);
                 break;
             }
         }
         let Some(candidate_index) = matched_at else {
             continue;
         };
-        let entry = incoming.swap_remove(candidate_index);
-        adhash_delta = adhash_delta.wrapping_add(entry.contribution.wrapping_sub(old_contribution));
-        matched.push((old_position, entry));
+        incoming[overwrites..=candidate_index].rotate_right(1);
+        let contribution = incoming[overwrites].contribution;
+        adhash_delta = adhash_delta.wrapping_add(contribution.wrapping_sub(old_contribution));
+        matched.push(u32::try_from(old_position).expect("collision node length fits u32"));
+        overwrites += 1;
     }
 
-    let added = incoming.len();
-    for entry in incoming.iter() {
+    let added = incoming.len() - overwrites;
+    for entry in &incoming[overwrites..] {
         adhash_delta = adhash_delta.wrapping_add(entry.contribution);
     }
 
     // A collision node only grows when the batch carries a key absent from
     // it; whenever it stays the same length, one `replace_entries` call
     // places every replaced position instead of rebuilding the whole block.
-    let (entries, changed) = if incoming.is_empty() {
-        let matched = ctx.collision_changes_mut();
-        replace_entries(store, old_entries, matched.drain(..))
+    let (entries, changed) = if added == 0 {
+        let matched = ctx.collision_matched_mut();
+        let places = matched.drain(..).map(old_position).zip(incoming.drain(..));
+        replace_entries(store, old_entries, places)
     } else {
         let _serialized_len =
             u32::try_from(len + added).expect("collision node length exceeds u32 capacity");
@@ -84,13 +94,19 @@ where
             rebuilt.is_empty(),
             "collision scratch starts each merge empty"
         );
-        let mut matched = matched.drain(..).peekable();
-        for old_position in 0..len {
-            let entry = match matched.next_if(|&(pos, _)| pos == old_position) {
-                Some((_, entry)) => entry,
-                None => clone_entry(store, node::block_index(old_entries, old_position)),
-            };
-            rebuilt.push(entry);
+        {
+            let mut places = matched
+                .drain(..)
+                .map(old_position)
+                .zip(incoming.drain(..overwrites))
+                .peekable();
+            for position in 0..len {
+                let entry = match places.next_if(|&(matched, _)| matched == position) {
+                    Some((_, entry)) => entry,
+                    None => clone_entry(store, node::block_index(old_entries, position)),
+                };
+                rebuilt.push(entry);
+            }
         }
         rebuilt.append(incoming);
         (store.alloc_entries(rebuilt.drain(..)), true)
@@ -118,4 +134,9 @@ where
         added,
         adhash_delta,
     }
+}
+
+/// Widens a recorded old position back to an offset in the node's block.
+fn old_position(position: u32) -> usize {
+    usize::try_from(position).expect("a u32 collision position fits usize")
 }

@@ -12,7 +12,7 @@ use super::PendingInlineEntry;
 
 /// A collision-node merge's two scratch buffers, borrowed independently so
 /// one can be drained while the other is pushed into.
-type CollisionScratch<'a, K, V> = (&'a mut Vec<(usize, Entry<K, V>)>, &'a mut Vec<Entry<K, V>>);
+type CollisionScratch<'a, K, V> = (&'a mut Vec<u32>, &'a mut Vec<Entry<K, V>>);
 
 /// Fragment scratch for one trie depth, reused by every node visited at that
 /// depth: a depth-first merge rebuilds at most one node per depth at a time,
@@ -42,17 +42,17 @@ pub struct MergeScratch<K, V> {
     /// serves every collision node the whole operation touches. Empty
     /// between merges; absent until the first collision merge ever needs
     /// one.
-    collision_changes: Vec<(usize, Entry<K, V>)>,
+    collision_matched: Vec<u32>,
     /// A collision-node merge's full replacement block, built survivor by
     /// survivor and then handed to
     /// [`ChampStore::alloc_entries`](crate::store::ChampStore::alloc_entries)
     /// by the drain, the same lifetime and pooling rule as
-    /// `collision_changes`.
+    /// `collision_matched`.
     collision_rebuilt: Vec<Entry<K, V>>,
     /// A collision-node merge's own share of the batch, taken from the
-    /// store's entry buffer once and consumed by `swap_remove` as each old
+    /// store's entry buffer once and partitioned in place as each old
     /// position is matched: the same one-collision-merge-at-a-time
-    /// reasoning as `collision_changes` covers it. Empty between merges.
+    /// reasoning as `collision_matched` covers it. Empty between merges.
     collision_incoming: Vec<Entry<K, V>>,
     /// An inner node's rebuilt inline-entry block when its data map grows
     /// (a batch key lands on a previously unoccupied fragment or splits an
@@ -92,7 +92,7 @@ impl<K, V> MergeScratch<K, V> {
                     child_changes: Vec::with_capacity(32),
                 })
                 .collect(),
-            collision_changes: Vec::new(),
+            collision_matched: Vec::new(),
             collision_rebuilt: Vec::new(),
             collision_incoming: Vec::new(),
             growth_rebuild: Vec::new(),
@@ -107,14 +107,14 @@ impl<K, V> MergeScratch<K, V> {
 
     /// Returns the collision-merge matched-position buffer, on its own so a
     /// caller that only needs it does not also borrow `collision_rebuilt`.
-    const fn collision_changes_mut(&mut self) -> &mut Vec<(usize, Entry<K, V>)> {
-        &mut self.collision_changes
+    const fn collision_matched_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.collision_matched
     }
 
     /// Returns both collision-merge buffers as independent borrows, so a
     /// caller can drain one while pushing into the other.
     const fn collision_scratch_mut(&mut self) -> CollisionScratch<'_, K, V> {
-        (&mut self.collision_changes, &mut self.collision_rebuilt)
+        (&mut self.collision_matched, &mut self.collision_rebuilt)
     }
 
     /// Returns the collision-merge incoming-batch buffer.
@@ -146,7 +146,7 @@ impl<K, V> MergeScratch<K, V> {
             })
             .sum::<usize>()
             + self.levels.capacity() * mem::size_of::<LevelScratch<K, V>>()
-            + self.collision_changes.capacity() * mem::size_of::<(usize, Entry<K, V>)>()
+            + self.collision_matched.capacity() * mem::size_of::<u32>()
             + self.collision_rebuilt.capacity() * mem::size_of::<Entry<K, V>>()
             + self.collision_incoming.capacity() * mem::size_of::<Entry<K, V>>()
             + self.growth_rebuild.capacity() * mem::size_of::<Entry<K, V>>()
@@ -242,8 +242,8 @@ impl<K, V> MergeCtx<K, V> {
     }
 
     /// Returns the collision-merge matched-position buffer.
-    pub(super) const fn collision_changes_mut(&mut self) -> &mut Vec<(usize, Entry<K, V>)> {
-        self.scratch.collision_changes_mut()
+    pub(super) const fn collision_matched_mut(&mut self) -> &mut Vec<u32> {
+        self.scratch.collision_matched_mut()
     }
 
     /// Returns both collision-merge buffers as independent borrows.
@@ -297,7 +297,7 @@ mod tests {
                         * mem::size_of::<(usize, Idx<Node<u32, u32>>)>()
             })
             .sum::<usize>()
-            + scratch.collision_changes.capacity() * mem::size_of::<(usize, Entry<u32, u32>)>()
+            + scratch.collision_matched.capacity() * mem::size_of::<u32>()
             + scratch.collision_rebuilt.capacity() * mem::size_of::<Entry<u32, u32>>()
             + scratch.collision_incoming.capacity() * mem::size_of::<Entry<u32, u32>>()
             + scratch.growth_rebuild.capacity() * mem::size_of::<Entry<u32, u32>>()

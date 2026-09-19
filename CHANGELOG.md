@@ -185,7 +185,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warm across calls instead of a new one every time; the copy-on-write
   arm of a same-length entry or child block replacement stages into
   those same two buffers, and a batch merge's list of actually changed
-  child pointers, a full-hash collision merge's matched entries and
+  child pointers, a full-hash collision merge's matched positions and
   rebuilt block, an inner node's rebuilt inline-entry block, and the
   entries a batch bucket contributes to a freshly built subtree each get
   their own pool on `MergeScratch` instead of a fresh `Vec` per node.
