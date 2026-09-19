@@ -38,6 +38,13 @@ impl Ledger {
         self.values_during_unwind.load(Ordering::SeqCst)
     }
 
+    fn markers(&self) -> (usize, usize) {
+        (
+            self.markers_dropped.load(Ordering::SeqCst),
+            self.markers_during_unwind.load(Ordering::SeqCst),
+        )
+    }
+
     /// Values made and values destroyed so far, which must agree once
     /// nothing holds a value any more.
     fn values(&self) -> (usize, usize) {
@@ -203,6 +210,62 @@ fn a_discarded_plan_destroys_its_staged_entries_one_at_a_time() {
         ledger.values_during_unwind(),
         0,
         "a staged entry was destroyed while another entry's destructor panicked"
+    );
+
+    drop(staged.checkpoint);
+    drop(map);
+    let (made, dropped) = ledger.values();
+    assert_eq!(made, dropped, "every value must be destroyed exactly once");
+}
+
+/// A plan whose own discarding panics leaves two panics in hand: the one
+/// that interrupted the plan and the one its cleanup raised. Only one can
+/// continue, and destroying the other while it does would run that
+/// payload's destructor during an unwind.
+#[test]
+fn a_superseded_panic_payload_is_destroyed_outside_the_unwind() {
+    let staged = stage_a_copying_write();
+    let mut map = staged.map;
+    let ledger = staged.ledger;
+
+    // This value is staged for the copied block and armed to panic when the
+    // discarded plan destroys it, so discarding panics in its turn and the
+    // payload of the clone panic above is superseded.
+    let first_value = Tracked::new(&ledger);
+    let armed_drop = first_value.arm_drop();
+    armed_drop.store(true, Ordering::SeqCst);
+
+    let interrupted = catch_unwind(AssertUnwindSafe(|| {
+        map.batch_extend([
+            (staged.first, first_value),
+            (staged.second, Tracked::new(&ledger)),
+        ]);
+    }));
+    assert!(interrupted.is_err());
+    armed_drop.store(false, Ordering::SeqCst);
+
+    let (dropped, during_unwind) = ledger.markers();
+    assert_eq!(
+        during_unwind, 0,
+        "the superseded payload was destroyed while the cleanup's own panic unwound"
+    );
+    assert_eq!(dropped, 1, "the superseded payload must be destroyed once");
+
+    let report = map.memory_report();
+    assert_eq!(
+        report.live.nodes + report.reusable.nodes,
+        report.allocated.nodes,
+        "nodes: live plus reusable must equal allocated"
+    );
+    assert_eq!(
+        report.live.entries + report.reusable.entries,
+        report.allocated.entries,
+        "entries: live plus reusable must equal allocated"
+    );
+    assert_eq!(
+        report.live.children + report.reusable.children,
+        report.allocated.children,
+        "children: live plus reusable must equal allocated"
     );
 
     drop(staged.checkpoint);

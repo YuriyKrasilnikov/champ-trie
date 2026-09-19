@@ -1,6 +1,7 @@
 //! Storage abstraction for CHAMP trie operations.
 
 use safe_bump::{Block, Checkpoint, Idx};
+use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::node::{Entry, Node};
@@ -248,6 +249,16 @@ pub trait ChampStore<K, V> {
 /// only into the pre-operation prefix, but cleanup may retain an unreachable
 /// suffix; that is the same explicitly documented boundary as public
 /// checkpoint rollback.
+///
+/// Exactly one panic continues: the cleanup's own, when discarding the plan
+/// raises one, otherwise the one that interrupted the operation. The other
+/// carries a payload of its own, whose destructor is user code like any
+/// other, so it is destroyed here — before anything resumes, never while
+/// another panic unwinds, since a destructor panicking during an unwind
+/// aborts the process. A payload whose own destructor panics even then has
+/// what is left of it forgotten rather than destroyed a second time: the
+/// memory it holds is lost, which is the one outcome left that a caller can
+/// still observe from.
 pub fn rollback_allocations_on_unwind<K, V, S, R>(
     store: &mut S,
     operation: impl FnOnce(&mut S) -> R,
@@ -259,12 +270,58 @@ where
     match catch_unwind(AssertUnwindSafe(|| operation(store))) {
         Ok(result) => result,
         Err(payload) => {
-            let discard = catch_unwind(AssertUnwindSafe(|| store.discard_plan()));
-            store.rollback(checkpoint);
-            match discard {
-                Ok(()) => resume_unwind(payload),
-                Err(discard_payload) => resume_unwind(discard_payload),
+            let mut pending = Pending::new(payload);
+            if let Err(discard_payload) = catch_unwind(AssertUnwindSafe(|| store.discard_plan())) {
+                pending.supersede(discard_payload);
             }
+            // A panic from here on finds `pending` holding the only payload
+            // left, which its own drop keeps rather than destroys.
+            store.rollback(checkpoint);
+            resume_unwind(pending.into_payload())
         }
+    }
+}
+
+/// The panic payload waiting to be resumed while cleanup that can panic
+/// itself is still running.
+struct Pending(Option<Box<dyn Any + Send>>);
+
+impl Pending {
+    const fn new(payload: Box<dyn Any + Send>) -> Self {
+        Self(Some(payload))
+    }
+
+    /// Takes `payload` as the one that will resume, and destroys the one it
+    /// replaces here and now, where nothing is unwinding yet.
+    fn supersede(&mut self, payload: Box<dyn Any + Send>) {
+        dispose(self.0.replace(payload));
+    }
+
+    /// Hands over the payload to resume with, leaving nothing behind to
+    /// destroy.
+    fn into_payload(mut self) -> Box<dyn Any + Send> {
+        self.0.take().expect("a pending payload is taken once")
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        dispose(self.0.take());
+    }
+}
+
+/// Destroys a panic payload, unless doing so would run its destructor while
+/// another panic is already unwinding, in which case it is kept instead: a
+/// destructor that panics during an unwind aborts. A destructor that panics
+/// with nothing else unwinding leaves whatever it was carrying to be
+/// forgotten, for the same reason.
+fn dispose(payload: Option<Box<dyn Any + Send>>) {
+    let Some(payload) = payload else { return };
+    if std::thread::panicking() {
+        std::mem::forget(payload);
+        return;
+    }
+    if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(second);
     }
 }
