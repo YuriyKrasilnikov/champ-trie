@@ -125,7 +125,12 @@ jobs:
           {
             echo "repository=${GITHUB_REPOSITORY}"
             echo "commit=${GITHUB_SHA}"
-            echo "safe_bump_ref=v0.3.0"
+            python3 benchmarks/lockfile_passport.py Cargo.lock \
+              --prefix crate --package safe-bump
+            python3 benchmarks/lockfile_passport.py \
+              benchmarks/release-comparison/Cargo.lock \
+              --prefix release_comparison \
+              --package safe-bump --package champ-trie
             echo "runner_name=${RUNNER_NAME}"
             echo "runner_os=${RUNNER_OS}"
             echo "runner_arch=${RUNNER_ARCH}"
