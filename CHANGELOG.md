@@ -116,9 +116,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `dead_tracking_bytes: ArenaCounts`, included in `capacity_bytes`. A
   build of 1 000 000 single inserts holding every one of 1000 checkpoints
   to the end allocates 738 to 739 MiB in its arenas whatever the ceiling
-  and peaks at 854 to 859 MiB resident under the eight-mebibyte default,
+  and peaks at 854 to 869 MiB resident under the eight-mebibyte default,
   991 to 1049 MiB at thirty-two mebibytes, 1094 to 1146 MiB at sixty-four
-  and 1156 to 1165 MiB with the cap disabled (two runs each, the arenas'
+  and 1138 to 1165 MiB with the cap disabled (three runs each, the arenas'
   bytes identical between them; only the nodes arena's bookkeeping reaches
   sixty-four mebibytes on this build): with every checkpoint held, nothing
   the bookkeeping tracks can be reused yet, so on this build the ceiling
@@ -127,7 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   either way, since a live-history record is discarded as soon as no held
   checkpoint could still need it, well before any cap is reached. A build
   that also holds one checkpoint from its first 100 000 inserts on peaks
-  at 99 MiB and allocates 76 MiB for 56 MiB live: a record about a
+  at 96 to 99 MiB and allocates 76 MiB for 56 MiB live: a record about a
   position is kept only for held checkpoints whose saved length reaches
   that position, so a long-held checkpoint costs what it protects and
   nothing for what is reused above it. Measured on one host with

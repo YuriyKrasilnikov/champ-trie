@@ -352,15 +352,15 @@ maps always hash equally.
   again. A checkpoint taken and released every 1000 inserts raises the
   peak to 76 MiB, since each release lets the blocks it alone protected be
   reused again; holding one more checkpoint from the first 100 000 inserts
-  to the end raises it to 99 MiB, the arenas allocating 76 MiB for 56 MiB
-  live: a long-held checkpoint costs what it protects and nothing for what
-  is reused above it. Holding every one of those 1000 checkpoints to the
-  end instead forces every node touched after each to stay copied and
-  never reused: the arenas allocate 739 MiB, and the process peaks at 854
-  to 859 MiB under the default `MemoryPolicy::dead_tracking_bytes` ceiling
-  on that bookkeeping, or 1156 to 1165 MiB with the ceiling disabled (two
-  runs each: this profile's resident peak moves by tens of MiB between
-  runs whose arenas allocate the same bytes).
+  to the end raises it to 96 to 99 MiB, the arenas allocating 76 MiB for
+  56 MiB live: a long-held checkpoint costs what it protects and nothing
+  for what is reused above it. Holding every one of those 1000 checkpoints
+  to the end instead forces every node touched after each to stay copied
+  and never reused: the arenas allocate 739 MiB, and the process peaks at
+  854 to 869 MiB under the default `MemoryPolicy::dead_tracking_bytes`
+  ceiling on that bookkeeping, or 1138 to 1165 MiB with the ceiling
+  disabled (three runs each: this profile's resident peak moves by tens of
+  MiB between runs whose arenas allocate the same bytes).
   The arenas' reserved capacity is larger than their resident pages: the
   allocator holds 110 MiB for the million-insert map, of which 63 MiB are
   allocated slots. Build in bulk with `build_from_iter` or `batch_extend`;
