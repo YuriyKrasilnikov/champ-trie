@@ -101,11 +101,7 @@ impl<H: Handle> ReuseState<H> {
             return;
         }
         let (first, last, death_seq) = window;
-        let position = self
-            .dead
-            .iter()
-            .position(|d| d.death_seq >= death_seq)
-            .unwrap_or(self.dead.len());
+        let position = self.dead.partition_point(|d| d.death_seq < death_seq);
         self.dead.insert(
             position,
             DeadBlock {
