@@ -72,11 +72,15 @@ mod history_tests;
 #[cfg(test)]
 mod introspect;
 #[cfg(test)]
+pub(in crate::arena) mod regimes;
+#[cfg(test)]
 mod tests;
 mod trim;
 
 use gaps::{DeadGaps, dead_gaps_bytes, live_entry_bytes};
 use history::LiveEntry;
+#[cfg(test)]
+use regimes::{REGIME_COUNT, Regime};
 
 /// A capability naming one already-allocated slot ([`Idx`]) or a contiguous
 /// run of them (a [`Block`]).
@@ -268,6 +272,12 @@ pub(super) struct ReuseState<H: Handle> {
     /// case an otherwise-exact model must allow to undercount.
     #[cfg(test)]
     budget_evictions: u64,
+    /// Visits to each named [`Regime`] this state's own branches can enter,
+    /// summed over every call since construction: the oracle a test checks
+    /// a randomized schedule actually reaches every one of them, not just
+    /// some.
+    #[cfg(test)]
+    regime_counts: [u64; REGIME_COUNT],
 }
 
 /// Candidates [`try_reuse`](ReuseState::try_reuse) inspects at the head of
@@ -305,6 +315,8 @@ impl<H: Handle> ReuseState<H> {
             sweep_visits: 0,
             #[cfg(test)]
             budget_evictions: 0,
+            #[cfg(test)]
+            regime_counts: [0; REGIME_COUNT],
         }
     }
 
@@ -344,6 +356,7 @@ impl<H: Handle> ReuseState<H> {
             #[cfg(test)]
             {
                 self.budget_evictions += 1;
+                self.note(Regime::RefusedDeadGaps);
             }
             return;
         }
@@ -376,11 +389,20 @@ impl<H: Handle> ReuseState<H> {
         registry: Option<&Registry>,
         budget: usize,
     ) {
+        #[cfg(test)]
+        let had_record = self.live_history.contains_key(&handle.probe());
         let (live_from, gaps) = self
             .live_history_remove(handle.probe())
             .map_or((Seq(0), DeadGaps::none()), |(_, live_from, gaps)| {
                 (live_from, gaps)
             });
+        #[cfg(test)]
+        match (window, had_record) {
+            (None, false) => self.note(Regime::DiesFreeNoRecord),
+            (None, true) => self.note(Regime::DiesFreeWithRecord),
+            (Some(_), false) => self.note(Regime::DiesProtectedNoRecord),
+            (Some(_), true) => self.note(Regime::DiesProtectedWithRecord),
+        }
         match window {
             None => self.push_free(handle, budget),
             Some(window) => self.push_dead(handle, window, live_from, gaps, budget),

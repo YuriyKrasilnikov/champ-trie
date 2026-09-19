@@ -9,6 +9,8 @@ use crate::CheckpointArena;
 use crate::registry::{Registry, Seq};
 
 use super::history::needed;
+#[cfg(test)]
+use super::regimes::Regime;
 use super::{DeadBlock, Handle, ReuseState};
 
 /// What one rollback reconcile needs everywhere below, gathered once so no
@@ -182,23 +184,42 @@ impl<H: Handle> ReuseState<H> {
                 // apply; nothing to re-file.
                 self.tracked_bytes -= size_of::<DeadBlock<H>>();
                 self.take_dead_gaps(probe);
+                #[cfg(test)]
+                self.note(Regime::SuffixEntryTruncatedAway);
                 continue;
             }
             let mut gaps = self.take_dead_gaps(probe);
             gaps.prune(registry, target.arena, probe.slot());
             if entry.live_from <= target.target_seq && !gaps.contains(target.target_seq) {
                 self.tracked_bytes -= size_of::<DeadBlock<H>>();
-                if needed(target.stretch_bound, entry.death_seq, probe.slot()) {
+                let had_stretch_bound = needed(target.stretch_bound, entry.death_seq, probe.slot());
+                if had_stretch_bound {
                     gaps.push((entry.death_seq, target.next_seq));
                 }
+                let has_stretch = !gaps.is_empty();
                 let record_needed = registry.is_none_or(|r| {
                     let bound = live_from_bound(memo, r, target.arena, entry.live_from);
-                    needed(bound, Seq(0), probe.slot()) || !gaps.is_empty()
+                    needed(bound, Seq(0), probe.slot()) || has_stretch
                 });
                 if record_needed {
                     self.live_history_insert(entry.handle, entry.live_from, gaps, budget);
+                    #[cfg(test)]
+                    self.note(if has_stretch {
+                        Regime::RevivedWithRecordAndStretch
+                    } else {
+                        Regime::RevivedWithRecordNoStretch
+                    });
+                } else {
+                    #[cfg(test)]
+                    self.note(Regime::RevivedWithoutRecord);
                 }
             } else {
+                #[cfg(test)]
+                self.note(if entry.live_from > target.target_seq {
+                    Regime::KeptBornAfterTarget
+                } else {
+                    Regime::KeptTargetInsideStretch
+                });
                 if !gaps.is_empty() {
                     self.set_dead_gaps(probe, gaps, budget);
                 }
@@ -225,6 +246,7 @@ impl<H: Handle> ReuseState<H> {
     /// position carrying a stretch at all — a held checkpoint registered
     /// between a death and the revival that closed it — so this walk stays
     /// small however large `live_history` itself grows.
+    #[cfg_attr(not(test), allow(unused_variables))]
     fn demote_stale_live(
         &mut self,
         target: &ReconcileTarget,
@@ -232,12 +254,15 @@ impl<H: Handle> ReuseState<H> {
         budget: usize,
     ) {
         let Some(registry) = registry else { return };
-        let mut stale = Vec::new();
+        // `true` marks a probe staled because the rollback target falls
+        // inside one of its own stretches, rather than because its
+        // `live_from` is later than the target.
+        let mut stale: Vec<(_, bool)> = Vec::new();
         for (_, group) in self
             .live_from_index
             .range((Bound::Excluded(target.target_seq), Bound::Unbounded))
         {
-            stale.extend(group.values().copied());
+            stale.extend(group.values().copied().map(|probe| (probe, false)));
         }
         let gapped: Vec<_> = self.gapped.iter().copied().collect();
         #[cfg(test)]
@@ -254,20 +279,30 @@ impl<H: Handle> ReuseState<H> {
                 && entry.live_from <= target.target_seq
                 && entry.gaps.contains(target.target_seq)
             {
-                stale.push(probe);
+                stale.push((probe, true));
             }
         }
-        for probe in stale {
+        for (probe, from_stretch) in stale {
             let Some((handle, live_from, gaps)) = self.live_history_remove(probe) else {
                 continue;
             };
             if probe.slot() >= target.truncated_len {
                 // Gone with the truncation this same rollback is about to
                 // apply.
+                #[cfg(test)]
+                self.note(Regime::LiveEntryTruncatedAway);
                 continue;
             }
             match registry.protection_at_or_after(target.arena, probe.slot(), live_from) {
-                None => self.push_free(handle, budget),
+                None => {
+                    self.push_free(handle, budget);
+                    #[cfg(test)]
+                    self.note(if from_stretch {
+                        Regime::DemotedByStretch
+                    } else {
+                        Regime::DemotedToFreeByLiveFrom
+                    });
+                }
                 Some((first, last, _)) => {
                     debug_assert!(
                         first >= live_from,
@@ -280,6 +315,12 @@ impl<H: Handle> ReuseState<H> {
                         gaps,
                         budget,
                     );
+                    #[cfg(test)]
+                    self.note(if from_stretch {
+                        Regime::DemotedByStretch
+                    } else {
+                        Regime::DemotedToDeadByLiveFrom
+                    });
                 }
             }
         }
@@ -300,6 +341,10 @@ impl<H: Handle> ReuseState<H> {
     /// can claim it, while a free entry is reusable immediately, so the
     /// free list is trimmed last.
     pub(in crate::arena) fn trim_to_budget(&mut self, budget: usize) {
+        if self.tracking_bytes() > budget {
+            #[cfg(test)]
+            self.note(Regime::TrimmedOnLoweredCeiling);
+        }
         while self.tracking_bytes() > budget
             && let Some(&probe) = self.live_history.keys().next_back()
         {

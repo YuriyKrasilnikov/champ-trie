@@ -92,7 +92,14 @@ fn assert_strict_identity(map: &ChampMap<u64, u64>, seed: u64, step: usize) {
 /// Runs one randomized history of `steps` steps over `keys` distinct keys,
 /// holding at most `max_held` checkpoints at once. Panics on the first
 /// disagreement with the model or the first strict-identity violation.
-fn run(seed: u64, steps: usize, keys: u64, max_held: usize) {
+/// Returns the run's own regime visit counts, read from the map just before
+/// it drops.
+pub fn run(
+    seed: u64,
+    steps: usize,
+    keys: u64,
+    max_held: usize,
+) -> [u64; crate::arena::REGIME_COUNT] {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut map: ChampMap<u64, u64> = ChampMap::new();
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
@@ -175,6 +182,7 @@ fn run(seed: u64, steps: usize, keys: u64, max_held: usize) {
             );
         }
     }
+    map.regime_counts()
 }
 
 /// 600 seeds of randomized tree-shaped history, each over a one-to-four-key

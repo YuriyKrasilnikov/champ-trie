@@ -98,13 +98,23 @@ fn check_invariants(map: &ChampMap<u64, PanicValue>, seed: u64, step: u64) {
 }
 
 /// Runs one randomized history, returning the number of batch-extend
-/// clones this run actually caught a panic from.
-fn run(seed: u64, steps: u64) -> u64 {
+/// clones this run actually caught a panic from, the run's own reuse
+/// regime visit counts, read from the map just before it drops, and its
+/// own driver-level regime visit counts.
+pub fn run(
+    seed: u64,
+    steps: u64,
+) -> (
+    u64,
+    [u64; crate::arena::REGIME_COUNT],
+    [u64; super::driver_regimes::DRIVER_REGIME_COUNT],
+) {
     let mut rng = Rng(seed | 1);
     let mut map: ChampMap<u64, PanicValue> = ChampMap::new();
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
     let mut held: Vec<crate::ChampCheckpoint<u64, PanicValue>> = Vec::new();
     let mut panics_caught = 0_u64;
+    let mut driver_regimes = super::driver_regimes::DriverRegimeCounts::default();
 
     for step in 0..steps {
         match rng.below(100) {
@@ -165,6 +175,7 @@ fn run(seed: u64, steps: u64) -> u64 {
                     }
                 } else {
                     panics_caught += 1;
+                    driver_regimes.note(super::driver_regimes::DriverRegime::PlanDiscardedByPanic);
                     assert_eq!(
                         contents(&map),
                         before,
@@ -176,7 +187,7 @@ fn run(seed: u64, steps: u64) -> u64 {
         }
         check_invariants(&map, seed, step);
     }
-    panics_caught
+    (panics_caught, map.regime_counts(), driver_regimes.counts())
 }
 
 #[test]
@@ -186,7 +197,7 @@ fn a_panicking_batch_clone_leaves_the_reuse_invariants_intact() {
 
     let mut total_panics = 0_u64;
     for seed in 1..=SEEDS {
-        total_panics += run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), STEPS);
+        total_panics += run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), STEPS).0;
     }
     println!(
         "composite_claim_panic: {} steps over {SEEDS} seeds, {total_panics} \

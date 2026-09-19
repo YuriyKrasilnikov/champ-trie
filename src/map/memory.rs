@@ -192,4 +192,10 @@ impl<K, V> ChampMap<K, V> {
     pub(crate) fn distinctness_bitmap_words(&self) -> [(usize, usize); 3] {
         self.store.distinctness_bitmap_words()
     }
+
+    /// Regime visit counts summed over the three arenas, index by index.
+    #[cfg(test)]
+    pub(crate) fn regime_counts(&self) -> [u64; crate::arena::REGIME_COUNT] {
+        self.store.regime_counts()
+    }
 }

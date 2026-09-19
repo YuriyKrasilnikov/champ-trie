@@ -31,6 +31,8 @@ use safe_bump::Idx;
 use crate::CheckpointArena;
 use crate::registry::{Registry, Seq};
 
+#[cfg(test)]
+use super::regimes::Regime;
 use super::{DeadGaps, Handle, ReuseState, live_entry_bytes};
 
 /// Whether some checkpoint reflected by `bound` — the newest held,
@@ -71,6 +73,7 @@ impl<H: Handle> ReuseState<H> {
             #[cfg(test)]
             {
                 self.budget_evictions += 1;
+                self.note(Regime::RefusedLiveHistory);
             }
             return;
         }
@@ -148,14 +151,25 @@ impl<H: Handle> ReuseState<H> {
     /// smallest one overall — a ring that revisits every bucket in turn
     /// however long any one of them stays legitimately kept, so a bucket an
     /// old checkpoint still needs can never hide a droppable one behind it.
-    fn next_sweep_bucket(&self) -> Option<Seq> {
+    /// The second field is whether reaching it wrapped the cursor back to
+    /// the smallest bucket rather than continuing past the one last
+    /// visited.
+    fn next_sweep_bucket(&self) -> (Option<Seq>, bool) {
         let after_cursor = self.sweep_cursor.and_then(|cursor| {
             self.live_from_index
                 .range((Bound::Excluded(cursor), Bound::Unbounded))
                 .next()
                 .map(|(&seq, _)| seq)
         });
-        after_cursor.or_else(|| self.live_from_index.keys().next().copied())
+        after_cursor.map_or_else(
+            || {
+                (
+                    self.live_from_index.keys().next().copied(),
+                    self.sweep_cursor.is_some(),
+                )
+            },
+            |seq| (Some(seq), false),
+        )
     }
 
     /// Visits one `live_from` bucket, advancing the cursor
@@ -174,10 +188,15 @@ impl<H: Handle> ReuseState<H> {
     /// among whatever this call actually finds at or past `L`.
     pub(super) fn sweep(&mut self, arena: CheckpointArena, registry: Option<&Registry>) {
         let Some(registry) = registry else { return };
-        let Some(r) = self.next_sweep_bucket() else {
+        let (next, wrapped) = self.next_sweep_bucket();
+        let Some(r) = next else {
             self.sweep_cursor = None;
             return;
         };
+        if wrapped {
+            #[cfg(test)]
+            self.note(Regime::SweepCursorWrapped);
+        }
         self.sweep_cursor = Some(r);
         let split_at = registry.newest_before(arena, r).map_or(0, |(_, len)| len);
         let candidates: BTreeMap<usize, Idx<H::Item>> = {
@@ -190,6 +209,10 @@ impl<H: Handle> ReuseState<H> {
         {
             self.sweep_visits += u64::try_from(candidates.len()).expect("a step count fits u64");
         }
+        if candidates.is_empty() {
+            #[cfg(test)]
+            self.note(Regime::SweepKeptWholeBucket);
+        }
         for (slot, probe) in candidates {
             let still_needed = self
                 .prune_live_gaps(probe, registry, arena)
@@ -199,8 +222,12 @@ impl<H: Handle> ReuseState<H> {
                     .entry(r)
                     .or_default()
                     .insert(slot, probe);
+                #[cfg(test)]
+                self.note(Regime::SweepKeptForStretch);
             } else {
                 self.live_history_remove(probe);
+                #[cfg(test)]
+                self.note(Regime::SweepDroppedEntries);
             }
         }
         if self.live_from_index.get(&r).is_some_and(BTreeMap::is_empty) {

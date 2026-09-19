@@ -12,6 +12,8 @@ use crate::arena::EMPTY_BUCKET_RETENTION;
 use crate::registry::{Registry, Seq};
 
 use super::history::needed;
+#[cfg(test)]
+use super::regimes::Regime;
 use super::{Claim, DEAD_INSPECTION_BUDGET, DeadBlock, DeadGaps, DeathWindow, Handle, ReuseState};
 
 impl<H: Handle> ReuseState<H> {
@@ -25,6 +27,7 @@ impl<H: Handle> ReuseState<H> {
             #[cfg(test)]
             {
                 self.budget_evictions += 1;
+                self.note(Regime::RefusedPushFree);
             }
             return;
         }
@@ -55,6 +58,7 @@ impl<H: Handle> ReuseState<H> {
             #[cfg(test)]
             {
                 self.budget_evictions += 1;
+                self.note(Regime::RefusedPushDead);
             }
             return;
         }
@@ -97,6 +101,7 @@ impl<H: Handle> ReuseState<H> {
             #[cfg(test)]
             {
                 self.budget_evictions += 1;
+                self.note(Regime::RefusedPushDeadOrdered);
             }
             return;
         }
@@ -163,7 +168,17 @@ impl<H: Handle> ReuseState<H> {
                         handle,
                         window: None,
                     });
+                    // A method call here would need the whole of `self`
+                    // while `bucket` still borrows `self.free`.
+                    #[cfg(test)]
+                    {
+                        self.regime_counts[Regime::ClaimFromFreeList.index()] += 1;
+                    }
                     break;
+                }
+                #[cfg(test)]
+                {
+                    self.regime_counts[Regime::StaleHandleDiscarded.index()] += 1;
                 }
             }
             if bucket_was_nonempty && bucket.is_empty() {
@@ -187,12 +202,16 @@ impl<H: Handle> ReuseState<H> {
             if !arena.is_valid(candidate.handle.probe()) {
                 // A rollback truncated this slot away; it is gone for good.
                 self.take_dead_gaps(candidate.handle.probe());
+                #[cfg(test)]
+                self.note(Regime::StaleHandleDiscarded);
                 continue;
             }
             let held = registry.is_some_and(|r| r.held_in(candidate.first, candidate.last));
             if held {
                 self.deferred.push_back(candidate);
                 self.tracked_bytes += size_of::<DeadBlock<H>>();
+                #[cfg(test)]
+                self.note(Regime::CandidateDeferredStillProtected);
                 continue;
             }
             if found.is_none() && candidate.handle.width() == width {
@@ -202,6 +221,8 @@ impl<H: Handle> ReuseState<H> {
                     handle: candidate.handle,
                     window: Some((window, candidate.live_from, gaps)),
                 });
+                #[cfg(test)]
+                self.note(Regime::ClaimFromDeadDeque);
             } else {
                 self.take_dead_gaps(candidate.handle.probe());
                 self.push_free(candidate.handle, budget);
@@ -210,6 +231,8 @@ impl<H: Handle> ReuseState<H> {
         if self.dead.is_empty() {
             std::mem::swap(&mut self.dead, &mut self.deferred);
             self.deferred = VecDeque::new();
+            #[cfg(test)]
+            self.note(Regime::DequesSwapped);
         }
         found
     }
@@ -235,11 +258,20 @@ impl<H: Handle> ReuseState<H> {
         registry: Option<&Registry>,
         budget: usize,
     ) {
-        let Some(registry) = registry else { return };
+        let Some(registry) = registry else {
+            #[cfg(test)]
+            self.note(Regime::SettleNoCheckpointHeld);
+            return;
+        };
         let (next_seq, newest_held) = registry.next_seq_and_newest_held(arena);
         let position = claim.handle.probe().slot();
         if needed(newest_held, Seq(0), position) {
             self.live_history_insert(claim.handle, next_seq, DeadGaps::none(), budget);
+            #[cfg(test)]
+            self.note(Regime::SettleRecorded);
+        } else {
+            #[cfg(test)]
+            self.note(Regime::SettleSkippedNoAudience);
         }
         self.sweep(arena, Some(registry));
     }
@@ -254,9 +286,15 @@ impl<H: Handle> ReuseState<H> {
     /// done to other candidates, which this does not touch.
     pub(in crate::arena) fn restore_claim(&mut self, claim: Claim<H>, budget: usize) {
         match claim.window {
-            None => self.push_free(claim.handle, budget),
+            None => {
+                self.push_free(claim.handle, budget);
+                #[cfg(test)]
+                self.note(Regime::RestoreToFreeList);
+            }
             Some((window, live_from, gaps)) => {
                 self.push_dead_ordered(claim.handle, window, live_from, gaps, budget);
+                #[cfg(test)]
+                self.note(Regime::RestoreToDeadDeque);
             }
         }
     }

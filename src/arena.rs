@@ -222,6 +222,8 @@ pub use applied::CommandKind;
 mod audit;
 #[cfg(test)]
 mod positions;
+#[cfg(test)]
+pub use reuse::regimes::{ALL_REGIMES, REGIME_COUNT};
 
 /// State of the write window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

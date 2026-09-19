@@ -102,6 +102,16 @@ impl<K, V> ChampArena<K, V> {
         )
     }
 
+    /// Regime visit counts summed over the three arenas: each arena's own
+    /// count for a named branch of the reuse bookkeeping, added together
+    /// index by index.
+    pub(crate) fn regime_counts(&self) -> [u64; super::REGIME_COUNT] {
+        let n = self.reuse_nodes.regime_counts();
+        let e = self.reuse_entries.regime_counts();
+        let c = self.reuse_children.regime_counts();
+        std::array::from_fn(|i| n[i] + e[i] + c[i])
+    }
+
     /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
     /// entries then children: the oracle a test checks the documented
     /// `⌈reserved / 64⌉`-plus-minimum bound against.

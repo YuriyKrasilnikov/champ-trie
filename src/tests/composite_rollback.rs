@@ -353,9 +353,14 @@ fn verify_held_checkpoints(
 }
 
 /// Runs one randomized history under `policy`, returning the number of
-/// steps executed and the number of held-checkpoint restores verified
-/// against their own recorded snapshot.
-fn run(seed: u64, steps: u64, policy: MemoryPolicy) -> (u64, u64) {
+/// steps executed, the number of held-checkpoint restores verified against
+/// their own recorded snapshot, and the run's own regime visit counts, read
+/// from the map just before it drops.
+pub fn run(
+    seed: u64,
+    steps: u64,
+    policy: MemoryPolicy,
+) -> (u64, u64, [u64; crate::arena::REGIME_COUNT]) {
     let mut rng = Rng(seed | 1);
     let mut map: ChampMap<u64, u64> = ChampMap::with_policy(policy);
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
@@ -373,7 +378,7 @@ fn run(seed: u64, steps: u64, policy: MemoryPolicy) -> (u64, u64) {
         check_reuse_accounting(&map, seed, step);
         checkpoints_checked += verify_held_checkpoints(&mut map, &mut model, &mut held, seed, step);
     }
-    (steps, checkpoints_checked)
+    (steps, checkpoints_checked, map.regime_counts())
 }
 
 #[test]
@@ -388,7 +393,7 @@ fn every_held_checkpoint_restores_its_own_snapshot_and_no_free_slot_is_reachable
         MemoryPolicy::new().with_dead_tracking_bytes(0),
     ] {
         for seed in 1..=SEEDS {
-            let (steps, checked) = run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), STEPS, policy);
+            let (steps, checked, _) = run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), STEPS, policy);
             total_steps += steps;
             total_checked += checked;
         }

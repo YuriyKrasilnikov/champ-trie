@@ -23,6 +23,8 @@ use std::collections::BTreeMap;
 
 use crate::{ChampCheckpoint, ChampMap};
 
+use super::driver_regimes::{CreationRank, DriverRegime, DriverRegimeCounts, rank_by_creation};
+
 struct Rng(u64);
 
 impl Rng {
@@ -175,7 +177,42 @@ fn rebuild_runs(model: &BTreeMap<u64, u64>, arena_len: (usize, usize, usize)) ->
     !model.is_empty() || nodes > 0 || entries > 0 || children > 0
 }
 
-fn run(seed: u64, steps: u64) {
+/// Notes which driver regime a valid rollback `target` falls into, by
+/// creation order and by an equal-length sibling created later, among the
+/// checkpoints `held` alongside it (which does not itself include it).
+fn classify_rollback(target: &Held, held: &[Held], driver_regimes: &mut DriverRegimeCounts) {
+    match rank_by_creation(target.created, held.iter().map(|h| h.created)) {
+        CreationRank::Newest => driver_regimes.note(DriverRegime::RollbackToNewestHeld),
+        CreationRank::Middle => driver_regimes.note(DriverRegime::RollbackToMiddleHeld),
+        CreationRank::Oldest => driver_regimes.note(DriverRegime::RollbackToOldestHeld),
+    }
+    if held
+        .iter()
+        .any(|h| h.created > target.created && h.lens == target.lens)
+    {
+        driver_regimes.note(DriverRegime::RollbackWithNewerEqualLengthSiblingHeld);
+    }
+}
+
+/// Notes which driver regime a release `target` falls into, by creation
+/// order among the checkpoints `held` alongside it (which does not itself
+/// include it).
+fn classify_release(target: &Held, held: &[Held], driver_regimes: &mut DriverRegimeCounts) {
+    match rank_by_creation(target.created, held.iter().map(|h| h.created)) {
+        CreationRank::Newest => driver_regimes.note(DriverRegime::ReleaseNewest),
+        CreationRank::Middle => driver_regimes.note(DriverRegime::ReleaseMiddle),
+        CreationRank::Oldest => driver_regimes.note(DriverRegime::ReleaseOldest),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn run(
+    seed: u64,
+    steps: u64,
+) -> (
+    [u64; crate::arena::REGIME_COUNT],
+    [u64; super::driver_regimes::DRIVER_REGIME_COUNT],
+) {
     let mut rng = Rng(seed | 1);
     let mut map: ChampMap<u64, u64> = ChampMap::new();
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
@@ -183,6 +220,7 @@ fn run(seed: u64, steps: u64) {
     let mut rollbacks = 0;
     let mut rejected = 0;
     let mut epoch = 0;
+    let mut driver_regimes = DriverRegimeCounts::default();
 
     for step in 0..steps {
         match rng.below(100) {
@@ -212,6 +250,7 @@ fn run(seed: u64, steps: u64) {
                 let clone = target.handle.clone();
                 let before = (map.len(), map.adhash(), map.arena_len(), contents(&map));
                 if target.valid {
+                    classify_rollback(&target, &held, &mut driver_regimes);
                     assert_eq!(map.try_rollback(target.handle), Ok(()));
                     model = target.contents.clone();
                     for h in &mut held {
@@ -245,10 +284,15 @@ fn run(seed: u64, steps: u64) {
             92..=95 if !held.is_empty() => {
                 let i = usize::try_from(rng.below(u64::try_from(held.len()).expect("len fits")))
                     .expect("index fits");
-                drop(held.swap_remove(i));
+                let target = held.swap_remove(i);
+                classify_release(&target, &held, &mut driver_regimes);
+                drop(target);
             }
             96 => {
                 let runs = rebuild_runs(&model, map.arena_len());
+                if runs {
+                    driver_regimes.note(DriverRegime::RebuildThatRuns);
+                }
                 map.extend_rebuild_whole_map(std::iter::empty());
                 if runs {
                     epoch += 1;
@@ -282,6 +326,7 @@ fn run(seed: u64, steps: u64) {
         "seed {seed}: the run must exercise both accepted and rejected rollbacks \
          ({rollbacks} accepted, {rejected} rejected)"
     );
+    (map.regime_counts(), driver_regimes.counts())
 }
 
 #[test]
