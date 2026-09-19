@@ -160,6 +160,10 @@ struct InlineMerge<K, V> {
 /// incoming key it collides with, so a full-hash collision bucket the split
 /// creates holds the entry that was already in the map first, as a sequence
 /// of inserts would leave it.
+///
+/// They also hold each key at most once — preparation collapses a repeated
+/// key onto its first position before any of this runs — so at most one of
+/// them can be the one that overwrites the entry already there.
 fn merge_inline_bucket<K, V, S>(
     store: &mut S,
     old_entry_idx: Idx<Entry<K, V>>,
@@ -184,6 +188,10 @@ where
             store.get_entry(old_entry_idx).key == entry.key
         };
         if matches_old {
+            debug_assert!(
+                overwrite.is_none(),
+                "one prepared key matches the entry already here at most once"
+            );
             overwrite = Some(entry);
         } else {
             // The entry already in the map takes arrival zero below, so the
