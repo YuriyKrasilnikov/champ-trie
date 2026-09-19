@@ -17,7 +17,7 @@ use crate::adhash::route_hash;
 use crate::node;
 
 #[derive(Clone, Eq, PartialEq)]
-struct ForcedKey(u64);
+pub(super) struct ForcedKey(u64);
 
 impl Hash for ForcedKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -77,7 +77,7 @@ impl Drop for Payload {
 
 /// Groups forced keys `0..scan` by their top-level (shift 0) route-hash
 /// fragment.
-fn fragment_buckets(scan: u64) -> HashMap<u32, Vec<ForcedKey>> {
+pub(super) fn fragment_buckets(scan: u64) -> HashMap<u32, Vec<ForcedKey>> {
     let mut buckets: HashMap<u32, Vec<ForcedKey>> = HashMap::new();
     for raw in 0..scan {
         let key = ForcedKey(raw);

@@ -306,13 +306,18 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         for claim in self.claimed_children.drain(..).rev() {
             self.reuse_children.restore_claim(claim, budget);
         }
-        // A panicking iterator can leave `alloc_entries`/`alloc_children`'s
-        // own scratch buffers holding whatever they collected before the
-        // panic, even though neither arena was ever touched; dropping that
-        // remainder here, rather than on the next call's own overwrite,
-        // keeps both buffers empty for the debug assertion at the top of
-        // every allocation.
-        self.entry_alloc_scratch.clear();
+        // A panicking iterator, or a panicking clone of an entry a copied
+        // block carries over unchanged, can leave
+        // `alloc_entries`/`alloc_children`'s own scratch buffers holding
+        // whatever they collected before the panic, even though neither
+        // arena was ever touched. Both are emptied here, rather than on the
+        // next call's own overwrite, so every allocation still finds them
+        // empty. The staged entries own keys and values, so they join the
+        // entry buffer as cleanup debt instead of being destroyed together:
+        // this move runs no user code, and the drain below takes them one
+        // at a time like everything else there. Child pointers own nothing
+        // and have nothing to run.
+        self.entry_buffer.extend(self.entry_alloc_scratch.drain(..));
         self.child_alloc_scratch.clear();
         #[cfg(test)]
         {

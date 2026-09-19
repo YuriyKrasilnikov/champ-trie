@@ -14,6 +14,7 @@ mod composite_claim_panic_rollback;
 mod composite_rollback;
 mod dead_deque_capacity;
 mod dead_discard_scale;
+mod debt_on_unwind;
 mod discard_plan_order;
 mod distinctness_bitmaps;
 mod driver_regimes;
