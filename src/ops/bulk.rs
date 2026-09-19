@@ -41,11 +41,18 @@ where
     S: ChampStore<K, V>,
     I: IntoIterator<Item = (K, V)>,
 {
-    let prepared = prepare_entries(store, iter);
+    let prepared = prepare_entries(store, Vec::new(), iter);
     build_prepared_root(store, prepared)
 }
 
 /// Prepares a bulk-build input without allocating CHAMP trie nodes.
+///
+/// `seed` holds entries whose route hash and `AdHash` contribution are
+/// already known and whose keys are pairwise distinct — a whole map's live
+/// entries, in the order they keep ahead of the incoming pairs. A build from
+/// an iterator alone starts from an empty seed. User `Hash` runs on the
+/// incoming pairs only, and user `Eq` only where an incoming key can repeat
+/// one already prepared.
 ///
 /// All hashing, duplicate-key overwrite handling and collision-node capacity
 /// validation happen here, before callers such as whole-map rebuild reset
@@ -57,16 +64,24 @@ where
 ///
 /// Panics if a single route hash gathers more than `u32::MAX` entries — the
 /// same boundary collision-node construction enforces, checked here so
-/// preparation fails before any arena mutation begins.
-pub fn prepare_entries<K, V, S, I>(store: &mut S, iter: I) -> PreparedBuildInput<K, V>
+/// preparation fails before any arena mutation begins. An input of no
+/// incoming pairs is checked by the seed's own origin: every run it holds is
+/// a bucket its map already carried at that length.
+pub fn prepare_entries<K, V, S, I>(
+    store: &mut S,
+    seed: Vec<PreparedEntry<K, V>>,
+    iter: I,
+) -> PreparedBuildInput<K, V>
 where
     K: Hash + Eq + Clone,
     V: Hash + Clone,
     S: ChampStore<K, V>,
     I: IntoIterator<Item = (K, V)>,
 {
+    let mut entries = seed;
+    let seeded = entries.len();
     let iter = iter.into_iter();
-    let mut entries: Vec<PreparedEntry<K, V>> = Vec::with_capacity(iter.size_hint().0);
+    entries.reserve(iter.size_hint().0);
 
     for (key, value) in iter {
         store.tracer_mut().hash_key();
@@ -75,17 +90,21 @@ where
         let value_fingerprint = adhash::value_fingerprint(&value);
         let contribution = adhash::entry_adhash(key_hashes.fingerprint, value_fingerprint);
         store.tracer_mut().create_entry();
+        let arrival = u32::try_from(entries.len()).expect("a prepared entry count fits u32");
         entries.push(PreparedEntry {
             route_hash: key_hashes.route_hash,
             key,
             value,
             contribution,
+            arrival,
         });
     }
 
-    if !entries.is_empty() {
-        trie_order::sort_by_trie_order(&mut entries);
-        let largest_bucket = trie_order::collapse_duplicate_keys(&mut entries, store.tracer_mut());
+    trie_order::sort_by_trie_order(&mut entries);
+    if entries.len() > seeded {
+        let distinct = u32::try_from(seeded).expect("a prepared entry count fits u32");
+        let largest_bucket =
+            trie_order::collapse_duplicate_keys(&mut entries, distinct, store.tracer_mut());
         assert!(
             u32::try_from(largest_bucket).is_ok(),
             "collision node length exceeds u32 capacity"

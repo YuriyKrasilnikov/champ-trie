@@ -218,7 +218,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         // construction/merge step that follows allocates and needs
         // `rollback_allocations_on_unwind`.
         let Some(old_root) = self.root else {
-            let prepared = bulk::prepare_entries(&mut self.store, iter);
+            let prepared = bulk::prepare_entries(&mut self.store, Vec::new(), iter);
             if prepared.entries.is_empty() {
                 return;
             }

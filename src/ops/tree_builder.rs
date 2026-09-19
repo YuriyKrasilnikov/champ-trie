@@ -16,6 +16,9 @@ pub struct PreparedEntry<K, V> {
     pub value: V,
     /// Precomputed `AdHash` contribution for this key-value pair.
     pub contribution: u64,
+    /// Position this entry holds among the entries prepared with it, which
+    /// decides its place against every entry that shares its route hash.
+    pub arrival: u32,
 }
 
 impl<K, V> PreparedEntry<K, V> {
@@ -30,14 +33,16 @@ impl<K, V> PreparedEntry<K, V> {
         }
     }
 
-    /// Builds a prepared entry from an already-stored entry.
+    /// Builds a prepared entry from an already-stored entry, taking the
+    /// place `arrival` gives it among the entries prepared with it.
     #[must_use]
-    pub fn from_entry(entry: Entry<K, V>) -> Self {
+    pub fn from_entry(entry: Entry<K, V>, arrival: u32) -> Self {
         Self {
             route_hash: entry.route_hash,
             key: entry.key,
             value: entry.value,
             contribution: entry.contribution,
+            arrival,
         }
     }
 }

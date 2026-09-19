@@ -316,6 +316,41 @@ mod with_test_counters {
         assert_eq!(delta.update_adhash, 1);
     }
 
+    /// A live entry already holds the route hash and the `AdHash`
+    /// contribution of its key and value, so a rebuild owes user `Hash`
+    /// nothing for it: the only keys and values hashed are the incoming
+    /// ones. Live keys are distinct from one another, so seeding costs no
+    /// comparison either; each incoming key that repeats a live one costs
+    /// exactly one.
+    #[test]
+    fn rebuild_observes_user_code_only_for_incoming_pairs() {
+        let base: Vec<(u64, u64)> = (0..96).map(|key| (key, key + 1)).collect();
+
+        let mut empty_input = ChampMap::build_from_iter(base.clone());
+        empty_input.tracer_mut().reset();
+        empty_input.extend_rebuild_whole_map([]);
+        assert_eq!(empty_input.tracer().hash_key, 0);
+        assert_eq!(empty_input.tracer().hash_value, 0);
+        assert_eq!(empty_input.tracer().compare_key, 0);
+        assert_eq!(empty_input.len(), 96);
+
+        let mut five_pairs = ChampMap::build_from_iter(base);
+        five_pairs.tracer_mut().reset();
+        five_pairs.extend_rebuild_whole_map([
+            (3_u64, 300_u64),
+            (7, 700),
+            (1_000, 1),
+            (1_001, 2),
+            (1_002, 3),
+        ]);
+        assert_eq!(five_pairs.tracer().hash_key, 5);
+        assert_eq!(five_pairs.tracer().hash_value, 5);
+        assert_eq!(five_pairs.tracer().compare_key, 2);
+        assert_eq!(five_pairs.len(), 99);
+        assert_eq!(five_pairs.get(&3), Some(&300));
+        assert_eq!(five_pairs.get(&1_000), Some(&1));
+    }
+
     #[test]
     fn pristine_empty_noop_records_no_rebuild_trace() {
         let mut map = ChampMap::<u32, u32>::new();

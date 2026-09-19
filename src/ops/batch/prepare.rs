@@ -55,7 +55,8 @@ where
     }
 
     sort_by_trie_order(&mut entries);
-    let _largest_bucket = collapse_duplicate_keys(&mut entries, store.tracer_mut());
+    // No entry of a raw batch is known distinct from the ones before it.
+    let _largest_bucket = collapse_duplicate_keys(&mut entries, 0, store.tracer_mut());
     store.tracer_mut().batch_dedup();
     entries
 }

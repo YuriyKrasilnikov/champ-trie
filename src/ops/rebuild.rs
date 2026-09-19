@@ -6,6 +6,7 @@ use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
 use crate::ops::bulk::{self, PreparedBuildInput};
+use crate::ops::tree_builder::PreparedEntry;
 use crate::store::ChampStore;
 
 /// Prepares merged contents for a whole-map rebuild before storage is reset.
@@ -13,10 +14,13 @@ use crate::store::ChampStore;
 /// Returns `None` only for a pristine empty map with an empty input iterator.
 /// Any retained arena allocation or any live/incoming entry returns `Some`, so
 /// the caller can perform compaction by resetting storage and rebuilding from
-/// the prepared contents. The live-tree DFS records one `visit_node` per node,
-/// one `read_entry` per entry, and one `read_child` per traversed child edge;
-/// unlike the public reference iterator, preparation is part of the measured
-/// mutation and must expose all of its existing-structure reads.
+/// the prepared contents. Every live entry seeds the preparation with the
+/// route hash and the `AdHash` contribution it already holds, so the rebuild
+/// asks user `Hash` for nothing it stores. The live-tree DFS records one
+/// `visit_node` per node, one `read_entry` per entry, and one `read_child`
+/// per traversed child edge; unlike the public reference iterator,
+/// preparation is part of the measured mutation and must expose all of its
+/// existing-structure reads.
 pub fn prepare_rebuild_input<K, V, S, I>(
     store: &mut S,
     root: Option<Idx<Node<K, V>>>,
@@ -33,17 +37,22 @@ where
         return None;
     }
 
-    let mut merged = Vec::new();
+    let mut live = Vec::new();
     if let Some(root) = root {
-        collect_live_entries(store, root, &mut merged);
+        collect_live_entries(store, root, &mut live);
     }
-    merged.extend(incoming);
 
-    Some(bulk::prepare_entries(store, merged))
+    Some(bulk::prepare_entries(store, live, incoming))
 }
 
-fn collect_live_entries<K, V, S>(store: &mut S, node_idx: Idx<Node<K, V>>, out: &mut Vec<(K, V)>)
-where
+/// Walks the live tree, taking each entry's key and value by clone and its
+/// route hash and `AdHash` contribution as the entry already holds them, in
+/// the order the walk reaches them.
+fn collect_live_entries<K, V, S>(
+    store: &mut S,
+    node_idx: Idx<Node<K, V>>,
+    out: &mut Vec<PreparedEntry<K, V>>,
+) where
     K: Clone,
     V: Clone,
     S: ChampStore<K, V>,
@@ -66,7 +75,7 @@ where
                 store.tracer_mut().read_entry();
                 store.tracer_mut().create_entry();
                 let entry: &Entry<K, V> = store.get_entry(node::block_index(data, position));
-                out.push((entry.key.clone(), entry.value.clone()));
+                out.push(prepared_from_live(entry, out.len()));
             }
             for position in 0..children_len {
                 store.tracer_mut().read_child();
@@ -79,9 +88,25 @@ where
                 store.tracer_mut().read_entry();
                 store.tracer_mut().create_entry();
                 let entry: &Entry<K, V> = store.get_entry(node::block_index(entries, position));
-                out.push((entry.key.clone(), entry.value.clone()));
+                out.push(prepared_from_live(entry, out.len()));
             }
         }
+    }
+}
+
+/// Clones one live entry's key and value into the prepared form, keeping the
+/// route hash and contribution the stored entry carries and taking the place
+/// `arrival` gives it.
+fn prepared_from_live<K: Clone, V: Clone>(
+    entry: &Entry<K, V>,
+    arrival: usize,
+) -> PreparedEntry<K, V> {
+    PreparedEntry {
+        route_hash: entry.route_hash,
+        key: entry.key.clone(),
+        value: entry.value.clone(),
+        contribution: entry.contribution,
+        arrival: u32::try_from(arrival).expect("a live entry count fits u32"),
     }
 }
 

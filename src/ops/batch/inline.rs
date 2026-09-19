@@ -36,8 +36,9 @@ pub fn merge_empty_position<K, V, S>(
         store.tracer_mut().rebuild_subtree();
         let mut bucket = mem::take(ctx.subtree_entries_mut());
         debug_assert!(bucket.is_empty(), "subtree scratch starts each build empty");
-        for _ in 0..count {
-            bucket.push(PreparedEntry::from_entry(ctx.prepared.next(store)));
+        for position in 0..count {
+            let arrival = u32::try_from(position).expect("a batch bucket's length fits u32");
+            bucket.push(PreparedEntry::from_entry(ctx.prepared.next(store), arrival));
         }
         let (child, bucket) = build_subtree(store, bucket, shift);
         *ctx.subtree_entries_mut() = bucket;
@@ -173,7 +174,7 @@ where
     let mut bucket = mem::take(ctx.subtree_entries_mut());
     debug_assert!(bucket.is_empty(), "subtree scratch starts each build empty");
 
-    for _ in 0..count {
+    for position in 0..count {
         let entry = ctx.prepared.next(store);
         let route_hash_matches = store.get_entry(old_entry_idx).route_hash == entry.route_hash;
         let matches_old = route_hash_matches && {
@@ -183,7 +184,10 @@ where
         if matches_old {
             overwrite = Some(entry);
         } else {
-            bucket.push(PreparedEntry::from_entry(entry));
+            // The entry already in the map takes arrival zero below, so the
+            // incoming keys follow it.
+            let arrival = u32::try_from(position + 1).expect("a batch bucket's length fits u32");
+            bucket.push(PreparedEntry::from_entry(entry, arrival));
         }
     }
 
@@ -214,7 +218,7 @@ where
     });
     let order_key = node::trie_order_key(old_prepared.route_hash);
     let at = bucket.partition_point(|entry| node::trie_order_key(entry.route_hash) < order_key);
-    bucket.insert(at, PreparedEntry::from_entry(old_prepared));
+    bucket.insert(at, PreparedEntry::from_entry(old_prepared, 0));
     *ctx.subtree_entries_mut() = bucket;
 
     InlineMerge {

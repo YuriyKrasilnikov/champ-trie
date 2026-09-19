@@ -9,6 +9,15 @@ use crate::ops::tree_builder::PreparedEntry;
 pub trait Routed {
     /// The route hash this item is placed by.
     fn route_hash(&self) -> u64;
+
+    /// The position this item arrived in, for an item type that carries one.
+    ///
+    /// Every item of a type that carries it holds a distinct ordinal,
+    /// ascending in arrival order; every item of a type that does not
+    /// answers `None`.
+    fn arrival(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A routed item that carries the key its route hash comes from, so repeats
@@ -38,6 +47,10 @@ impl<K: Eq, V> Keyed for Entry<K, V> {
 impl<K, V> Routed for PreparedEntry<K, V> {
     fn route_hash(&self) -> u64 {
         self.route_hash
+    }
+
+    fn arrival(&self) -> Option<u32> {
+        Some(self.arrival)
     }
 }
 
@@ -90,10 +103,19 @@ pub fn sort_by_trie_order<T: Routed>(items: &mut [T]) {
 /// below: still inside preparation, so a panic from a superseded value's own
 /// `Drop` surfaces before any arena write.
 ///
+/// Items that arrived before `distinct_arrivals` are already known to hold
+/// pairwise distinct keys — a whole map's live entries seeding a rebuild —
+/// so none of them is compared against anything; every later item is
+/// compared against the keys its run has kept, those included.
+///
 /// Returns the longest run of items that share a route hash once the repeats
 /// are gone — the size of the largest full-hash collision bucket these items
 /// form.
-pub fn collapse_duplicate_keys<T: Keyed>(items: &mut Vec<T>, tracer: &mut TraceCounters) -> usize {
+pub fn collapse_duplicate_keys<T: Keyed>(
+    items: &mut Vec<T>,
+    distinct_arrivals: u32,
+    tracer: &mut TraceCounters,
+) -> usize {
     let len = items.len();
     let mut longest_run = 0_usize;
     let mut write = 0_usize;
@@ -103,10 +125,17 @@ pub fn collapse_duplicate_keys<T: Keyed>(items: &mut Vec<T>, tracer: &mut TraceC
         let kept_start = write;
         let mut index = run_start;
         while index < len && items[index].route_hash() == route_hash {
-            let first = (kept_start..write).find(|&kept| {
-                tracer.compare_key();
-                items[kept].key() == items[index].key()
-            });
+            let known_distinct = items[index]
+                .arrival()
+                .is_some_and(|arrival| arrival < distinct_arrivals);
+            let first = if known_distinct {
+                None
+            } else {
+                (kept_start..write).find(|&kept| {
+                    tracer.compare_key();
+                    items[kept].key() == items[index].key()
+                })
+            };
             if let Some(kept) = first {
                 // The repeat carries the representation that wins; the
                 // superseded one takes its place past the kept prefix.
