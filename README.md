@@ -354,11 +354,11 @@ checkpoints and rollbacks play no part; `Hash` folds `adhash` together with
   live: a long-held checkpoint costs what it protects and nothing for what
   is reused above it. Holding every one of those 1000 checkpoints to the
   end instead forces every node touched after each to stay copied and
-  never reused: the arenas allocate 739 MiB, and the process peaks at
-  859 MiB under the default `MemoryPolicy::dead_tracking_bytes` ceiling on
-  that bookkeeping, or 1165 MiB with the ceiling disabled (single runs;
-  this profile's resident peak has moved by tens of MiB between builds
-  whose arenas allocate the same bytes).
+  never reused: the arenas allocate 739 MiB, and the process peaks at 854
+  to 859 MiB under the default `MemoryPolicy::dead_tracking_bytes` ceiling
+  on that bookkeeping, or 1156 to 1165 MiB with the ceiling disabled (two
+  runs each: this profile's resident peak moves by tens of MiB between
+  runs whose arenas allocate the same bytes).
   The arenas' reserved capacity is larger than their resident pages: the
   allocator holds 110 MiB for the million-insert map, of which 63 MiB are
   allocated slots. Build in bulk with `build_from_iter` or `batch_extend`;
