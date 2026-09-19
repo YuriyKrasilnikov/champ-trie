@@ -70,9 +70,13 @@ const IN_PLACE_LEN: usize = 20;
 /// route hash in the order they arrived in.
 ///
 /// Arrival order is what decides a full-hash collision bucket's contents, so
-/// the ordering has to keep it; an unstable sort of the items themselves
-/// would lose it as soon as it moved two tied items past each other, and a
-/// stable sort would carry a merge buffer of whole items.
+/// the ordering has to keep it. An item that carries its own arrival
+/// position sorts on the pair (order key, arrival), which is a strict total
+/// order over the items themselves. An item that does not — a stored entry,
+/// where four bytes per key would be paid for the whole arena's lifetime —
+/// is ordered through a separate permutation: an unstable sort of such items
+/// would lose arrival order as soon as it moved two tied items past each
+/// other, and a stable sort would take a merge buffer of whole items.
 ///
 /// Items already in that order — a range handed over by a caller that took it
 /// from an ordered sequence — cost one comparison per item and no move at
@@ -83,9 +87,20 @@ pub fn sort_by_trie_order<T: Routed>(items: &mut [T]) {
     }
     if items.len() <= IN_PLACE_LEN {
         order_in_place(items);
+    } else if items.first().is_some_and(|item| item.arrival().is_some()) {
+        sort_by_carried_arrival(items);
     } else {
         permute_into_trie_order(items);
     }
+}
+
+/// Orders items that carry their arrival position by sorting the items
+/// themselves on (order key, arrival), each move taking one whole item to
+/// its place and nothing else: no key array beside them, no permutation to
+/// follow afterwards. No two items share that pair, so the sequence this
+/// leaves is the one every sort of it leaves.
+fn sort_by_carried_arrival<T: Routed>(items: &mut [T]) {
+    items.sort_unstable_by_key(|item| (node::trie_order_key(item.route_hash()), item.arrival()));
 }
 
 /// Collapses `items`, in [`node::trie_order_key`] order with items that share
@@ -228,40 +243,102 @@ fn permute_into_trie_order<T: Routed>(items: &mut [T]) {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Debug;
+
     use super::{IN_PLACE_LEN, Routed, sort_by_trie_order};
     use crate::node;
 
-    /// Item carrying its arrival position, so a test can see which of two
-    /// tied items came first.
+    /// Item built from a route hash and the position it arrived in.
+    trait Arrived: Routed + Clone + Debug + PartialEq {
+        fn new(route_hash: u64, position: u32) -> Self;
+        fn position(&self) -> u32;
+    }
+
+    /// Item that keeps its arrival position to itself, the shape of a stored
+    /// entry: the ordering has to keep tied items in order without reading
+    /// it.
     #[derive(Clone, Debug, PartialEq, Eq)]
-    struct Arrival {
+    struct Silent {
         route_hash: u64,
         position: u32,
     }
 
-    impl Routed for Arrival {
+    impl Routed for Silent {
         fn route_hash(&self) -> u64 {
             self.route_hash
         }
     }
 
-    fn arrivals(route_hashes: &[u64]) -> Vec<Arrival> {
+    impl Arrived for Silent {
+        fn new(route_hash: u64, position: u32) -> Self {
+            Self {
+                route_hash,
+                position,
+            }
+        }
+
+        fn position(&self) -> u32 {
+            self.position
+        }
+    }
+
+    /// Item that answers with its arrival position, the shape of a prepared
+    /// entry.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Carried {
+        route_hash: u64,
+        position: u32,
+    }
+
+    impl Routed for Carried {
+        fn route_hash(&self) -> u64 {
+            self.route_hash
+        }
+
+        fn arrival(&self) -> Option<u32> {
+            Some(self.position)
+        }
+    }
+
+    impl Arrived for Carried {
+        fn new(route_hash: u64, position: u32) -> Self {
+            Self {
+                route_hash,
+                position,
+            }
+        }
+
+        fn position(&self) -> u32 {
+            self.position
+        }
+    }
+
+    fn arrivals<T: Arrived>(route_hashes: &[u64]) -> Vec<T> {
         route_hashes
             .iter()
             .enumerate()
-            .map(|(position, &route_hash)| Arrival {
-                route_hash,
-                position: u32::try_from(position).expect("test size fits u32"),
+            .map(|(position, &route_hash)| {
+                T::new(
+                    route_hash,
+                    u32::try_from(position).expect("test size fits u32"),
+                )
             })
             .collect()
     }
 
-    fn assert_matches_a_stable_sort(route_hashes: &[u64]) {
-        let mut expected = arrivals(route_hashes);
-        expected.sort_by_key(|item| (node::trie_order_key(item.route_hash), item.position));
-        let mut actual = arrivals(route_hashes);
+    fn assert_one_shape_matches_a_stable_sort<T: Arrived>(route_hashes: &[u64]) {
+        let mut expected: Vec<T> = arrivals(route_hashes);
+        expected.sort_by_key(|item| (node::trie_order_key(item.route_hash()), item.position()));
+        let mut actual: Vec<T> = arrivals(route_hashes);
         sort_by_trie_order(&mut actual);
         assert_eq!(actual, expected, "over route hashes {route_hashes:?}");
+    }
+
+    /// Both item shapes owe the caller the same sequence: the one a stable
+    /// sort by order key leaves behind.
+    fn assert_matches_a_stable_sort(route_hashes: &[u64]) {
+        assert_one_shape_matches_a_stable_sort::<Silent>(route_hashes);
+        assert_one_shape_matches_a_stable_sort::<Carried>(route_hashes);
     }
 
     #[test]
@@ -292,11 +369,17 @@ mod tests {
         let scattered: Vec<u64> = (0..64_u64)
             .map(|index| index.wrapping_mul(0x9E37))
             .collect();
-        let mut items = arrivals(&scattered);
-        sort_by_trie_order(&mut items);
-        let ordered = items.clone();
-        sort_by_trie_order(&mut items);
-        assert_eq!(items, ordered);
+        let mut silent: Vec<Silent> = arrivals(&scattered);
+        sort_by_trie_order(&mut silent);
+        let ordered = silent.clone();
+        sort_by_trie_order(&mut silent);
+        assert_eq!(silent, ordered);
+
+        let mut carried: Vec<Carried> = arrivals(&scattered);
+        sort_by_trie_order(&mut carried);
+        let ordered = carried.clone();
+        sort_by_trie_order(&mut carried);
+        assert_eq!(carried, ordered);
     }
 
     #[test]
