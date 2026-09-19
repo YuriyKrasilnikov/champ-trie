@@ -60,10 +60,14 @@ mod test_support;
 /// earlier call's interrupted cleanup left behind as its first step, before
 /// hashing, comparing or cloning a single key or value of its own batch, so
 /// that leftover's destructor can never run alongside this call's own
-/// prepared values on the same unwind. On no path — single-key or batch — is
-/// a value still waiting in the buffer destroyed while a panic unwinds. A
-/// user `Drop` implementation that panics
-/// during a rollback is the boundary documented by
+/// prepared values on the same unwind. [`rollback`](Self::rollback) drains
+/// the same buffer at the end, after its own arena truncation publishes the
+/// restored state. On no path — single-key, batch or rollback — is a value
+/// still waiting in the buffer destroyed while a panic unwinds: it is drained
+/// one value at a time, and a destructor that panics leaves the rest in
+/// place for a later call, never swept away together in bulk to keep the
+/// buffer's own reserved capacity down. A user `Drop` implementation that
+/// panics during a rollback is the boundary documented by
 /// [`rollback`](Self::rollback): logical state remains valid, but an
 /// unreachable arena suffix may remain retained.
 pub struct ChampMap<K, V> {

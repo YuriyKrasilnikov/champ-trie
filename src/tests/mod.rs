@@ -41,6 +41,7 @@ mod reuse_alternation;
 mod reuse_claim;
 mod reuse_revival;
 mod reuse_undo_redo;
+mod rollback_retention;
 mod stress;
 mod sync;
 mod trace;

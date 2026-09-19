@@ -394,13 +394,23 @@ impl<K, V> ChampArena<K, V> {
     /// size follows the arena, not this plan, so counting them toward the
     /// ceiling would drop every warm buffer on a large arena regardless of
     /// how small the plan itself was.
+    ///
+    /// A non-empty entry buffer is cleanup debt: an earlier interrupted
+    /// cleanup left values still waiting there for
+    /// [`drop_displaced`](super::ChampArena::drop_displaced), which destroys
+    /// them one at a time and leaves the rest in place when a destructor
+    /// panics. Resetting a non-empty buffer here would destroy every value
+    /// it still holds in the same drop call instead, so this only ever
+    /// releases its capacity once it is already empty.
     pub fn enforce_scratch_retention(&mut self) {
         if self.scratch_counts().plan_scratch_bytes() > self.policy.retained_scratch_bytes {
             self.entry_targets = Vec::new();
             self.fingerprint_patches = Vec::new();
             self.node_patches = Vec::new();
             self.child_patches = Vec::new();
-            self.entry_buffer = VecDeque::new();
+            if self.entry_buffer.is_empty() {
+                self.entry_buffer = VecDeque::new();
+            }
             self.entry_alloc_scratch = Vec::new();
             self.child_alloc_scratch = Vec::new();
             self.dying_nodes = Vec::new();
