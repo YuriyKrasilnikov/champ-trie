@@ -34,10 +34,11 @@ impl Hash for CellValue {
 
 /// Mutating a stored value's `Eq`/`Hash`-observed state in place, through
 /// shared mutability, while it is in the map is a logic error whose result
-/// is documented as unspecified — never undefined behavior, never a panic.
-/// The map itself stays usable, and it never breaks the one guarantee
-/// `PartialEq` and `Hash` must keep together: whenever two maps compare
-/// equal, they hash equally too.
+/// is documented as unspecified: the map adds no undefined behavior of its
+/// own, and a panic raised by the value's `Eq` or `Hash` propagates to the
+/// caller. The map itself stays usable, and it never breaks the one
+/// guarantee `PartialEq` and `Hash` must keep together: whenever two maps
+/// compare equal, they hash equally too.
 #[test]
 fn mutating_a_stored_value_in_place_leaves_the_map_usable() {
     let mut a: ChampMap<u64, CellValue> = ChampMap::new();
