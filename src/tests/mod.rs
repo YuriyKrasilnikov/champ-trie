@@ -1,5 +1,6 @@
 mod adhash;
 mod adhash_oracle;
+mod anchor_rolling_bound;
 mod basic;
 mod batch;
 mod bulk;
@@ -16,6 +17,7 @@ mod distinctness_bitmaps;
 mod equality;
 mod inplace;
 mod live_history_bound;
+mod live_history_rollback_scale;
 mod memory_policy;
 mod memory_report;
 mod nfr;
