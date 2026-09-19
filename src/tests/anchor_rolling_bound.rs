@@ -21,12 +21,15 @@ const WINDOWS: u64 = 300;
 const EARLY: std::ops::Range<usize> = 20..60;
 const LATE: std::ops::Range<usize> = 250..300;
 
+/// Per-arena counts, nodes then entries then children.
+type PerArena = (usize, usize, usize);
+
 /// Builds `KEYS` keys, optionally takes and holds an `anchor` checkpoint
 /// over the whole rest of the run, then runs `WINDOWS` windows of {take a
 /// checkpoint, release the previous one, insert `WINDOW` new keys},
-/// sampling `live_history_len` at each window boundary. Returns the samples
-/// and the nodes actually allocated by the end.
-fn run(anchor: bool) -> (Vec<(usize, usize, usize)>, usize) {
+/// sampling `live_history_len` at each window boundary. Returns the
+/// samples and the arena counts actually allocated by the end.
+fn run(anchor: bool) -> (Vec<PerArena>, PerArena) {
     let mut map: ChampMap<u64, u64> = ChampMap::new();
     for key in 0..KEYS {
         map.insert(key, key);
@@ -46,36 +49,55 @@ fn run(anchor: bool) -> (Vec<(usize, usize, usize)>, usize) {
     }
     drop(rolling);
     drop(held_anchor);
-    let (nodes, _, _) = map.arena_len();
-    (samples, nodes)
+    (samples, map.arena_len())
+}
+
+/// Asserts that holding the anchor allocated at most as much of one arena
+/// as a run that never held it, plus every slot of that same arena the
+/// anchor's own saved length reaches, times a margin: a node, entry or
+/// child block still reachable from the anchor's own root can die at most
+/// once while the anchor holds it, since the anchor's own saved version
+/// genuinely still needs that exact content and the block can never join
+/// the free list again until the anchor releases — one extra allocation
+/// per slot the anchor could ever protect, on top of what the same run
+/// needs without holding it. That block also stays at the front of the
+/// dead deque forever, so every later allocation's own bounded inspection
+/// of that deque spends part of its budget on blocks it already knows it
+/// cannot reuse, reaching a genuinely free one less often than the same
+/// run without the anchor does; the 10% margin covers that throughput
+/// cost, which grows with how much of an arena's own reuse this workload
+/// already needs beyond a bare minimum, not a second one-time cost.
+fn assert_within_anchors_own_reach(
+    with_anchor: usize,
+    without_anchor: usize,
+    anchor_saved: usize,
+    label: &str,
+) {
+    let allowed = (without_anchor + anchor_saved) * 110 / 100;
+    assert!(
+        with_anchor <= allowed,
+        "holding the anchor allocated {with_anchor} {label}, more than the \
+         {without_anchor} the same run allocates without it plus the \
+         {anchor_saved} {label} the anchor's own saved length reaches, \
+         with 10% slack ({allowed} allowed)"
+    );
 }
 
 /// `KEYS` keys, an `anchor` checkpoint held for the whole run, then 300
 /// windows of {checkpoint, release the previous one, 1 000 inserts}:
 /// `budget_evictions` must stay zero (the default policy is generous enough
 /// that nothing here should ever need it), `live_history_len` in the late
-/// windows must not run away from the early ones, and the nodes actually
-/// allocated must stay within reach of a run that never held the anchor at
-/// all.
-///
-/// That last margin is wider than the anchor's own live-history cost
-/// alone: every node still reachable from the anchor's own root that a
-/// later window's insert copies away dies protected by the anchor for
-/// good — the anchor's own saved version genuinely still needs that exact
-/// content, so it can never join the free list while the anchor is held,
-/// however its own bookkeeping is tracked. At this scale essentially every
-/// node the anchor could ever protect ends up touched at least once, so
-/// the margin below is measured, not guessed: over 900 windows, holding
-/// the anchor allocates 344 643 nodes against 311 577 without it, a ratio
-/// of 1.106; over these 300 windows the same shape measures 130 117
-/// against 99 537, a ratio of 1.307 — the fixed, one-time cost of touching
-/// the anchor's own reachable nodes amortizes over fewer insertions here.
+/// windows must not run away from the early ones, and each arena's own
+/// allocated count must stay within reach of a run that never held the
+/// anchor at all — see `assert_within_anchors_own_reach` for what that
+/// reach is.
 #[test]
 fn budget_evictions_stay_zero_and_live_history_tracks_the_rolling_window() {
     let mut map: ChampMap<u64, u64> = ChampMap::new();
     for key in 0..KEYS {
         map.insert(key, key);
     }
+    let anchor_saved = map.arena_len();
     let anchor = map.checkpoint();
     let mut rolling = None;
     let mut samples = Vec::with_capacity(usize::try_from(WINDOWS).expect("WINDOWS fits usize"));
@@ -114,13 +136,9 @@ fn budget_evictions_stay_zero_and_live_history_tracks_the_rolling_window() {
 
     drop(rolling);
     drop(anchor);
-    let (nodes_with_anchor, _, _) = map.arena_len();
-    let (_, nodes_without_anchor) = run(false);
-    assert!(
-        nodes_with_anchor <= nodes_without_anchor * 14 / 10,
-        "holding the anchor allocated {nodes_with_anchor} nodes, more than \
-         1.40x the {nodes_without_anchor} the same run allocates without \
-         it — see this test's own doc for the margin this bound leaves for \
-         the anchor's fixed, one-time node-touching cost"
-    );
+    let with_anchor = map.arena_len();
+    let (_, without_anchor) = run(false);
+    assert_within_anchors_own_reach(with_anchor.0, without_anchor.0, anchor_saved.0, "nodes");
+    assert_within_anchors_own_reach(with_anchor.1, without_anchor.1, anchor_saved.1, "entries");
+    assert_within_anchors_own_reach(with_anchor.2, without_anchor.2, anchor_saved.2, "children");
 }
