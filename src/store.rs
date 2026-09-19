@@ -237,7 +237,11 @@ pub trait ChampStore<K, V> {
 /// write, and all the user code the operation involves — and, if it panics,
 /// discards the plan and rewinds every arena allocation before the panic
 /// continues. Nothing the preparation did is visible afterwards: planned
-/// writes were never applied, and fresh allocations are truncated away.
+/// writes were never applied, and fresh allocations are truncated away —
+/// even when discarding the plan destroys one of its own buffered entries
+/// and that destructor panics: the arena rewind still runs, so this
+/// second panic replaces the first as the one that continues, rather than
+/// skip the rewind and leave a claim or a fresh allocation stranded.
 ///
 /// Trace counters intentionally remain an audit of attempted work. If a user
 /// destructor itself panics during rollback, the logical map still points
@@ -255,9 +259,12 @@ where
     match catch_unwind(AssertUnwindSafe(|| operation(store))) {
         Ok(result) => result,
         Err(payload) => {
-            store.discard_plan();
+            let discard = catch_unwind(AssertUnwindSafe(|| store.discard_plan()));
             store.rollback(checkpoint);
-            resume_unwind(payload);
+            match discard {
+                Ok(()) => resume_unwind(payload),
+                Err(discard_payload) => resume_unwind(discard_payload),
+            }
         }
     }
 }

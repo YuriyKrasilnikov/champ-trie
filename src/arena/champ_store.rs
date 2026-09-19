@@ -277,13 +277,6 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
     }
 
     fn discard_plan(&mut self) {
-        // Truncating back to the length the entry buffer had when the
-        // running operation began drops both its own planned writes and,
-        // for a batch merge interrupted before it consumed every adopted
-        // entry, the ones still waiting there — leaving any entry an
-        // earlier commit displaced, still waiting on `drop_displaced`, in
-        // place.
-        self.entry_buffer.truncate(self.entry_buffer_floor);
         self.entry_targets.clear();
         self.fingerprint_patches.clear();
         self.node_patches.clear();
@@ -299,7 +292,10 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         // claims from the dead deque never precede earlier ones in
         // `death_seq`, so undoing them back to front, each to the dead
         // deque's own front in turn, reproduces the nondecreasing order the
-        // deque had before any of them was ever claimed.
+        // deque had before any of them was ever claimed. None of this runs
+        // user code, so it always completes before the buffered entries
+        // below are touched: a panicking destructor there can never skip
+        // this restoration.
         let budget = self.policy.dead_tracking_bytes;
         for claim in self.claimed_nodes.drain(..).rev() {
             self.reuse_nodes.restore_claim(claim, budget);
@@ -323,6 +319,22 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
             self.reused_in_plan_nodes.clear();
             self.reused_in_plan_entries.clear();
             self.reused_in_plan_children.clear();
+        }
+        // Only now, with every structural claim and scratch buffer already
+        // restored above by code that runs nothing of the user's, does this
+        // destroy the plan's own buffered entries: its own planned writes
+        // and, for a batch merge interrupted before it consumed every
+        // adopted entry, the ones still waiting there. One at a time, back
+        // to front, the same rule `drop_displaced` applies everywhere else:
+        // a destructor that panics leaves the rest — down to and including
+        // any entry an earlier commit displaced, still waiting on
+        // `drop_displaced` — right where it was, as cleanup debt for a
+        // later call, rather than skip the restoration above by running
+        // first.
+        while self.entry_buffer.len() > self.entry_buffer_floor {
+            if let Some(entry) = self.entry_buffer.pop_back() {
+                drop(entry);
+            }
         }
     }
 
