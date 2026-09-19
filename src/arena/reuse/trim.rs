@@ -30,6 +30,40 @@ struct ReconcileTarget {
     stretch_bound: Option<(Seq, usize)>,
 }
 
+/// The most recent `(live_from, newest_before(arena, live_from))` pair
+/// [`ReuseState::promote_suffix`] has read from the registry, shared across
+/// both the dead and the deferred pass of one reconcile: entries sharing a
+/// `live_from` — the common case, since every reuse settled between the
+/// same two checkpoint registrations carries the same one — share this
+/// answer too, so consecutive entries with the one just read need no
+/// query of their own.
+type LiveFromBoundMemo = Option<(Seq, Option<(Seq, usize)>)>;
+
+/// The newest held checkpoint strictly before `live_from`, together with
+/// its own saved length in `arena` — the [`needed`] input for whether a
+/// revived record's `live_from` alone still puts a checkpoint old enough
+/// in its audience. `Seq(0)` names nothing: no sequence number is smaller,
+/// so no query can ever find a checkpoint that old, and `memo` is read or
+/// written only for a nonzero `live_from`.
+fn live_from_bound(
+    memo: &mut LiveFromBoundMemo,
+    registry: &Registry,
+    arena: CheckpointArena,
+    live_from: Seq,
+) -> Option<(Seq, usize)> {
+    if live_from == Seq(0) {
+        return None;
+    }
+    if let Some((cached_from, cached_bound)) = *memo
+        && cached_from == live_from
+    {
+        return cached_bound;
+    }
+    let bound = registry.newest_before(arena, live_from);
+    *memo = Some((live_from, bound));
+    bound
+}
+
 impl<H: Handle> ReuseState<H> {
     /// Reconciles this state against a rollback to `target_seq`, restoring
     /// `truncated_len` (the target's own saved length in this arena, from
@@ -81,8 +115,11 @@ impl<H: Handle> ReuseState<H> {
             arena: checkpoint_arena,
             stretch_bound: registry.and_then(|r| r.newest_before(checkpoint_arena, next_seq)),
         };
-        let dead_visited = self.promote_suffix(&target, registry, budget, |s| &mut s.dead);
-        let deferred_visited = self.promote_suffix(&target, registry, budget, |s| &mut s.deferred);
+        let mut memo: LiveFromBoundMemo = None;
+        let dead_visited =
+            self.promote_suffix(&target, registry, budget, &mut memo, |s| &mut s.dead);
+        let deferred_visited =
+            self.promote_suffix(&target, registry, budget, &mut memo, |s| &mut s.deferred);
         self.demote_stale_live(&target, registry, budget);
         self.sweep(checkpoint_arena, registry);
         #[cfg(test)]
@@ -109,11 +146,21 @@ impl<H: Handle> ReuseState<H> {
     /// always at or past `target.next_seq`, could ever land inside
     /// `[death_seq, next_seq)` either, so recording it would cost bytes no
     /// query could ever need answered.
+    ///
+    /// The revived record itself is inserted only when it is still
+    /// needed: some checkpoint old enough — held strictly before its own
+    /// `live_from`, via `live_from_bound` and `memo` — still reaches this
+    /// position, or the closing stretch just decided above survives.
+    /// Otherwise every audience member already reads this position exactly
+    /// as the trivial default would, and inserting it would only file one
+    /// table entry per revived position for the next sweep step to throw
+    /// away.
     fn promote_suffix(
         &mut self,
         target: &ReconcileTarget,
         registry: Option<&Registry>,
         budget: usize,
+        memo: &mut LiveFromBoundMemo,
         field: impl Fn(&mut Self) -> &mut VecDeque<DeadBlock<H>>,
     ) -> usize {
         let mut visited = 0;
@@ -144,7 +191,13 @@ impl<H: Handle> ReuseState<H> {
                 if needed(target.stretch_bound, entry.death_seq, probe.slot()) {
                     gaps.push((entry.death_seq, target.next_seq));
                 }
-                self.live_history_insert(entry.handle, entry.live_from, gaps, budget);
+                let record_needed = registry.is_none_or(|r| {
+                    let bound = live_from_bound(memo, r, target.arena, entry.live_from);
+                    needed(bound, Seq(0), probe.slot()) || !gaps.is_empty()
+                });
+                if record_needed {
+                    self.live_history_insert(entry.handle, entry.live_from, gaps, budget);
+                }
             } else {
                 if !gaps.is_empty() {
                     self.set_dead_gaps(probe, gaps, budget);

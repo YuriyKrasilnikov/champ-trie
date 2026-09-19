@@ -19,6 +19,7 @@ mod equality;
 mod inplace;
 mod live_history_bound;
 mod live_history_rollback_scale;
+mod mass_revival_needed;
 mod memory_policy;
 mod memory_report;
 mod nfr;
