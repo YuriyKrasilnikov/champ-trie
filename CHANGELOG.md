@@ -140,13 +140,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of rotating it back into the dead deque, both stay in
   nondecreasing death order, so discarded entries are always a suffix of
   one or the other, found by popping from the back. `rollback` and
-  `try_rollback` are O(q + k + (d + s)(log n + log H) + g log H): d = dead
+  `try_rollback` are O(q + k + (d + s)(log n + log H) + G): d = dead
   entries in the walked suffix, s = live-history records demoted back to
-  dead, n = the size of the live-history table, g = live-history records
-  that carry a stretch, each re-examined whether or not the rollback
-  demotes it. Ten rollbacks to a checkpoint taken after 100 000
-  protected overwrites under an older, still-held checkpoint visit zero of
-  those older dead entries.
+  dead and appended to the dead deque, n = the size of the live-history
+  table, G = the stretches its records carry, each compared with the
+  target and asked of the registry only on the first rollback after a
+  checkpoint has left the held set. A block that dies or is reused runs
+  one step of live-history upkeep over at most eight records, and none
+  between two departures of a checkpoint. Ten rollbacks to a checkpoint
+  taken after 100 000 protected overwrites under an older, still-held
+  checkpoint visit zero of those older dead entries.
 - A batch or single-key write plan checks that no two planned writes into
   the same arena name the same slot, using one bit per slot: a repeat is
   rejected wherever it sits among interleaved writes, and every bit a

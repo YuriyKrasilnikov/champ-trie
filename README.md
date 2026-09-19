@@ -51,10 +51,9 @@ covers their slots, and copies them when one does; the copies land above
 every checkpoint, so a checkpoint costs at most one copy per node touched
 afterwards. `checkpoint` and releasing its handle are O(log H) in H, the
 checkpoints currently held; `rollback` is O(q + k + (d + s)(log n + log H) +
-g log H) for q discarded checkpoints, k truncated items, d dead entries in
-the walked suffix, s live-history records demoted back to dead, n the size
-of the live-history table and g the live-history records that carry a
-stretch. A checkpoint
+G) for q discarded checkpoints, k truncated items, d dead entries in the
+walked suffix, s live-history records demoted back to dead, n the size of
+the live-history table and G the stretches its records carry. A checkpoint
 stays valid for as long as its saved arena prefix is untouched, so rolling
 back to an inner checkpoint and later rolling back further to an earlier,
 outer one is supported; a checkpoint on a branch a rollback or whole-map
@@ -274,14 +273,14 @@ their structural canonicality is modulo collision-entry permutation.
 | Operation | Time | Notes |
 |-----------|------|-------|
 | `get` | O(d + c) | `d ≤ 13` routed inner levels; `c` entries inspected in a selected full-hash collision bucket |
-| `insert` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; collision-bucket scan; each of the D nodes or entry/child blocks copied below the front settles against the checkpoint registry in O(log H); D ≤ 2d + 1 for a single key |
-| `remove` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; inlining; collision-bucket scan; same per-block registry settlement as `insert`, D ≤ 2d + 1 for a single key |
+| `insert` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; collision-bucket scan; each of the D nodes or entry/child blocks copied below the front settles against the checkpoint registry in O(log H); D ≤ 2d + 1 for a single key; every block that dies or is reused also runs one bounded step of live-history upkeep — at most eight records, none at all between two departures of a checkpoint; amortized: a free-list handle a rollback's truncation left stale is discarded when an allocation meets it, and the first plan after an arena has grown clears its distinctness bitmap, one word per 64 slots |
+| `remove` | O(d + c + D log H) | route rewritten in place above the checkpoint front, copied below it; inlining; collision-bucket scan; same per-block registry settlement as `insert`, D ≤ 2d + 1 for a single key; every block that dies or is reused also runs one bounded step of live-history upkeep — at most eight records, none at all between two departures of a checkpoint; amortized: a free-list handle a rollback's truncation left stale is discarded when an allocation meets it, and the first plan after an arena has grown clears its distinctness bitmap, one word per 64 slots |
 | `adhash` | O(1) | incrementally maintained |
 | `checkpoint` | O(log H) | saves three arena cursors and fixed map metadata, appends one registry record and one entry to its ordered set of held sequence numbers; H = checkpoints currently held |
 | checkpoint handle drop | O(log H) | releases the registry record; removes its sequence number from the ordered set when the record leaves the held list |
-| `rollback` | O(q + k + (d + s)(log n + log H) + g log H) | q = checkpoints the rollback discards, k = items truncated, one ordered-set split removes the discarded checkpoints' sequence numbers at once; d = dead entries in the walked suffix of the dead and deferred deques, each kept in nondecreasing death order; s = live-history records demoted back to dead, n = the size of the live-history table, each of the d + s entries costing one table operation and one registry probe; g = live-history records that carry a stretch, every one of them re-examined against the registry whether or not this rollback demotes it — a record carries a stretch only while a checkpoint registered between a death and the revival that ended it is still held; validation and registry work do not otherwise depend on how many checkpoints were ever taken |
+| `rollback` | O(q + k + (d + s)(log n + log H) + G) | q = checkpoints the rollback discards, k = items truncated, one ordered-set split removes the discarded checkpoints' sequence numbers at once; d = dead entries in the walked suffix of the dead and deferred deques, each kept in nondecreasing death order; s = live-history records demoted back to dead, appended to the dead deque, n = the size of the live-history table, each of the d + s entries costing one table operation and one registry probe; G = stretches carried by live-history records, every one compared with the target, and asked of the registry (G log H) only on the first rollback after a checkpoint has left the held set — a record carries a stretch only while a checkpoint registered between a death and the revival that ended it is still held; validation and registry work do not otherwise depend on how many checkpoints were ever taken |
 | `validate_checkpoint` | O(1) | checks the three saved arena cursors and the registry record, mutates nothing |
-| `try_rollback` | O(q + k + (d + s)(log n + log H) + g log H) | validated rollback; a rejected checkpoint is returned as an error |
+| `try_rollback` | O(q + k + (d + s)(log n + log H) + G) | validated rollback; a rejected checkpoint is returned as an error |
 | `memory_report` | O(n + T) | walks the live trie; allocated and capacity counts are O(1); T = tracked dead and free handles, each validated against its arena |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
