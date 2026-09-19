@@ -285,7 +285,7 @@ their structural canonicality is modulo collision-entry permutation.
 | `memory_report` | O(n + T) | walks the live trie; allocated and capacity counts are O(1); T = tracked dead and free handles, each validated against its arena |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
-| `eq` | O(1) best case, O(n log n) worst case | short-circuits on a length or `adhash` mismatch; otherwise looks up every key of one map in the other |
+| `eq` | O(1) best case, O(n (d + c)) worst case | short-circuits on a length or `adhash` mismatch; otherwise looks up every key of one map in the other, each lookup costing `d + c` as `get` does; quadratic when every key of the n shares one collision bucket |
 | `hash` | O(1) | folds the incrementally maintained `adhash` and `len` |
 
 For collision-free routes the trie has at most 13 routed inner levels. Keys
@@ -316,11 +316,16 @@ required so value comparison is itself an equivalence relation, making
 `FromIterator<(K, V)>`, `Extend<(K, V)>`, `Index<&K>`, `PartialEq`, `Eq`,
 `Hash`, and `IntoIterator` for `&map` (yields `(&K, &V)`). The iterator this
 yields, `Iter`, implements `Debug` itself, printing its type name and how
-many pairs remain, so it needs neither `K: Debug` nor `V: Debug`. Equality
-compares content — the same length and, for every key, an equal value on
-both sides — independent of insertion order and of checkpoint or rollback
-history; `Hash` folds `adhash` together with `len`, so equal maps always
-hash equally.
+many pairs remain, so it needs neither `K: Debug` nor `V: Debug`. Two maps
+are equal when they have the same length, the same content fingerprint and
+every key of one maps to an equal value in the other; each entry's share of
+the fingerprint is captured when its value was last inserted or replaced.
+Changing, while a value is in the map, anything that value's own `Eq` or
+`Hash` observes is a logic error, exactly as the standard library documents
+for the keys of its own maps: the result of `eq` and `hash` on such a map is
+unspecified, never undefined behavior and never a panic. Insertion order,
+checkpoints and rollbacks play no part; `Hash` folds `adhash` together with
+`len`, so equal maps always hash equally.
 
 ## Limitations
 

@@ -1,5 +1,6 @@
 //! Content equality and hash consistency for `ChampMap` and `ChampMapSync`.
 
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -9,6 +10,53 @@ fn hash_of<T: Hash>(value: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+/// A value whose `Eq` and `Hash` read a `Cell`, so mutating it in place
+/// through a shared reference changes what those observe without the map
+/// ever being told.
+#[derive(Clone, Debug)]
+struct CellValue(Cell<u64>);
+
+impl PartialEq for CellValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Eq for CellValue {}
+
+impl Hash for CellValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.get().hash(state);
+    }
+}
+
+/// Mutating a stored value's `Eq`/`Hash`-observed state in place, through
+/// shared mutability, while it is in the map is a logic error whose result
+/// is documented as unspecified — never undefined behavior, never a panic.
+/// The map itself stays usable, and it never breaks the one guarantee
+/// `PartialEq` and `Hash` must keep together: whenever two maps compare
+/// equal, they hash equally too.
+#[test]
+fn mutating_a_stored_value_in_place_leaves_the_map_usable() {
+    let mut a: ChampMap<u64, CellValue> = ChampMap::new();
+    let mut b: ChampMap<u64, CellValue> = ChampMap::new();
+    a.insert(1, CellValue(Cell::new(10)));
+    b.insert(1, CellValue(Cell::new(20)));
+
+    a.get(&1).unwrap().0.set(20);
+
+    assert_eq!(a.len(), 1);
+    assert_eq!(b.len(), 1);
+    assert_eq!(a.get(&1).unwrap().0.get(), 20);
+    // The comparison result itself is unspecified here (the map's stored
+    // fingerprint no longer matches the mutated value), so this does not
+    // assert `a == b` or `a != b` — only that whichever it reports, hashing
+    // agrees with it.
+    if a == b {
+        assert_eq!(hash_of(&a), hash_of(&b));
+    }
 }
 
 #[test]
