@@ -23,11 +23,12 @@ use super::{AmongEqualDeaths, DeadBlock, Handle, ReuseState};
 /// together with its own saved length — the one query
 /// [`promote_suffix`](ReuseState::promote_suffix) needs for every closing
 /// stretch it might record, read once for the whole reconcile rather than
-/// once per entry.
+/// once per entry — and the release epoch all of it was read at.
 struct ReconcileTarget {
     target_seq: Seq,
     truncated_len: usize,
     next_seq: Seq,
+    epoch: u64,
     arena: CheckpointArena,
     stretch_bound: Option<(Seq, usize)>,
 }
@@ -80,6 +81,7 @@ impl<H: Handle> ReuseState<H> {
             target_seq,
             truncated_len,
             next_seq,
+            epoch,
             arena: checkpoint_arena,
             stretch_bound: registry.and_then(|r| r.newest_before(checkpoint_arena, next_seq)),
         };
@@ -204,7 +206,13 @@ impl<H: Handle> ReuseState<H> {
     /// one whose (pruned) stretches cover it, checked only among the
     /// entries `gapped` names — and rebuilds each as a dead entry, or frees
     /// it when no held checkpoint's saved length reaches its position any
-    /// more. A rebuilt entry's own `death_seq` is this rollback's own
+    /// more. The stretches `gapped` names are pruned first, but only once
+    /// per release epoch: a stretch loses its audience only when a
+    /// checkpoint leaves the held list, so repeating that walk at one epoch
+    /// could only find again exactly what the walk before it already found.
+    /// Whether a stretch covers `target_seq` is still asked of every one of
+    /// them, which needs no registry at all. A rebuilt entry's own
+    /// `death_seq` is this rollback's own
     /// moment, at or past every `death_seq` the dead deque already holds, so
     /// the place the deque's nondecreasing order leaves it is the back
     /// (see [`AmongEqualDeaths::Behind`]) and no entry has to move aside,
@@ -241,17 +249,24 @@ impl<H: Handle> ReuseState<H> {
             self.reconcile_visited +=
                 u64::try_from(stale.len() + gapped.len()).expect("a step count fits u64");
         }
+        let prune_stretches = self.gapped_pruned_epoch != Some(target.epoch);
         for probe in gapped {
-            let Some(has_gaps) = self.prune_live_gaps(probe, registry, target.arena) else {
+            if prune_stretches
+                && self
+                    .prune_live_gaps(probe, registry, target.arena)
+                    .is_none()
+            {
                 continue;
-            };
-            if has_gaps
-                && let Some(entry) = self.live_history.get(&probe)
+            }
+            if let Some(entry) = self.live_history.get(&probe)
                 && entry.live_from <= target.target_seq
                 && entry.gaps.contains(target.target_seq)
             {
                 stale.push((probe, true));
             }
+        }
+        if prune_stretches {
+            self.gapped_pruned_epoch = Some(target.epoch);
         }
         for (probe, from_stretch) in stale {
             let Some((handle, live_from, gaps)) = self.live_history_remove(probe) else {

@@ -258,6 +258,12 @@ pub(super) struct ReuseState<H: Handle> {
     /// scanned for, since most positions in `live_history` never accumulate
     /// one.
     gapped: BTreeSet<Idx<H::Item>>,
+    /// The release epoch the stretches `gapped` names were last pruned at,
+    /// so a rollback that follows another at one epoch asks the registry
+    /// nothing about them again: a stretch loses its audience only when a
+    /// checkpoint leaves the held list, and every stretch filed since that
+    /// pruning was pruned as it was filed.
+    gapped_pruned_epoch: Option<u64>,
     /// Where [`sweep`](Self::sweep) stands in its walk of `live_history`:
     /// the record it last examined, so the next call resumes after it
     /// rather than starting from the front — a record a held checkpoint
@@ -343,6 +349,7 @@ impl<H: Handle> ReuseState<H> {
             live_history: BTreeMap::new(),
             live_from_index: BTreeMap::new(),
             gapped: BTreeSet::new(),
+            gapped_pruned_epoch: None,
             sweep: SweepLap::new(),
             tracked_bytes: 0,
             #[cfg(test)]

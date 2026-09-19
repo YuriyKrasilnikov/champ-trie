@@ -235,3 +235,61 @@ fn pruning_a_live_entrys_stretch_credits_its_bytes_back() {
         "pruning the now-unneeded stretch in place must credit its bytes back"
     );
 }
+
+/// Registry locks the second of two rollback reconciles takes, both run at
+/// one release epoch over a table of `records` live entries, each carrying
+/// one stretch that neither covers the rollback target nor has lost its own
+/// audience. Every size passed here exceeds one sweep step, so the sweep
+/// each reconcile also runs costs both runs the same.
+fn locks_for_a_repeated_reconcile(records: usize) -> u64 {
+    let registry = Registry::new();
+    let target = registry.register(lens(records));
+    let _inside = registry.register(lens(records));
+    let _newest = registry.register(lens(records));
+
+    let mut arena: Arena<u64> = Arena::new();
+    let mut state: ReuseState<Idx<u64>> = ReuseState::new();
+    for _ in 0..records {
+        let handle = arena.alloc(0);
+        let gaps = DeadGaps(vec![(Seq(1), Seq(2))]);
+        state.live_history_insert(handle, Seq(0), gaps, usize::MAX);
+    }
+
+    state.discard_deaths_after(
+        target.seq(),
+        arena.len(),
+        NODES,
+        Some(&registry),
+        usize::MAX,
+    );
+    let before = registry.locks();
+    state.discard_deaths_after(
+        target.seq(),
+        arena.len(),
+        NODES,
+        Some(&registry),
+        usize::MAX,
+    );
+    assert_eq!(
+        state.live_history_len(),
+        records,
+        "every record is live under this target and keeps its stretch"
+    );
+    registry.locks() - before
+}
+
+/// A stretch stops being needed only when a checkpoint leaves the held
+/// list, so a rollback that follows another at one release epoch must not
+/// walk the stretch tables again: what it costs must not grow with how many
+/// records carry one.
+#[test]
+fn a_reconcile_repeated_at_one_epoch_costs_the_same_at_any_table_size() {
+    let small = locks_for_a_repeated_reconcile(16);
+    let large = locks_for_a_repeated_reconcile(64);
+    assert_eq!(
+        small, large,
+        "the second reconcile took {small} registry locks over 16 records \
+         and {large} over 64: it is walking stretches no release has \
+         touched since the first one pruned them"
+    );
+}
