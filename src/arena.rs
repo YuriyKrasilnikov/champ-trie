@@ -54,8 +54,9 @@ type DyingBlocks<T> = BTreeMap<usize, Vec<Block<T>>>;
 /// Each retained empty bucket costs its width key's `BTreeMap` node plus its
 /// `Vec`'s own reserved capacity, on top of whatever
 /// `MemoryPolicy::dead_tracking_bytes` already tracks: that ceiling bounds
-/// the dead deque's, the free lists' and the stretch tables' own entries,
-/// not the containers holding them.
+/// the dead deque's, the deferred deque's, the free lists', the stretch
+/// tables' and the live-history table's own entries, not the containers
+/// holding them.
 const EMPTY_BUCKET_RETENTION: usize = 32;
 /// A node handle a running plan has claimed from the persistent reuse state.
 type NodeClaim<K, V> = Claim<Idx<Node<K, V>>>;
@@ -473,8 +474,8 @@ impl<K, V> ChampArena<K, V> {
     }
 
     /// Bytes each arena's own dead-block and reuse bookkeeping occupies:
-    /// the dead deque, the free lists and the stretch tables that record
-    /// when a position last became live. Not slot counts — these are the
+    /// the dead deque, the deferred deque, the free lists, the stretch
+    /// tables and the live-history table. Not slot counts — these are the
     /// fields' own stack sizes times how many entries each arena holds,
     /// capped independently by [`MemoryPolicy::dead_tracking_bytes`].
     pub(crate) const fn dead_tracking_bytes(&self) -> ArenaCounts {
