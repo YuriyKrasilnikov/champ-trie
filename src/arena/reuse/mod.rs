@@ -283,15 +283,24 @@ pub(super) struct ReuseState<H: Handle> {
 /// Candidates [`try_reuse`](ReuseState::try_reuse) inspects at the head of
 /// the dead deque before giving up and asking the caller to allocate fresh.
 ///
-/// A checkpoint held only briefly, then released once a new one takes its
-/// place, leaves recent deaths dominating the head of the deque, still
-/// protected by whichever checkpoint is current; a budget of one or two
-/// candidates keeps finding those and moving them to the deferred deque
-/// without ever reaching an older, already free one behind them. Widening
-/// the budget
-/// costs a few more `held_in` probes per allocation that would otherwise
-/// have gone unsatisfied anyway; past this width the improvement flattens,
-/// so a further increase would only spend more work for less.
+/// Each inspection costs one registry probe, and a candidate found still
+/// protected moves to the deferred deque, so this width trades probes per
+/// allocation against reuse found behind a run of protected candidates. A
+/// checkpoint held only briefly, then released once a new one takes its
+/// place, leaves recent deaths at the head of the deque, still protected by
+/// whichever checkpoint is current; a width of one or two keeps finding
+/// those without ever reaching an older, already free candidate behind
+/// them. A checkpoint held for a long time is the opposite case: every
+/// death it protects stays a candidate for as long as it is held, the
+/// deferred deque hands all of them back whenever the dead deque runs
+/// empty, and each allocation spends part of this width on them again, so
+/// claimable candidates behind them can go uninspected. On a build of
+/// 100 000 keys, a checkpoint held from there on, and 300 further windows
+/// of 1000 inserts under a second, rolling checkpoint, this width leaves
+/// (3 143, 17, 813) claimable node, entry and child candidates uninspected
+/// and allocates 8.6 % more entry slots than a width of 64 does; measured
+/// on one host. The cost is bounded by what the held checkpoint protects,
+/// and it only ever delays reuse.
 const DEAD_INSPECTION_BUDGET: usize = 8;
 
 impl<H: Handle> ReuseState<H> {
