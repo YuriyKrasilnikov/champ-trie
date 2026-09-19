@@ -171,8 +171,8 @@ impl<K, V> ChampMap<K, V> {
         self.store.reconcile_visited()
     }
 
-    /// Candidates a sweep step has split off and examined, per arena,
-    /// summed over every call since construction.
+    /// Records a sweep step has examined, per arena, summed over every
+    /// call since construction.
     #[cfg(test)]
     pub(crate) fn sweep_visits(&self) -> (u64, u64, u64) {
         self.store.sweep_visits()

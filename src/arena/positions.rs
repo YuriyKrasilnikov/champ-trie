@@ -77,8 +77,8 @@ impl<K, V> ChampArena<K, V> {
         )
     }
 
-    /// Candidates a sweep step has split off and examined, per arena,
-    /// summed over every call since construction.
+    /// Records a sweep step has examined, per arena, summed over every
+    /// call since construction.
     pub(crate) fn sweep_visits(&self) -> (u64, u64, u64) {
         (
             self.reuse_nodes.sweep_visits(),

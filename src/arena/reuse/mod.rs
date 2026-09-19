@@ -249,9 +249,9 @@ pub(super) struct ReuseState<H: Handle> {
     /// The same membership as `live_history`, grouped by `live_from` and,
     /// inside one `live_from`, by slot number, so a rollback can find every
     /// position whose `live_from` is later than its own target with one
-    /// range query over the outer map, and inserting, removing or splitting
-    /// within one `live_from` costs O(log n) rather than a walk of the
-    /// whole bucket.
+    /// range query over the outer map, inserting or removing within one
+    /// `live_from` costs O(log n) rather than a walk of the whole group,
+    /// and [`sweep`](Self::sweep) has one order to resume its own walk in.
     live_from_index: BTreeMap<Seq, BTreeMap<usize, Idx<H::Item>>>,
     /// The positions in `live_history` currently carrying a nonempty
     /// stretch table: checked individually by a rollback, rather than
@@ -290,9 +290,9 @@ pub(super) struct ReuseState<H: Handle> {
     /// with the table.
     #[cfg(test)]
     reconcile_visited: u64,
-    /// Candidates [`sweep`](Self::sweep) has split off and examined so far,
-    /// summed over every call: the oracle a test checks against how much
-    /// work one sweep step actually does.
+    /// Records [`sweep`](Self::sweep) has examined so far, summed over
+    /// every call: the oracle a test checks against how much work one
+    /// sweep step actually does.
     #[cfg(test)]
     sweep_visits: u64,
     /// Entries an ordered reinsertion into the dead deque has had to shift
@@ -411,10 +411,11 @@ impl<H: Handle> ReuseState<H> {
         self.tracked_bytes += cost;
     }
 
-    /// Records `handle` as dead, protected by the checkpoints in `window =
-    /// (first, last, death_seq)` (see [`DeadBlock`]), or, when `window` is
-    /// `None`, free at once: the handle's position was already at or beyond
-    /// its arena's front, so no held checkpoint's saved length reaches it.
+    /// Records `handle` as dead, protected by the checkpoints in
+    /// `protection`'s own window `(first, last, death_seq)` (see
+    /// [`DeadBlock`]), or, when that window is `None`, free at once: the
+    /// handle's position was already at or beyond its arena's front, so no
+    /// held checkpoint's saved length reaches it.
     ///
     /// Consumes this position's own `live_history` entry, if any, into the
     /// new `DeadBlock`'s `live_from` and stretch table: a position

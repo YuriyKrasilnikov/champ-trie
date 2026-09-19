@@ -46,8 +46,8 @@ impl<H: Handle> ReuseState<H> {
         self.reconcile_visited
     }
 
-    /// Candidates [`sweep`](Self::sweep) has split off and examined so far,
-    /// summed over every call since construction.
+    /// Records [`sweep`](Self::sweep) has examined so far, summed over
+    /// every call since construction.
     pub(in crate::arena) const fn sweep_visits(&self) -> u64 {
         self.sweep_visits
     }
