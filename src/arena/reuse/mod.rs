@@ -61,10 +61,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use safe_bump::{Arena, Block, Idx};
 
+use crate::CheckpointArena;
 use crate::registry::{Registry, Seq};
 
 mod claim;
 mod gaps;
+mod history;
+#[cfg(test)]
+mod history_tests;
 #[cfg(test)]
 mod introspect;
 #[cfg(test)]
@@ -72,6 +76,7 @@ mod tests;
 mod trim;
 
 use gaps::{DeadGaps, dead_gaps_bytes, live_entry_bytes};
+use history::LiveEntry;
 
 /// A capability naming one already-allocated slot ([`Idx`]) or a contiguous
 /// run of them (a [`Block`]).
@@ -172,14 +177,6 @@ impl<H: Handle> Claim<H> {
     }
 }
 
-/// One position [`ReuseState::live_history`] currently reads as live.
-#[derive(Clone)]
-struct LiveEntry<H> {
-    handle: H,
-    live_from: Seq,
-    gaps: DeadGaps,
-}
-
 /// Per-arena bookkeeping of handles no longer reachable from the live trie,
 /// and of positions this state itself still needs to tell a future rollback
 /// apart from one another.
@@ -225,16 +222,23 @@ pub(super) struct ReuseState<H: Handle> {
     /// fresh stamp can never dequeue an entry left behind by an earlier,
     /// unrelated generation at the same position.
     live_history: BTreeMap<Idx<H::Item>, LiveEntry<H>>,
-    /// The same membership as `live_history`, grouped by `live_from`, so a
-    /// rollback can find every position whose `live_from` is later than its
-    /// own target — not live under it — with one range query instead of a
-    /// walk of every entry.
-    live_from_index: BTreeMap<Seq, Vec<Idx<H::Item>>>,
+    /// The same membership as `live_history`, grouped by `live_from` and,
+    /// inside one `live_from`, by slot number, so a rollback can find every
+    /// position whose `live_from` is later than its own target with one
+    /// range query over the outer map, and inserting, removing or splitting
+    /// within one `live_from` costs O(log n) rather than a walk of the
+    /// whole bucket.
+    live_from_index: BTreeMap<Seq, BTreeMap<usize, Idx<H::Item>>>,
     /// The positions in `live_history` currently carrying a nonempty
     /// stretch table: checked individually by a rollback, rather than
     /// scanned for, since most positions in `live_history` never accumulate
     /// one.
     gapped: BTreeSet<Idx<H::Item>>,
+    /// The last `live_from` bucket [`sweep`](Self::sweep) visited, so the
+    /// next call resumes after it rather than always starting from the
+    /// front: a bucket a held checkpoint still legitimately needs must not
+    /// be able to block every bucket behind it from ever being visited.
+    sweep_cursor: Option<Seq>,
     /// Running total [`tracking_bytes`](Self::tracking_bytes) returns:
     /// updated by the same amount as `dead`, `deferred`, `free`,
     /// `dead_gaps` or `live_history` on every push, pop or removal, so
@@ -246,6 +250,18 @@ pub(super) struct ReuseState<H: Handle> {
     /// production code.
     #[cfg(test)]
     discard_visited: u64,
+    /// `live_history` entries a rollback reconcile has examined so far —
+    /// candidates for demotion, whether or not it actually moved any of
+    /// them back to the dead deque — summed over every call: the oracle a
+    /// test checks stays a small constant per rollback rather than growing
+    /// with the table.
+    #[cfg(test)]
+    reconcile_visited: u64,
+    /// Candidates [`sweep`](Self::sweep) has split off and examined so far,
+    /// summed over every call: the oracle a test checks against how much
+    /// work one sweep step actually does.
+    #[cfg(test)]
+    sweep_visits: u64,
     /// Additions this state has turned away for exceeding `budget`, summed
     /// over every call: the oracle a test checks a randomized schedule's
     /// own accounting against, since a budget-driven refusal is the one
@@ -279,9 +295,14 @@ impl<H: Handle> ReuseState<H> {
             live_history: BTreeMap::new(),
             live_from_index: BTreeMap::new(),
             gapped: BTreeSet::new(),
+            sweep_cursor: None,
             tracked_bytes: 0,
             #[cfg(test)]
             discard_visited: 0,
+            #[cfg(test)]
+            reconcile_visited: 0,
+            #[cfg(test)]
+            sweep_visits: 0,
             #[cfg(test)]
             budget_evictions: 0,
         }
@@ -330,55 +351,6 @@ impl<H: Handle> ReuseState<H> {
         self.tracked_bytes += cost;
     }
 
-    /// Replaces `handle`'s own `live_history` entry outright, unless doing
-    /// so would push this state's tracking bytes past `budget`: a position
-    /// dropped here simply reads as live since before any checkpoint
-    /// existed at its next death, the same safe direction as every other
-    /// addition.
-    fn live_history_insert(&mut self, handle: H, live_from: Seq, gaps: DeadGaps, budget: usize) {
-        let probe = handle.probe();
-        self.live_history_remove(probe);
-        let cost = live_entry_bytes::<H>(gaps.len());
-        if self.tracked_bytes + cost > budget {
-            #[cfg(test)]
-            {
-                self.budget_evictions += 1;
-            }
-            return;
-        }
-        if !gaps.is_empty() {
-            self.gapped.insert(probe);
-        }
-        self.live_from_index
-            .entry(live_from)
-            .or_default()
-            .push(probe);
-        self.live_history.insert(
-            probe,
-            LiveEntry {
-                handle,
-                live_from,
-                gaps,
-            },
-        );
-        self.tracked_bytes += cost;
-    }
-
-    /// Removes `probe`'s own `live_history` entry, if any, crediting its
-    /// bytes back and returning its handle, `live_from` and stretch table.
-    fn live_history_remove(&mut self, probe: Idx<H::Item>) -> Option<(H, Seq, DeadGaps)> {
-        let entry = self.live_history.remove(&probe)?;
-        self.tracked_bytes -= live_entry_bytes::<H>(entry.gaps.len());
-        if let Some(group) = self.live_from_index.get_mut(&entry.live_from) {
-            group.retain(|&p| p != probe);
-            if group.is_empty() {
-                self.live_from_index.remove(&entry.live_from);
-            }
-        }
-        self.gapped.remove(&probe);
-        Some((entry.handle, entry.live_from, entry.gaps))
-    }
-
     /// Records `handle` as dead, protected by the checkpoints in `window =
     /// (first, last, death_seq)` (see [`DeadBlock`]), or, when `window` is
     /// `None`, free at once: the handle's position was already at or beyond
@@ -391,16 +363,16 @@ impl<H: Handle> ReuseState<H> {
     /// modulo the stretches it carries. A position with no such entry has
     /// been live since before any checkpoint existed, with no stretches.
     ///
-    /// Also advances [`prune_live_history_front`](Self::prune_live_history_front)
-    /// against `registry`'s current oldest held sequence number, the same
-    /// incremental sweep [`settle_claim`](Self::settle_claim) runs: a
+    /// Also runs one step of [`sweep`](Self::sweep) over `live_history`, the
+    /// same incremental step [`settle_claim`](Self::settle_claim) runs: a
     /// workload that never rolls back still wants `live_history` bounded by
-    /// however much of it is not yet provably live forever, not by however
-    /// many reuses have ever settled.
+    /// how much of it a held checkpoint could still ask about, not by
+    /// however many reuses have ever settled.
     pub(super) fn die(
         &mut self,
         handle: H,
         window: Option<DeathWindow>,
+        arena: CheckpointArena,
         registry: Option<&Registry>,
         budget: usize,
     ) {
@@ -413,45 +385,7 @@ impl<H: Handle> ReuseState<H> {
             None => self.push_free(handle, budget),
             Some(window) => self.push_dead(handle, window, live_from, gaps, budget),
         }
-        self.prune_live_history_front(registry.and_then(Registry::oldest_held_seq));
-    }
-
-    /// Pops the front of `live_from_index` while every position sharing that
-    /// `live_from` is provably live under every checkpoint that could ever
-    /// be held or created hereafter: `live_from` at or before `oldest_held`
-    /// — guaranteed by the loop's own front, since `live_from_index` is
-    /// ordered — and, for each such position, every one of its own
-    /// stretches ending at or before `oldest_held` too. `None` means no
-    /// checkpoint is held at all, so every position qualifies at once.
-    ///
-    /// Stops at the first `live_from` bucket holding a position not (yet)
-    /// provably so: such a position's own fate can only change by dying
-    /// outright, through [`die`](Self::die), or by `oldest_held` moving far
-    /// enough past its own stretches, so a later call resumes exactly where
-    /// this one left off. Amortized O(popped) per call, the same front-only
-    /// bound the deleted reuse-undo record itself kept.
-    fn prune_live_history_front(&mut self, oldest_held: Option<Seq>) {
-        while let Some(&live_from) = self.live_from_index.keys().next() {
-            if oldest_held.is_some_and(|oldest| live_from > oldest) {
-                break;
-            }
-            let positions = self.live_from_index[&live_from].clone();
-            let mut blocked = false;
-            for probe in positions {
-                let prunable = self
-                    .live_history
-                    .get(&probe)
-                    .is_some_and(|entry| entry.gaps.all_end_by(oldest_held));
-                if prunable {
-                    self.live_history_remove(probe);
-                } else {
-                    blocked = true;
-                }
-            }
-            if blocked {
-                break;
-            }
-        }
+        self.sweep(arena, registry);
     }
 
     /// Total slots held dead or free that are still part of `arena`: a

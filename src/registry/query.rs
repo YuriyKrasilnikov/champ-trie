@@ -147,15 +147,19 @@ impl Registry {
         self.locked(|slots| (slots.tail != NONE).then(|| slots.records[slots.tail].seq))
     }
 
-    /// Sequence number of the oldest held, undiscarded checkpoint, or
-    /// `None` when none is held. O(1).
-    ///
-    /// No sequence number below this one names a checkpoint any future
-    /// rollback could ever target, since a rollback only targets a
-    /// currently held checkpoint: bookkeeping keyed to a sequence number at
-    /// or below this one — a position's own stretches of dead sequence
-    /// numbers in particular — can be discarded once it falls behind it.
-    pub fn oldest_held_seq(&self) -> Option<Seq> {
-        self.locked(|slots| (slots.head != NONE).then(|| slots.records[slots.head].seq))
+    /// The registry's next sequence number, together with the newest held,
+    /// undiscarded checkpoint's own saved length in `arena` — `None` when
+    /// nothing is held. One lock acquisition serves both, where a caller
+    /// that needs them together would otherwise take the lock twice.
+    pub fn next_seq_and_newest_held(&self, arena: CheckpointArena) -> (Seq, Option<(Seq, usize)>) {
+        self.locked(|slots| {
+            let newest = (slots.tail != NONE).then(|| {
+                (
+                    slots.records[slots.tail].seq,
+                    arena_lens(slots.tail_lens(), arena),
+                )
+            });
+            (slots.next_seq, newest)
+        })
     }
 }

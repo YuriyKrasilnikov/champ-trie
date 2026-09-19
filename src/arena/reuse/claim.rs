@@ -7,9 +7,11 @@ use std::mem::size_of;
 
 use safe_bump::Arena;
 
+use crate::CheckpointArena;
 use crate::arena::EMPTY_BUCKET_RETENTION;
 use crate::registry::{Registry, Seq};
 
+use super::history::needed;
 use super::{Claim, DEAD_INSPECTION_BUDGET, DeadBlock, DeadGaps, DeathWindow, Handle, ReuseState};
 
 impl<H: Handle> ReuseState<H> {
@@ -219,29 +221,31 @@ impl<H: Handle> ReuseState<H> {
     /// Settles a claim [`try_reuse`] handed out once the plan that claimed it
     /// has published: the content this reuse just wrote is live from this
     /// exact moment on. Recorded in `live_history`, with no stretches of its
-    /// own yet, only when some checkpoint is currently held — with none
-    /// held, every checkpoint hereafter registers at or beyond this exact
-    /// moment, so the position already reads live for all of them with
-    /// nothing written down at all.
+    /// own yet, only when the newest held checkpoint's own saved length in
+    /// `arena` still reaches this position — one that cannot even name it
+    /// would read it exactly as the trivial default already does, recorded
+    /// or not.
     ///
-    /// Either way, also advances
-    /// [`prune_live_history_front`](Self::prune_live_history_front) against
-    /// the registry's current oldest held sequence number: the incremental
-    /// sweep a workload that never rolls back still needs to keep
-    /// `live_history` bounded by the reuses since the currently held
-    /// checkpoint, not by every reuse ever settled.
+    /// Either way, also runs one step of [`sweep`](Self::sweep) over
+    /// `live_history`: the incremental step a workload that never rolls
+    /// back still needs to keep it bounded by how much a held checkpoint
+    /// could still ask about, not by every reuse ever settled. One registry
+    /// lock serves the settling decision, and [`sweep`](Self::sweep) takes
+    /// at most one more.
     pub(in crate::arena) fn settle_claim(
         &mut self,
         claim: &Claim<H>,
+        arena: CheckpointArena,
         registry: Option<&Registry>,
         budget: usize,
     ) {
         let Some(registry) = registry else { return };
-        let oldest_held = registry.oldest_held_seq();
-        if oldest_held.is_some() {
-            self.live_history_insert(claim.handle, registry.next_seq(), DeadGaps::none(), budget);
+        let (next_seq, newest_held) = registry.next_seq_and_newest_held(arena);
+        let position = claim.handle.probe().slot();
+        if needed(newest_held, Seq(0), position) {
+            self.live_history_insert(claim.handle, next_seq, DeadGaps::none(), budget);
         }
-        self.prune_live_history_front(oldest_held);
+        self.sweep(arena, Some(registry));
     }
 
     /// Returns a claim [`try_reuse`] handed out to the structure it came

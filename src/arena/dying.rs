@@ -82,6 +82,7 @@ fn settle_dying<H, I>(
         reuse.die(
             handle,
             protecting_window(registry, arena, idx),
+            arena,
             registry,
             budget,
         );
@@ -274,13 +275,16 @@ impl<K, V> ChampArena<K, V> {
         // exact moment on, the same as an ordinary death recorded by
         // `settle_dying` marks the moment content stops being live.
         for claim in self.claimed_nodes.drain(..) {
-            self.reuse_nodes.settle_claim(&claim, registry, budget);
+            self.reuse_nodes
+                .settle_claim(&claim, CheckpointArena::Nodes, registry, budget);
         }
         for claim in self.claimed_entries.drain(..) {
-            self.reuse_entries.settle_claim(&claim, registry, budget);
+            self.reuse_entries
+                .settle_claim(&claim, CheckpointArena::Entries, registry, budget);
         }
         for claim in self.claimed_children.drain(..) {
-            self.reuse_children.settle_claim(&claim, registry, budget);
+            self.reuse_children
+                .settle_claim(&claim, CheckpointArena::Children, registry, budget);
         }
         // Every within-plan reuse this operation made is now published:
         // reading it is ordinary, no longer a within-plan hazard.

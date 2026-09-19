@@ -31,7 +31,7 @@ fn a_block_freed_once_per_width_leaves_one_bucket_per_live_width() {
 
     for width in 2..=64_usize {
         let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
-        state.die(block, None, None, usize::MAX);
+        state.die(block, None, CheckpointArena::Nodes, None, usize::MAX);
     }
 
     assert_eq!(
@@ -54,14 +54,14 @@ fn reclaiming_every_live_width_stays_within_the_retention_bound() {
 
     for width in 2..=64_usize {
         let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
-        state.die(block, None, None, usize::MAX);
+        state.die(block, None, CheckpointArena::Nodes, None, usize::MAX);
     }
 
     for width in (2..=64_usize).rev() {
         let claim = state
             .try_reuse(width, &arena, None, usize::MAX)
             .unwrap_or_else(|| panic!("width {width} must still be free"));
-        state.settle_claim(&claim, None, usize::MAX);
+        state.settle_claim(&claim, CheckpointArena::Nodes, None, usize::MAX);
     }
 
     assert!(
@@ -87,7 +87,7 @@ fn a_growing_then_shrinking_bucket_stays_within_the_retention_bound() {
 
     for width in 2..=MAX_WIDTH {
         let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
-        state.die(block, None, None, usize::MAX);
+        state.die(block, None, CheckpointArena::Nodes, None, usize::MAX);
     }
 
     let mut live_widths = MAX_WIDTH - 1;
@@ -95,7 +95,7 @@ fn a_growing_then_shrinking_bucket_stays_within_the_retention_bound() {
         let claim = state
             .try_reuse(width, &arena, None, usize::MAX)
             .unwrap_or_else(|| panic!("width {width} must still be free"));
-        state.settle_claim(&claim, None, usize::MAX);
+        state.settle_claim(&claim, CheckpointArena::Nodes, None, usize::MAX);
         live_widths -= 1;
 
         let bucket_count = state.free_width_bucket_count();
@@ -153,14 +153,20 @@ fn reuse_state_counters_match_a_recount_after_every_step() {
             0 => {
                 let width = 1 + rng.below(48);
                 let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
-                state.die(block, None, None, budget);
+                state.die(block, None, CheckpointArena::Nodes, None, budget);
             }
             1 => {
                 let width = 1 + rng.below(48);
                 let block = arena.alloc_block(std::iter::repeat_n(0_u64, width));
                 let seq = Seq(next_seq);
                 next_seq += 1;
-                state.die(block, Some((seq, seq, seq)), None, budget);
+                state.die(
+                    block,
+                    Some((seq, seq, seq)),
+                    CheckpointArena::Nodes,
+                    None,
+                    budget,
+                );
             }
             2 => {
                 let width = 1 + rng.below(48);
@@ -174,7 +180,7 @@ fn reuse_state_counters_match_a_recount_after_every_step() {
             }
             4 if !pending.is_empty() => {
                 let claim = pending.remove(rng.below(pending.len()));
-                state.settle_claim(&claim, None, budget);
+                state.settle_claim(&claim, CheckpointArena::Nodes, None, budget);
             }
             5 => {
                 state.discard_deaths_after(
@@ -227,7 +233,13 @@ fn a_restored_dead_claim_returns_to_the_head_of_the_queue() {
 
     for _ in 0..33 {
         let handle = arena.alloc(0);
-        state.die(handle, Some(window), None, usize::MAX);
+        state.die(
+            handle,
+            Some(window),
+            CheckpointArena::Nodes,
+            None,
+            usize::MAX,
+        );
     }
 
     let before = state.dead_order();
@@ -268,10 +280,10 @@ fn a_repeatedly_restored_matching_claim_settles_by_the_documented_bound() {
     let window = (Seq(0), Seq(0), Seq(1));
 
     let one = arena.alloc_block(std::iter::repeat_n(0_u64, 1));
-    state.die(one, Some(window), None, usize::MAX);
+    state.die(one, Some(window), CheckpointArena::Nodes, None, usize::MAX);
     for _ in 0..31 {
         let two = arena.alloc_block(std::iter::repeat_n(0_u64, 2));
-        state.die(two, Some(window), None, usize::MAX);
+        state.die(two, Some(window), CheckpointArena::Nodes, None, usize::MAX);
     }
     assert_eq!(state.dead_order().len(), 32);
 
@@ -321,6 +333,7 @@ fn a_restored_claim_keeps_the_dead_deque_in_death_seq_order() {
     state.die(
         older,
         Some((ticket.seq(), ticket.seq(), Seq(1))),
+        CheckpointArena::Nodes,
         Some(&registry),
         usize::MAX,
     );
@@ -328,6 +341,7 @@ fn a_restored_claim_keeps_the_dead_deque_in_death_seq_order() {
     state.die(
         newer,
         Some((Seq(5), Seq(5), Seq(2))),
+        CheckpointArena::Nodes,
         Some(&registry),
         usize::MAX,
     );

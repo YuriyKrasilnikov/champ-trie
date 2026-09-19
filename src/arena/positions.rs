@@ -66,6 +66,27 @@ impl<K, V> ChampArena<K, V> {
         )
     }
 
+    /// `live_history` entries a rollback reconcile has examined as
+    /// candidates for demotion, per arena, summed over every rollback since
+    /// construction.
+    pub(crate) fn reconcile_visited(&self) -> (u64, u64, u64) {
+        (
+            self.reuse_nodes.reconcile_visited(),
+            self.reuse_entries.reconcile_visited(),
+            self.reuse_children.reconcile_visited(),
+        )
+    }
+
+    /// Candidates a sweep step has split off and examined, per arena,
+    /// summed over every call since construction.
+    pub(crate) fn sweep_visits(&self) -> (u64, u64, u64) {
+        (
+            self.reuse_nodes.sweep_visits(),
+            self.reuse_entries.sweep_visits(),
+            self.reuse_children.sweep_visits(),
+        )
+    }
+
     /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
     /// entries then children: the oracle a test checks the documented
     /// `⌈reserved / 64⌉`-plus-minimum bound against.

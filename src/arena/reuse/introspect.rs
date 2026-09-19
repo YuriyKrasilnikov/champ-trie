@@ -34,6 +34,19 @@ impl<H: Handle> ReuseState<H> {
         self.discard_visited
     }
 
+    /// `live_history` entries a rollback reconcile has examined as
+    /// candidates for demotion so far, summed over every call since
+    /// construction.
+    pub(in crate::arena) const fn reconcile_visited(&self) -> u64 {
+        self.reconcile_visited
+    }
+
+    /// Candidates [`sweep`](Self::sweep) has split off and examined so far,
+    /// summed over every call since construction.
+    pub(in crate::arena) const fn sweep_visits(&self) -> u64 {
+        self.sweep_visits
+    }
+
     /// Additions this state has turned away for exceeding a budget, summed
     /// over every call since construction.
     pub(in crate::arena) const fn budget_evictions(&self) -> u64 {

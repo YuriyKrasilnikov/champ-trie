@@ -6,9 +6,11 @@ use std::mem::size_of;
 
 use safe_bump::Idx;
 
+use crate::CheckpointArena;
 use crate::registry::{Registry, Seq};
 
 use super::Handle;
+use super::history::needed;
 
 /// Logical byte cost of one dead entry's own out-of-line stretch table
 /// entry, holding `count` stretches.
@@ -62,23 +64,23 @@ impl DeadGaps {
         self.coalesce();
     }
 
-    /// Drops every stretch no held checkpoint's own sequence number falls
-    /// inside: lossless, since a rollback only ever targets a sequence
-    /// number some currently held checkpoint already carries, and a
-    /// checkpoint registered after this call gets a sequence number no
-    /// stretch already recorded here can name.
-    pub(super) fn prune(&mut self, registry: Option<&Registry>) {
+    /// Drops every stretch no checkpoint in its audience still holds:
+    /// lossless, since a rollback only ever targets a sequence number some
+    /// currently held checkpoint already carries, and a checkpoint
+    /// registered after this call gets a sequence number no stretch already
+    /// recorded here can name. A stretch `[start, end)` has an audience
+    /// member exactly when the newest held checkpoint strictly before `end`
+    /// has a sequence number at or after `start` and a saved length in
+    /// `arena` past `position`.
+    pub(super) fn prune(
+        &mut self,
+        registry: Option<&Registry>,
+        arena: CheckpointArena,
+        position: usize,
+    ) {
         let Some(registry) = registry else { return };
         self.0
-            .retain(|&(start, end)| registry.held_in(start, Seq(end.0 - 1)));
-    }
-
-    /// Whether every stretch here ends at or before `oldest_held`, trivially
-    /// true when nothing is held at all: paired with the entry's own
-    /// `live_from` at or before `oldest_held` too, this means no checkpoint
-    /// currently held or created hereafter can ever land inside one.
-    pub(super) fn all_end_by(&self, oldest_held: Option<Seq>) -> bool {
-        oldest_held.is_none_or(|oldest| self.0.iter().all(|&(_, end)| end <= oldest))
+            .retain(|&(start, end)| needed(registry.newest_before(arena, end), start, position));
     }
 
     fn coalesce(&mut self) {

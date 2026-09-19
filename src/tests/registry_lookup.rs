@@ -1,5 +1,6 @@
-//! `Registry::newest_before`: which held checkpoint, if any, an audience
-//! test finds strictly before a given sequence number.
+//! `Registry::newest_before` and `next_seq_and_newest_held`: which held
+//! checkpoint, if any, a rollback reconcile's own audience test finds
+//! strictly before a given sequence number.
 
 use crate::registry::{Registry, Seq};
 use crate::{ArenaCounts, CheckpointArena};
@@ -40,5 +41,24 @@ fn newest_before_finds_the_newest_held_checkpoint_strictly_before_a_point() {
         Some((a.seq(), 5)),
         "once b is released, a is the newest held checkpoint left"
     );
+    registry.release(a);
+}
+
+#[test]
+fn next_seq_and_newest_held_answers_both_under_one_lock() {
+    let registry = Registry::new();
+    assert_eq!(
+        registry.next_seq_and_newest_held(CheckpointArena::Nodes),
+        (Seq(0), None)
+    );
+
+    let a = registry.register(ArenaCounts {
+        nodes: 7,
+        entries: 0,
+        children: 0,
+    });
+    let (next_seq, newest) = registry.next_seq_and_newest_held(CheckpointArena::Nodes);
+    assert_eq!(next_seq, Seq(a.seq().0 + 1));
+    assert_eq!(newest, Some((a.seq(), 7)));
     registry.release(a);
 }

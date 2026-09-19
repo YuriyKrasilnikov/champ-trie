@@ -8,7 +8,27 @@ use std::ops::Bound;
 use crate::CheckpointArena;
 use crate::registry::{Registry, Seq};
 
-use super::{DeadBlock, DeadGaps, Handle, ReuseState};
+use super::history::needed;
+use super::{DeadBlock, Handle, ReuseState};
+
+/// What one rollback reconcile needs everywhere below, gathered once so no
+/// pass here takes more than a handful of its own parameters: the target
+/// sequence number, its own saved length in `arena` (the truncation this
+/// same rollback is about to apply, read from the checkpoint being rolled
+/// back to rather than the arena, which still holds its pre-truncation
+/// length), the registry's next sequence number, `arena` itself, and the
+/// newest held checkpoint strictly before that next sequence number,
+/// together with its own saved length — the one query
+/// [`promote_suffix`](ReuseState::promote_suffix) needs for every closing
+/// stretch it might record, read once for the whole reconcile rather than
+/// once per entry.
+struct ReconcileTarget {
+    target_seq: Seq,
+    truncated_len: usize,
+    next_seq: Seq,
+    arena: CheckpointArena,
+    stretch_bound: Option<(Seq, usize)>,
+}
 
 impl<H: Handle> ReuseState<H> {
     /// Reconciles this state against a rollback to `target_seq`, restoring
@@ -25,25 +45,26 @@ impl<H: Handle> ReuseState<H> {
     /// death_seq`, and `target_seq` outside its own (pruned) stretches, is
     /// live under `target_seq` and moves to `live_history`, its own
     /// `live_from` carried forward and the lifetime this pass just closed —
-    /// `[death_seq, next_seq)` — folded into its stretches; one failing to
-    /// qualify stays, restoring its exact original position once the walk
-    /// ends. `live_history` itself is walked the other way: an entry whose
-    /// `live_from` is later than `target_seq` (found by one range query,
-    /// [`live_from_index`](ReuseState::live_from_index)), or whose stretches
-    /// (pruned first) cover it, is not live under `target_seq` after all,
-    /// and returns to the dead deque with `death_seq` set to this
-    /// rollback's own moment and a protection window rebuilt from the
-    /// checkpoints registry still holds — or to the free list, when none of
-    /// them reaches this far. Finally, a `live_history` entry whose
-    /// `live_from` is at or before the oldest checkpoint registry still
-    /// holds, with every one of its stretches ending at or before it too,
-    /// is dropped outright: every target any future rollback could ever
-    /// name is at or after that oldest sequence number, so no query could
-    /// ever tell such an entry apart from the trivial default `die` already
-    /// assumes for one it holds nothing about.
+    /// `[death_seq, next_seq)` — folded into its stretches when it is still
+    /// needed; one failing to qualify stays, restoring its exact original
+    /// position once the walk ends. `live_history` itself is walked the
+    /// other way: an entry whose `live_from` is later than `target_seq`
+    /// (found by one range query, [`live_from_index`](ReuseState::live_from_index)),
+    /// or whose stretches (pruned first) cover it, is not live under
+    /// `target_seq` after all, and returns to the dead deque with
+    /// `death_seq` set to this rollback's own moment and a protection
+    /// window rebuilt from the checkpoints registry still holds — or to the
+    /// free list, when none of them reaches this far. Finally,
+    /// [`sweep`](Self::sweep) runs once, the same bounded step
+    /// [`settle_claim`](Self::settle_claim) and [`die`](Self::die) run, so a
+    /// rollback also makes incremental progress retiring whatever
+    /// `live_history` no longer needs, rather than leaving that entirely to
+    /// later settles and deaths.
     ///
-    /// `next_seq` and `registry`'s oldest held sequence number are each
-    /// read once here, not once per entry either pass touches.
+    /// `next_seq` and the newest held checkpoint's own saved length in
+    /// `checkpoint_arena` (for the closing stretch every revival this call
+    /// promotes might need — see [`promote_suffix`](Self::promote_suffix))
+    /// are each read once here, not once per entry either pass touches.
     pub(in crate::arena) fn discard_deaths_after(
         &mut self,
         target_seq: Seq,
@@ -53,24 +74,17 @@ impl<H: Handle> ReuseState<H> {
         budget: usize,
     ) {
         let next_seq = registry.map_or(Seq(u64::MAX), Registry::next_seq);
-        let dead_visited =
-            self.promote_suffix(target_seq, truncated_len, next_seq, registry, budget, |s| {
-                &mut s.dead
-            });
-        let deferred_visited =
-            self.promote_suffix(target_seq, truncated_len, next_seq, registry, budget, |s| {
-                &mut s.deferred
-            });
-        self.demote_stale_live(
+        let target = ReconcileTarget {
             target_seq,
             truncated_len,
             next_seq,
-            checkpoint_arena,
-            registry,
-            budget,
-        );
-        let oldest_held = registry.and_then(Registry::oldest_held_seq);
-        self.prune_forever_live(oldest_held);
+            arena: checkpoint_arena,
+            stretch_bound: registry.and_then(|r| r.newest_before(checkpoint_arena, next_seq)),
+        };
+        let dead_visited = self.promote_suffix(&target, registry, budget, |s| &mut s.dead);
+        let deferred_visited = self.promote_suffix(&target, registry, budget, |s| &mut s.deferred);
+        self.demote_stale_live(&target, registry, budget);
+        self.sweep(checkpoint_arena, registry);
         #[cfg(test)]
         {
             self.discard_visited +=
@@ -85,11 +99,19 @@ impl<H: Handle> ReuseState<H> {
     /// `target_seq` into `live_history` and keeping the rest. Returns how
     /// many entries the walk popped, promoted or not — the cost this walk
     /// actually pays, since a kept entry does not end it.
+    ///
+    /// A promoted entry's closing stretch `[death_seq, next_seq)` is folded
+    /// in only when `target.stretch_bound` — the newest held checkpoint's
+    /// own (sequence number, saved length), found once by the caller for
+    /// `target.next_seq` rather than once per entry here — puts a
+    /// checkpoint old enough to still reach this position inside it:
+    /// otherwise no checkpoint created hereafter, whose sequence number is
+    /// always at or past `target.next_seq`, could ever land inside
+    /// `[death_seq, next_seq)` either, so recording it would cost bytes no
+    /// query could ever need answered.
     fn promote_suffix(
         &mut self,
-        target_seq: Seq,
-        truncated_len: usize,
-        next_seq: Seq,
+        target: &ReconcileTarget,
         registry: Option<&Registry>,
         budget: usize,
         field: impl Fn(&mut Self) -> &mut VecDeque<DeadBlock<H>>,
@@ -99,7 +121,7 @@ impl<H: Handle> ReuseState<H> {
         loop {
             let past_target = field(self)
                 .back()
-                .is_some_and(|back| back.death_seq > target_seq);
+                .is_some_and(|back| back.death_seq > target.target_seq);
             if !past_target {
                 break;
             }
@@ -108,7 +130,7 @@ impl<H: Handle> ReuseState<H> {
                 .expect("just confirmed a back entry past target_seq");
             visited += 1;
             let probe = entry.handle.probe();
-            if probe.slot() >= truncated_len {
+            if probe.slot() >= target.truncated_len {
                 // Gone with the truncation this same rollback is about to
                 // apply; nothing to re-file.
                 self.tracked_bytes -= size_of::<DeadBlock<H>>();
@@ -116,10 +138,12 @@ impl<H: Handle> ReuseState<H> {
                 continue;
             }
             let mut gaps = self.take_dead_gaps(probe);
-            gaps.prune(registry);
-            if entry.live_from <= target_seq && !gaps.contains(target_seq) {
+            gaps.prune(registry, target.arena, probe.slot());
+            if entry.live_from <= target.target_seq && !gaps.contains(target.target_seq) {
                 self.tracked_bytes -= size_of::<DeadBlock<H>>();
-                gaps.push((entry.death_seq, next_seq));
+                if needed(target.stretch_bound, entry.death_seq, probe.slot()) {
+                    gaps.push((entry.death_seq, target.next_seq));
+                }
                 self.live_history_insert(entry.handle, entry.live_from, gaps, budget);
             } else {
                 if !gaps.is_empty() {
@@ -144,32 +168,39 @@ impl<H: Handle> ReuseState<H> {
     /// `live_from` (every stretch closes a lifetime that began no earlier
     /// than it), so `target_seq < live_from` and `target_seq` inside a
     /// stretch never both hold for the same entry: the two passes below
-    /// never touch the same position twice.
+    /// never touch the same position twice. `gapped` names the rare
+    /// position carrying a stretch at all — a held checkpoint registered
+    /// between a death and the revival that closed it — so this walk stays
+    /// small however large `live_history` itself grows.
     fn demote_stale_live(
         &mut self,
-        target_seq: Seq,
-        truncated_len: usize,
-        next_seq: Seq,
-        checkpoint_arena: CheckpointArena,
+        target: &ReconcileTarget,
         registry: Option<&Registry>,
         budget: usize,
     ) {
         let Some(registry) = registry else { return };
         let mut stale = Vec::new();
-        for group in self
+        for (_, group) in self
             .live_from_index
-            .range((Bound::Excluded(target_seq), Bound::Unbounded))
+            .range((Bound::Excluded(target.target_seq), Bound::Unbounded))
         {
-            stale.extend(group.1.iter().copied());
+            stale.extend(group.values().copied());
         }
-        for probe in self.gapped.clone() {
+        let gapped: Vec<_> = self.gapped.iter().copied().collect();
+        #[cfg(test)]
+        {
+            self.reconcile_visited +=
+                u64::try_from(stale.len() + gapped.len()).expect("a step count fits u64");
+        }
+        for probe in gapped {
             let Some(entry) = self.live_history.get_mut(&probe) else {
                 continue;
             };
-            entry.gaps.prune(Some(registry));
+            entry.gaps.prune(Some(registry), target.arena, probe.slot());
             if entry.gaps.is_empty() {
                 self.gapped.remove(&probe);
-            } else if entry.live_from <= target_seq && entry.gaps.contains(target_seq) {
+            } else if entry.live_from <= target.target_seq && entry.gaps.contains(target.target_seq)
+            {
                 stale.push(probe);
             }
         }
@@ -177,12 +208,12 @@ impl<H: Handle> ReuseState<H> {
             let Some((handle, live_from, gaps)) = self.live_history_remove(probe) else {
                 continue;
             };
-            if probe.slot() >= truncated_len {
+            if probe.slot() >= target.truncated_len {
                 // Gone with the truncation this same rollback is about to
                 // apply.
                 continue;
             }
-            match registry.protection_at_or_after(checkpoint_arena, probe.slot(), live_from) {
+            match registry.protection_at_or_after(target.arena, probe.slot(), live_from) {
                 None => self.push_free(handle, budget),
                 Some((first, last, _)) => {
                     debug_assert!(
@@ -191,36 +222,13 @@ impl<H: Handle> ReuseState<H> {
                     );
                     self.push_dead_ordered(
                         handle,
-                        (first, last, next_seq),
+                        (first, last, target.next_seq),
                         live_from,
                         gaps,
                         budget,
                     );
                 }
             }
-        }
-    }
-
-    /// Drops every `live_history` entry no future rollback could ever tell
-    /// apart from the trivial default `die` assumes for one it holds
-    /// nothing about: `live_from` at or before `oldest_held`, and every
-    /// stretch ending at or before it too. `None` means no checkpoint is
-    /// held at all, so every entry qualifies — nothing could ever query
-    /// this state's history again until a new checkpoint exists, and any
-    /// such checkpoint's own sequence number is later than everything
-    /// recorded here already.
-    fn prune_forever_live(&mut self, oldest_held: Option<Seq>) {
-        let forever_live = |live_from: Seq, gaps: &DeadGaps| {
-            oldest_held.is_none_or(|oldest| live_from <= oldest) && gaps.all_end_by(oldest_held)
-        };
-        let stale: Vec<_> = self
-            .live_history
-            .iter()
-            .filter(|(_, entry)| forever_live(entry.live_from, &entry.gaps))
-            .map(|(&probe, _)| probe)
-            .collect();
-        for probe in stale {
-            self.live_history_remove(probe);
         }
     }
 

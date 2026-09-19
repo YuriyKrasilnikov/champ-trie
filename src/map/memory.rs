@@ -163,6 +163,21 @@ impl<K, V> ChampMap<K, V> {
         self.store.live_history_len()
     }
 
+    /// `live_history` entries a rollback reconcile has examined as
+    /// candidates for demotion, per arena, summed over every rollback since
+    /// construction.
+    #[cfg(test)]
+    pub(crate) fn reconcile_visited(&self) -> (u64, u64, u64) {
+        self.store.reconcile_visited()
+    }
+
+    /// Candidates a sweep step has split off and examined, per arena,
+    /// summed over every call since construction.
+    #[cfg(test)]
+    pub(crate) fn sweep_visits(&self) -> (u64, u64, u64) {
+        self.store.sweep_visits()
+    }
+
     /// Each distinctness bitmap's `(capacity, length)` in words, nodes then
     /// entries then children.
     #[cfg(test)]
