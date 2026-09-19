@@ -3,10 +3,10 @@
 //! never leave the map corrupted or refusing later reads and writes.
 //!
 //! `Registry::protection_at_or_after` answers, under one lock acquisition,
-//! the same question `undo_reuses_after` would otherwise need two separate
-//! calls for: a release landing between those two calls could make them
-//! disagree about which checkpoints still reach a reused position — proven
-//! deterministically, without any thread, by
+//! the same question `discard_deaths_after` would otherwise need two
+//! separate calls for: a release landing between those two calls could
+//! make them disagree about which checkpoints still reach a reused
+//! position — proven deterministically, without any thread, by
 //! `a_release_between_a_two_step_querys_two_reads_can_put_first_above_last`
 //! in the registry's own unit tests, which puts a release exactly between
 //! the two reads and shows the one-lock answer can never do the same. This

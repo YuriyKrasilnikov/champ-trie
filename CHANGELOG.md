@@ -107,9 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs 13.3x without reuse; a checkpoint held for the whole build
   allocates the same either way, since nothing below it is ever free to
   reuse; measured on one host with `examples/memprobe.rs`.
-- Tracking a dead block protected by a held checkpoint, or a completed
-  reuse for a rollback to undo, costs bytes of its own; each arena's dead
-  deque, free lists and reuse journal are capped by
+- Tracking a dead block protected by a held checkpoint, or a position's own
+  live-history record, costs bytes of its own; each arena's dead deque,
+  deferred deque, free lists and live-history table are capped by
   `MemoryPolicy::dead_tracking_bytes`, past which a death is left
   allocated but untracked instead — the arena keeps the same slot either
   way, only the bookkeeping for it is skipped. `MemoryReport` gains
@@ -118,8 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the end peaks at 783 MiB resident under the eight-mebibyte default,
   against 924 MiB with the cap disabled; a build releasing each
   checkpoint before the next one peaks at 72 MiB either way, since a
-  journal entry is discarded as soon as no held checkpoint could still
-  need it, well before any cap is reached; measured on one host with
+  live-history record is discarded as soon as no held checkpoint could
+  still need it, well before any cap is reached; measured on one host with
   `examples/memprobe.rs`. The eight-mebibyte default is the largest of
   three per-arena ceilings measured on the same held-checkpoint build
   whose resident peak stays at or under 807 MiB: 783 MiB at eight
@@ -136,8 +136,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of rotating it back into the dead deque, both stay in
   nondecreasing death order, so discarded entries are always a suffix of
   one or the other, found by popping from the back. `rollback` and
-  `try_rollback` are O(q + k + log H + d + u): d = dead entries discarded,
-  u = reuses undone. Ten rollbacks to a checkpoint taken after 100 000
+  `try_rollback` are O(q + k + log H + (d + s) log n + g): d = dead entries
+  in the walked suffix, s = live-history records demoted back to dead, n =
+  the size of the live-history table, g = of those s that carry a stretch
+  of their own. Ten rollbacks to a checkpoint taken after 100 000
   protected overwrites under an older, still-held checkpoint visit zero of
   those older dead entries.
 - A batch or single-key write plan checks that no two planned writes into

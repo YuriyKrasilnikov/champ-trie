@@ -50,10 +50,11 @@ mutation rewrites the nodes on its route in place when no live checkpoint
 covers their slots, and copies them when one does; the copies land above
 every checkpoint, so a checkpoint costs at most one copy per node touched
 afterwards. `checkpoint` and releasing its handle are O(log H) in H, the
-checkpoints currently held; `rollback` is O(q + k + log H + d + u) for q
-discarded checkpoints, k truncated items, d dead entries the rollback
-discards and u reuses it undoes — speculative mutations that can be
-undone. A checkpoint
+checkpoints currently held; `rollback` is O(q + k + log H + (d + s) log n +
+g) for q discarded checkpoints, k truncated items, d dead entries in the
+walked suffix, s live-history records demoted back to dead, n the size of
+the live-history table and g of those s carrying a stretch of their own. A
+checkpoint
 stays valid for as long as its saved arena prefix is untouched, so rolling
 back to an inner checkpoint and later rolling back further to an earlier,
 outer one is supported; a checkpoint on a branch a rollback or whole-map
@@ -278,9 +279,9 @@ their structural canonicality is modulo collision-entry permutation.
 | `adhash` | O(1) | incrementally maintained |
 | `checkpoint` | O(log H) | saves three arena cursors and fixed map metadata, appends one registry record and one entry to its ordered set of held sequence numbers; H = checkpoints currently held |
 | checkpoint handle drop | O(log H) | releases the registry record; removes its sequence number from the ordered set when the record leaves the held list |
-| `rollback` | O(q + k + log H + d + u) | q = checkpoints the rollback discards, k = items truncated, one ordered-set split removes the discarded checkpoints' sequence numbers at once; d = dead entries the rollback discards, from the back of the dead and deferred deques, each kept in nondecreasing death order; u = reuses it undoes, from the back of the reuse journal; validation and registry work do not otherwise depend on how many checkpoints were ever taken |
+| `rollback` | O(q + k + log H + (d + s) log n + g) | q = checkpoints the rollback discards, k = items truncated, one ordered-set split removes the discarded checkpoints' sequence numbers at once; d = dead entries in the walked suffix of the dead and deferred deques, each kept in nondecreasing death order; s = live-history records demoted back to dead, n = the size of the live-history table; g = of those s that carry a stretch of their own; validation and registry work do not otherwise depend on how many checkpoints were ever taken |
 | `validate_checkpoint` | O(1) | checks the three saved arena cursors and the registry record, mutates nothing |
-| `try_rollback` | O(q + k + log H + d + u) | validated rollback; a rejected checkpoint is returned as an error |
+| `try_rollback` | O(q + k + log H + (d + s) log n + g) | validated rollback; a rejected checkpoint is returned as an error |
 | `memory_report` | O(n + T) | walks the live trie; allocated and capacity counts are O(1); T = tracked dead and free handles, each validated against its arena |
 | `iter` | O(n) | eager DFS collect; currently also O(n) temporary pointer storage |
 | `len` | O(1) | tracked in map |
