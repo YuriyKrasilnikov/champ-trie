@@ -384,15 +384,21 @@ maps always hash equally.
   large batches, or lower it — `retained_scratch_bytes = 0` frees the
   scratch after every call — for a workload that mixes one large batch with
   many small ones.
-- **Displaced values**: overwriting a key whose slot no live checkpoint covers
-  drops the previous key and value at the end of that `insert` or
-  `batch_extend` call (an `insert` caller receives a clone of the old value),
-  so an overwrite pays for that destructor. Below a live checkpoint the
-  previous entry stays in the saved prefix until every checkpoint that could
-  still reach it is released and a later allocation of the same width
-  reuses its slot, which drops it at the end of that later call instead; one
-  that no allocation ever reuses stays until a rollback discards it, a
-  rebuild replaces it, or the map is dropped.
+- **Displaced values**: an overwrite that rewrites an entry's slot in place —
+  an `insert` of a key already in the map, or a `batch_extend` overwrite in a
+  block the same batch does not also grow — drops the previous key and value at
+  the end of that call when no live checkpoint covers the slot (an `insert`
+  caller receives a clone of the old value), so an overwrite pays for that
+  destructor. A block a write grows, shrinks or copies below a live checkpoint
+  is left behind whole, with the keys and values it held: the originals of the
+  entries cloned into the block that takes its place, the entry a `remove` took
+  out, and the previous entry of an overwrite a batch combined with growing the
+  same block. They stay until every checkpoint that could still reach the block
+  is released and a later allocation of the same width reuses its slots, which
+  drops them at the end of that later call; a block no allocation ever reuses
+  stays until a rollback discards it, a rebuild replaces it, or the map is
+  dropped. A value that owns a resource — a reference count, a handle — holds
+  it for that long.
 - **Hash collisions**: equal route hashes are handled correctly via collision
   nodes with linear search by `Eq`.
   A single 64-bit hash bucket holds up to `u32::MAX` colliding keys; every
