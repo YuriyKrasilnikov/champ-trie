@@ -111,12 +111,13 @@ pub struct ScratchCounts {
     /// the persistent reuse state, the same role as `claimed_nodes`.
     pub claimed_children: BufferCounts,
     /// Bytes reserved by a batch merge's per-depth entry and child buffers,
-    /// one pair per trie level; zero until the first batch that ever needs
-    /// one.
+    /// one pair per trie level, and the array of per-depth descriptors that
+    /// holds them; zero until the first batch that ever needs one.
     pub merge_scratch_bytes: usize,
     /// Bytes reserved by a freshly built subtree's per-depth entry and child
-    /// buffers, one pair per trie level; zero until the first build that
-    /// ever needs one.
+    /// buffers, one pair per trie level, and the array of per-depth
+    /// descriptors that holds them; zero until the first build that ever
+    /// needs one.
     pub build_scratch_bytes: usize,
 }
 

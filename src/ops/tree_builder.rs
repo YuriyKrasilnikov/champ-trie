@@ -186,7 +186,8 @@ impl<K, V> BuildScratch<K, V> {
         &mut self.levels[index]
     }
 
-    /// Bytes reserved by every level's inline-entry and child buffers.
+    /// Bytes reserved by every level's inline-entry and child buffers, and by
+    /// the array of per-depth descriptors that holds them.
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {
         self.levels
@@ -195,7 +196,8 @@ impl<K, V> BuildScratch<K, V> {
                 level.inline_entries.capacity() * std::mem::size_of::<Entry<K, V>>()
                     + level.children.capacity() * std::mem::size_of::<Idx<Node<K, V>>>()
             })
-            .sum()
+            .sum::<usize>()
+            + self.levels.capacity() * std::mem::size_of::<LevelBuildScratch<K, V>>()
     }
 }
 
@@ -327,4 +329,38 @@ where
         adhash,
     });
     NodeBuildOutcome { node, adhash }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `capacity_bytes` must count the `levels` array's own backing storage,
+    /// not only the buffers each level owns: an independent sum built here
+    /// straight from `capacity()` and `size_of`, never by calling
+    /// `capacity_bytes` on part of the pool, must equal it, and must exceed
+    /// the per-level buffers' own sum by at least one
+    /// `LevelBuildScratch<K, V>` per live trie depth.
+    #[test]
+    fn capacity_bytes_counts_the_level_array_itself() {
+        let scratch: BuildScratch<u32, u32> = BuildScratch::new();
+
+        let inner_sum: usize = scratch
+            .levels
+            .iter()
+            .map(|level| {
+                level.inline_entries.capacity() * std::mem::size_of::<Entry<u32, u32>>()
+                    + level.children.capacity() * std::mem::size_of::<Idx<Node<u32, u32>>>()
+            })
+            .sum();
+        let levels_array_bytes =
+            scratch.levels.capacity() * std::mem::size_of::<LevelBuildScratch<u32, u32>>();
+
+        assert_eq!(scratch.capacity_bytes(), inner_sum + levels_array_bytes);
+        assert!(
+            scratch.capacity_bytes()
+                >= inner_sum
+                    + scratch.levels.len() * std::mem::size_of::<LevelBuildScratch<u32, u32>>()
+        );
+    }
 }

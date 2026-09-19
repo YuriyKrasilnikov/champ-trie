@@ -132,8 +132,9 @@ impl<K, V> MergeScratch<K, V> {
         &mut self.subtree_entries
     }
 
-    /// Bytes reserved by every level's inline-entry and child buffers, and by
-    /// the collision-merge, growth-rebuild and subtree-entries buffers.
+    /// Bytes reserved by every level's inline-entry and child buffers, the
+    /// array of per-depth descriptors that holds them, and the
+    /// collision-merge, growth-rebuild and subtree-entries buffers.
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {
         self.levels
@@ -144,6 +145,7 @@ impl<K, V> MergeScratch<K, V> {
                     + level.child_changes.capacity() * mem::size_of::<(usize, Idx<Node<K, V>>)>()
             })
             .sum::<usize>()
+            + self.levels.capacity() * mem::size_of::<LevelScratch<K, V>>()
             + self.collision_changes.capacity() * mem::size_of::<(usize, Entry<K, V>)>()
             + self.collision_rebuilt.capacity() * mem::size_of::<Entry<K, V>>()
             + self.collision_incoming.capacity() * mem::size_of::<Entry<K, V>>()
@@ -268,5 +270,45 @@ impl<K, V> MergeCtx<K, V> {
     /// to reuse, consuming the context.
     pub fn finish<S: ChampStore<K, V>>(self, store: &mut S) {
         store.return_merge_scratch(self.scratch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `capacity_bytes` must count the `levels` array's own backing storage,
+    /// not only the buffers each level owns: an independent sum built here
+    /// straight from `capacity()` and `size_of`, never by calling
+    /// `capacity_bytes` on part of the pool, must equal it, and must exceed
+    /// the per-level buffers' own sum by at least one `LevelScratch<K, V>`
+    /// per live trie depth.
+    #[test]
+    fn capacity_bytes_counts_the_level_array_itself() {
+        let scratch: MergeScratch<u32, u32> = MergeScratch::new();
+
+        let inner_sum: usize = scratch
+            .levels
+            .iter()
+            .map(|level| {
+                level.inline_entries.capacity() * mem::size_of::<PendingInlineEntry<u32, u32>>()
+                    + level.children.capacity() * mem::size_of::<Idx<Node<u32, u32>>>()
+                    + level.child_changes.capacity()
+                        * mem::size_of::<(usize, Idx<Node<u32, u32>>)>()
+            })
+            .sum::<usize>()
+            + scratch.collision_changes.capacity() * mem::size_of::<(usize, Entry<u32, u32>)>()
+            + scratch.collision_rebuilt.capacity() * mem::size_of::<Entry<u32, u32>>()
+            + scratch.collision_incoming.capacity() * mem::size_of::<Entry<u32, u32>>()
+            + scratch.growth_rebuild.capacity() * mem::size_of::<Entry<u32, u32>>()
+            + scratch.subtree_entries.capacity() * mem::size_of::<PreparedEntry<u32, u32>>();
+        let levels_array_bytes =
+            scratch.levels.capacity() * mem::size_of::<LevelScratch<u32, u32>>();
+
+        assert_eq!(scratch.capacity_bytes(), inner_sum + levels_array_bytes);
+        assert!(
+            scratch.capacity_bytes()
+                >= inner_sum + scratch.levels.len() * mem::size_of::<LevelScratch<u32, u32>>()
+        );
     }
 }
