@@ -343,6 +343,15 @@ impl<K, V> ChampStore<K, V> for ChampArena<K, V> {
         }
     }
 
+    fn take_cleanup_debt(&mut self) -> VecDeque<Entry<K, V>> {
+        self.entry_buffer_floor = 0;
+        std::mem::take(&mut self.entry_buffer)
+    }
+
+    fn adopt_cleanup_debt(&mut self, debt: VecDeque<Entry<K, V>>) {
+        self.entry_buffer.extend(debt);
+    }
+
     fn checkpoint(&self) -> StoreCheckpoint<K, V> {
         StoreCheckpoint {
             nodes: self.nodes.checkpoint(),

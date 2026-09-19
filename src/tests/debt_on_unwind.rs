@@ -74,6 +74,7 @@ struct Tracked {
     ledger: Arc<Ledger>,
     armed_clone: Arc<AtomicBool>,
     armed_drop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
 }
 
 impl Tracked {
@@ -83,6 +84,7 @@ impl Tracked {
             ledger: Arc::clone(ledger),
             armed_clone: Arc::new(AtomicBool::new(false)),
             armed_drop: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -92,6 +94,11 @@ impl Tracked {
 
     fn arm_drop(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.armed_drop)
+    }
+
+    /// Reads `false` once this exact value has been destroyed.
+    fn alive(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.alive)
     }
 }
 
@@ -110,6 +117,7 @@ impl Hash for Tracked {
 
 impl Drop for Tracked {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
         self.ledger.values_dropped.fetch_add(1, Ordering::SeqCst);
         if std::thread::panicking() {
             self.ledger
@@ -272,4 +280,94 @@ fn a_superseded_panic_payload_is_destroyed_outside_the_unwind() {
     drop(map);
     let (made, dropped) = ledger.values();
     assert_eq!(made, dropped, "every value must be destroyed exactly once");
+}
+
+/// Keys of the map the debt witness below builds.
+const STRANDED: u64 = 8;
+
+/// A map whose every key has just been overwritten, with the value the
+/// drain pops first armed to panic: what it leaves behind is cleanup debt,
+/// one value per key that has not been destroyed yet. Returns the map and
+/// one arming switch per value still waiting there.
+fn map_owing_cleanup_debt(ledger: &Arc<Ledger>) -> (ChampMap<u64, Tracked>, Vec<Arc<AtomicBool>>) {
+    let mut map: ChampMap<u64, Tracked> = ChampMap::new();
+    let mut values = Vec::new();
+    // Every one of these is armed, so whichever the drain reaches first
+    // panics there and strands the rest, wherever in the buffer they sit.
+    map.batch_extend((0..STRANDED).map(|key| {
+        let value = Tracked::new(ledger);
+        let arm = value.arm_drop();
+        arm.store(true, Ordering::SeqCst);
+        values.push((arm, value.alive()));
+        (key, value)
+    }));
+
+    let overwrite = catch_unwind(AssertUnwindSafe(|| {
+        map.batch_extend((0..STRANDED).map(|key| (key, Tracked::new(ledger))));
+    }));
+    assert!(
+        overwrite.is_err(),
+        "the first displaced value the drain pops panics"
+    );
+    for (arm, _) in &values {
+        arm.store(false, Ordering::SeqCst);
+    }
+    let stranded: Vec<Arc<AtomicBool>> = values
+        .into_iter()
+        .filter(|(_, alive)| alive.load(Ordering::SeqCst))
+        .map(|(arm, _)| arm)
+        .collect();
+    assert_eq!(
+        map.displaced_len(),
+        stranded.len(),
+        "every displaced value but the one that panicked stays as cleanup debt"
+    );
+    assert!(stranded.len() > 1, "the debt must hold more than one value");
+    (map, stranded)
+}
+
+/// A whole-map rebuild retires the storage the map was using, cleanup debt
+/// and all. Dropping that storage would destroy every value still owed a
+/// destructor in one call; the debt belongs to the map that replaces it,
+/// where the ordinary drain takes it one value at a time. Checked with each
+/// debt position in turn armed to panic.
+#[test]
+fn a_rebuild_hands_its_cleanup_debt_to_the_storage_that_replaces_it() {
+    let positions = {
+        let ledger = Ledger::new();
+        let (_, arms) = map_owing_cleanup_debt(&ledger);
+        arms.len()
+    };
+    for position in 0..positions {
+        let ledger = Ledger::new();
+        let (mut map, arms) = map_owing_cleanup_debt(&ledger);
+        let owed = arms.len();
+        arms[position].store(true, Ordering::SeqCst);
+
+        let rebuilt = catch_unwind(AssertUnwindSafe(|| {
+            map.extend_rebuild_whole_map(std::iter::empty());
+        }));
+        assert!(
+            rebuilt.is_ok(),
+            "position {position}: handing the debt over runs no destructor of its own"
+        );
+        assert_eq!(
+            ledger.values_during_unwind(),
+            0,
+            "position {position}: a value owed a destructor was destroyed while a panic unwound"
+        );
+        assert_eq!(
+            map.displaced_len(),
+            owed,
+            "position {position}: the debt is the live map's to drain now"
+        );
+
+        arms[position].store(false, Ordering::SeqCst);
+        drop(map);
+        let (made, dropped) = ledger.values();
+        assert_eq!(
+            made, dropped,
+            "position {position}: every value must be destroyed exactly once"
+        );
+    }
 }

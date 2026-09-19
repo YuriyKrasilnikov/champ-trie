@@ -2,6 +2,7 @@
 
 use safe_bump::{Block, Checkpoint, Idx};
 use std::any::Any;
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::node::{Entry, Node};
@@ -153,6 +154,16 @@ pub trait ChampStore<K, V> {
 
     /// Drops every planned write of an operation that will not commit.
     fn discard_plan(&mut self);
+
+    /// Takes every value this store still owes a destructor to — what an
+    /// interrupted drain left waiting — out of it, leaving it owing none.
+    /// Moves the values; runs none of their own code.
+    fn take_cleanup_debt(&mut self) -> VecDeque<Entry<K, V>>;
+
+    /// Adds `debt` to what this store already owes, for the ordinary drain
+    /// to destroy one value at a time. Moves the values; runs none of their
+    /// own code.
+    fn adopt_cleanup_debt(&mut self, debt: VecDeque<Entry<K, V>>);
 
     /// Marks every node and block of the subtree rooted at `root`
     /// unreachable from the live trie. For a removal whose whole path

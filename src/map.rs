@@ -284,10 +284,18 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         }
 
         // Publish the complete replacement before dropping old user values.
-        let retired = std::mem::replace(&mut self.store, replacement);
+        let mut retired = std::mem::replace(&mut self.store, replacement);
         self.root = outcome.root;
         self.size = outcome.size;
         self.adhash = outcome.adhash;
+        // Whatever the retired storage still owed a destructor to is now the
+        // live map's own cleanup debt, handed over as a move of the values
+        // themselves: one drain of the live map takes them one at a time,
+        // where retiring them with the storage would destroy every one of
+        // them in the same call and let the first destructor that panics
+        // there take the rest with it.
+        let debt = retired.take_cleanup_debt();
+        self.store.adopt_cleanup_debt(debt);
         drop(retired);
     }
 
