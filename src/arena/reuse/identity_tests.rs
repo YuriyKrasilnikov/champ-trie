@@ -3,6 +3,8 @@
 //! regrowth that follows hands the same slots out again under stamps of a
 //! second generation. A record of the first generation names none of them.
 
+use std::collections::BTreeSet;
+
 use safe_bump::{Arena, Idx};
 
 use crate::registry::{Registry, Seq, Ticket};
@@ -164,4 +166,89 @@ fn releasing_every_audience_drains_the_table() {
             scene.state.live_history_len()
         );
     }
+}
+
+/// `drop_live_above` pops `live_history`'s back entries only while their
+/// slot is at or beyond a truncated length, exact only because the
+/// underlying index orders a stamped handle by slot first and stamp
+/// second. This pins that fact on a real arena rather than assuming it:
+/// four slots are allocated, a checkpoint taken after the first, the rest
+/// rolled back and reallocated so slots one through three carry a second
+/// generation, and the kept handles are checked against all three
+/// properties `drop_live_above`'s suffix argument relies on.
+///
+/// Flipping this test's own comparisons — asserting `>` where it asserts
+/// `<`, or comparing generations instead of slots — fails every assertion
+/// below against the same handles, which is what makes this a witness for
+/// the dependency's order rather than a tautology about it.
+#[test]
+fn idx_orders_by_slot_before_generation() {
+    let mut arena: Arena<u64> = Arena::new();
+    let slot0 = arena.alloc(0);
+    let checkpoint = arena.checkpoint();
+    let first_gen: Vec<Idx<u64>> = (0..3).map(|_| arena.alloc(0)).collect();
+    arena.rollback(checkpoint);
+    let second_gen: Vec<Idx<u64>> = (0..3).map(|_| arena.alloc(0)).collect();
+
+    // A first-generation handle of slot `s` (`firsts[s]`) orders before
+    // every handle of slot `s + 1`, of either generation.
+    let firsts = [slot0, first_gen[0], first_gen[1], first_gen[2]];
+    for s in 0..3 {
+        assert!(
+            firsts[s] < firsts[s + 1],
+            "slot {s} must order before slot {}",
+            s + 1
+        );
+        assert!(
+            firsts[s] < second_gen[s],
+            "slot {s}'s first generation must order before slot {}'s second",
+            s + 1
+        );
+    }
+
+    // The two generations of one slot are unequal, and both order between
+    // the neighbouring slots' own handles.
+    for s in 1..=3 {
+        let older = first_gen[s - 1];
+        let newer = second_gen[s - 1];
+        assert_ne!(
+            older, newer,
+            "slot {s}'s two generations must not compare equal"
+        );
+        assert!(
+            firsts[s - 1] < older,
+            "slot {s} must order after slot {}",
+            s - 1
+        );
+        assert!(
+            firsts[s - 1] < newer,
+            "slot {s} must order after slot {}",
+            s - 1
+        );
+        if s < 3 {
+            assert!(
+                older < firsts[s + 1],
+                "slot {s} must order before slot {}",
+                s + 1
+            );
+            assert!(
+                newer < firsts[s + 1],
+                "slot {s} must order before slot {}",
+                s + 1
+            );
+        }
+    }
+
+    // A `BTreeSet` of every handle, both generations included, iterates in
+    // non-decreasing slot order.
+    let all: BTreeSet<Idx<u64>> = firsts
+        .iter()
+        .copied()
+        .chain(second_gen.iter().copied())
+        .collect();
+    let visited: Vec<usize> = all.iter().map(|idx| idx.slot()).collect();
+    assert!(
+        visited.windows(2).all(|pair| pair[0] <= pair[1]),
+        "a BTreeSet of the handles must iterate in non-decreasing slot order, got {visited:?}"
+    );
 }

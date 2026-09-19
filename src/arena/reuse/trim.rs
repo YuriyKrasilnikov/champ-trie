@@ -113,9 +113,10 @@ impl<H: Handle> ReuseState<H> {
     /// position can still be waiting when an allocation is handed that
     /// position again under a new generation.
     ///
-    /// `live_history` is keyed by a stamped index ordered by slot first, so
-    /// the records at or beyond a length are exactly a suffix of it: this
-    /// costs one removal per record removed, never a pass over the table.
+    /// `live_history` is keyed by a stamped index ordered by slot first —
+    /// held by `idx_orders_by_slot_before_generation` — so the records at
+    /// or beyond a length are exactly a suffix of it: this costs one
+    /// removal per record removed, never a pass over the table.
     fn drop_live_above(&mut self, truncated_len: usize) {
         while let Some(&probe) = self.live_history.keys().next_back()
             && probe.slot() >= truncated_len
