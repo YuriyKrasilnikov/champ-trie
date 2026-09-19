@@ -177,6 +177,7 @@ fn check_reuse_accounting(map: &ChampMap<u64, u64>, seed: u64, step: u64) {
         children,
         "children",
     );
+    map.assert_reuse_index_matches_tables();
 }
 
 /// Applies one randomly chosen mutation to `map` and `model` together,

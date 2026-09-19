@@ -70,6 +70,8 @@ mod history;
 #[cfg(test)]
 mod history_tests;
 #[cfg(test)]
+mod identity_tests;
+#[cfg(test)]
 mod introspect;
 #[cfg(test)]
 pub(in crate::arena) mod regimes;
@@ -247,12 +249,19 @@ pub(super) struct ReuseState<H: Handle> {
     /// unrelated generation at the same position.
     live_history: BTreeMap<Idx<H::Item>, LiveEntry<H>>,
     /// The same membership as `live_history`, grouped by `live_from` and,
-    /// inside one `live_from`, by slot number, so a rollback can find every
-    /// position whose `live_from` is later than its own target with one
-    /// range query over the outer map, inserting or removing within one
-    /// `live_from` costs O(log n) rather than a walk of the whole group,
-    /// and [`sweep`](Self::sweep) has one order to resume its own walk in.
-    live_from_index: BTreeMap<Seq, BTreeMap<usize, Idx<H::Item>>>,
+    /// inside one `live_from`, in the order an `Idx` itself imposes — slot
+    /// first, then the stamp telling two generations of one slot apart — so
+    /// a rollback can find every position whose `live_from` is later than
+    /// its own target with one range query over the outer map, inserting or
+    /// removing within one `live_from` costs O(log n) rather than a walk of
+    /// the whole group, and [`sweep`](Self::sweep) has one order to resume
+    /// its own walk in.
+    ///
+    /// Keyed by the same stamped `Idx` `live_history` itself is keyed by, so
+    /// an index entry and the record it names are one record: a slot a
+    /// truncation and a later regrowth hand out again files an entry of its
+    /// own rather than taking over the entry of the generation before it.
+    live_from_index: BTreeMap<Seq, BTreeSet<Idx<H::Item>>>,
     /// The positions in `live_history` currently carrying a nonempty
     /// stretch table: checked individually by a rollback, rather than
     /// scanned for, since most positions in `live_history` never accumulate
@@ -271,7 +280,7 @@ pub(super) struct ReuseState<H: Handle> {
     /// behind it from ever being examined, and a group larger than one step
     /// must be crossed a step at a time — together with what the current
     /// lap of that walk has already proved.
-    sweep: SweepLap,
+    sweep: SweepLap<H::Item>,
     /// Running total [`tracking_bytes`](Self::tracking_bytes) returns:
     /// updated by the same amount as `dead`, `deferred`, `free`,
     /// `dead_gaps` or `live_history` on every push, pop or removal, so

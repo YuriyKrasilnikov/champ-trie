@@ -56,6 +56,14 @@ impl<K, V> ChampArena<K, V> {
         ]
     }
 
+    /// Asserts, in every arena, that a record of the live-history table and
+    /// the index entry naming it are one and the same record.
+    pub(crate) fn assert_reuse_index_matches_tables(&self) {
+        self.reuse_nodes.assert_index_matches_table();
+        self.reuse_entries.assert_index_matches_table();
+        self.reuse_children.assert_index_matches_table();
+    }
+
     /// Positions each arena currently records in `live_history`, nodes then
     /// entries then children.
     pub(crate) fn live_history_len(&self) -> (usize, usize, usize) {

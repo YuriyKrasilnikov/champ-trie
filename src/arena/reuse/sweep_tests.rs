@@ -46,6 +46,7 @@ fn table_kept_by_one_stretch(reach: usize) -> (Registry, Arena<u64>, ReuseState<
         state.live_history_insert(handle, Seq(0), gaps, usize::MAX);
     }
     assert_eq!(state.live_history_len(), RECORDS);
+    state.assert_index_matches_table();
     (registry, arena, state, holder)
 }
 
@@ -66,6 +67,7 @@ fn ten_sweep_calls_examine_at_most_ten_steps_worth_of_records() {
         state.sweep(NODES, Some(&registry), registry.release_epoch());
     }
 
+    state.assert_index_matches_table();
     let visits = state.sweep_visits();
     let allowed = 10 * u64::try_from(SWEEP_STEP).expect("a step width fits u64");
     assert!(
@@ -92,6 +94,7 @@ fn a_closed_lap_examines_nothing_until_the_epoch_moves() {
     for _ in 0..one_lap() {
         state.sweep(NODES, Some(&registry), epoch);
     }
+    state.assert_index_matches_table();
     assert_eq!(
         state.live_history_len(),
         RECORDS,
@@ -130,6 +133,7 @@ fn a_release_drains_the_table_within_one_further_lap() {
     for _ in 0..one_lap() {
         state.sweep(NODES, Some(&registry), epoch);
     }
+    state.assert_index_matches_table();
 
     assert_eq!(
         state.live_history_len(),
@@ -139,11 +143,32 @@ fn a_release_drains_the_table_within_one_further_lap() {
     );
 }
 
+/// Records one run of the scripted schedule below leaves behind, each named
+/// by where in that run's own allocation order its handle was taken: two
+/// runs allocate under stamps of their own, so the allocation each record
+/// names is what the two have in common, and it identifies a position more
+/// closely than its slot does.
+type ScriptedRecords = Vec<(usize, Seq, Vec<(Seq, Seq)>)>;
+
+/// Names every record of `snapshot` by its handle's place in `handles`.
+fn by_allocation(snapshot: &LiveHistorySnapshot<u64>, handles: &[Idx<u64>]) -> ScriptedRecords {
+    snapshot
+        .iter()
+        .map(|(probe, live_from, gaps)| {
+            let allocation = handles
+                .iter()
+                .position(|handle| handle == probe)
+                .expect("every record names an allocation of this run");
+            (allocation, *live_from, gaps.clone())
+        })
+        .collect()
+}
+
 /// One scripted sequence of deaths, claims, settles, registrations,
 /// releases and rollbacks, followed by enough further sweep calls for
 /// either walk to have examined the whole table: the records it leaves
 /// behind.
-fn scripted_table(idling: bool) -> LiveHistorySnapshot {
+fn scripted_table(idling: bool) -> ScriptedRecords {
     const SLOTS: usize = 64;
 
     let registry = Registry::new();
@@ -201,7 +226,8 @@ fn scripted_table(idling: bool) -> LiveHistorySnapshot {
     for _ in 0..(SLOTS / SWEEP_STEP + 2) {
         state.sweep(NODES, Some(&registry), epoch);
     }
-    state.live_history_snapshot()
+    state.assert_index_matches_table();
+    by_allocation(&state.live_history_snapshot(), &handles)
 }
 
 /// Idling is a matter of when the work happens, never of what it decides:
@@ -248,6 +274,7 @@ fn a_death_and_a_settle_pay_one_registry_lock_each() {
         .expect("no held checkpoint reaches this position, so it is free");
     let before_settle = registry.locks();
     state.settle_claim(&claim, NODES, Some(&registry), usize::MAX);
+    state.assert_index_matches_table();
     assert_eq!(
         registry.locks() - before_settle,
         1,
@@ -271,6 +298,7 @@ fn a_lap_closes_when_its_own_start_is_gone() {
     for _ in 0..one_lap() {
         state.sweep(NODES, Some(&registry), registry.release_epoch());
     }
+    state.assert_index_matches_table();
     let kept = state.live_history_len();
     assert_eq!(
         kept,
@@ -292,6 +320,7 @@ fn a_lap_closes_when_its_own_start_is_gone() {
     for _ in 0..10 {
         state.sweep(NODES, Some(&registry), epoch);
     }
+    state.assert_index_matches_table();
 
     assert_eq!(
         state.sweep_visits(),

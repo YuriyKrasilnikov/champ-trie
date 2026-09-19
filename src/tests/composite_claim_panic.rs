@@ -95,6 +95,7 @@ fn check_invariants(map: &ChampMap<u64, PanicValue>, seed: u64, step: u64) {
     disjoint(dead.0, free.0, "node");
     disjoint(dead.1, free.1, "entry");
     disjoint(dead.2, free.2, "child");
+    map.assert_reuse_index_matches_tables();
 }
 
 /// Runs one randomized history, returning the number of batch-extend

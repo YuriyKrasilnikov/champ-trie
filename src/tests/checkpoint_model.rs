@@ -166,6 +166,7 @@ fn check_agreement(
         map.recomputed_dead_tracking_bytes(),
         "step {step}: dead_tracking_bytes must match a full recount"
     );
+    map.assert_reuse_index_matches_tables();
 }
 
 /// Whether `extend_rebuild_whole_map(std::iter::empty())` actually runs

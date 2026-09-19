@@ -61,9 +61,9 @@ pub(super) fn needed(bound: Option<(Seq, usize)>, floor: Seq, position: usize) -
 }
 
 /// One record of the live-history table as a walk of it meets one: its
-/// `live_from`, the arena slot it names, and the stamped index it is keyed
-/// by.
-type SweptRecord<H> = (Seq, usize, Idx<<H as Handle>::Item>);
+/// `live_from` and the stamped index it is keyed by, which names both the
+/// arena slot and the generation holding it.
+type SweptRecord<H> = (Seq, Idx<<H as Handle>::Item>);
 
 /// Where [`ReuseState::sweep`] stands in its walk of the live-history
 /// table: the record it last examined, where the lap it is on began, and
@@ -76,11 +76,14 @@ type SweptRecord<H> = (Seq, usize, Idx<<H as Handle>::Item>);
 /// under the epoch it began at has proved that nothing in the table is
 /// droppable, and every further call can return without reading the
 /// registry at all until the epoch moves.
-pub(super) struct SweepLap {
-    /// The `(live_from, slot)` pair of the record last examined.
-    cursor: Option<(Seq, usize)>,
+pub(super) struct SweepLap<T> {
+    /// The `(live_from, handle)` pair of the record last examined, the
+    /// handle stamped so that a slot a truncation and a later regrowth hand
+    /// out again resumes the walk at its own record rather than at the one
+    /// the generation before it left.
+    cursor: Option<(Seq, Idx<T>)>,
     /// The cursor as the current lap began.
-    anchor: Option<(Seq, usize)>,
+    anchor: Option<(Seq, Idx<T>)>,
     /// Times this lap has passed the end of the order and come back to the
     /// smallest record, counted up to the two that complete a lap on their
     /// own (see [`closed_at_wrap`](Self::closed_at_wrap)).
@@ -97,7 +100,7 @@ pub(super) struct SweepLap {
     idling: bool,
 }
 
-impl SweepLap {
+impl<T> SweepLap<T> {
     pub(super) const fn new() -> Self {
         Self {
             cursor: None,
@@ -156,7 +159,7 @@ impl SweepLap {
     /// Whether the record just examined, at `at`, was the start of a lap
     /// that began at one — or the first record past that start, once it is
     /// gone — so the lap closes with it.
-    fn closed_at(&self, at: (Seq, usize)) -> bool {
+    fn closed_at(&self, at: (Seq, Idx<T>)) -> bool {
         self.wraps >= 1 && self.anchor.is_some_and(|anchor| at >= anchor)
     }
 }
@@ -231,7 +234,7 @@ impl<H: Handle> ReuseState<H> {
         self.live_from_index
             .entry(live_from)
             .or_default()
-            .insert(probe.slot(), probe);
+            .insert(probe);
         self.live_history.insert(
             probe,
             LiveEntry {
@@ -254,7 +257,7 @@ impl<H: Handle> ReuseState<H> {
         let entry = self.live_history.remove(&probe)?;
         self.tracked_bytes -= live_entry_bytes::<H>(entry.gaps.len());
         if let Some(group) = self.live_from_index.get_mut(&entry.live_from) {
-            group.remove(&probe.slot());
+            group.remove(&probe);
             if group.is_empty() {
                 self.live_from_index.remove(&entry.live_from);
             }
@@ -301,20 +304,15 @@ impl<H: Handle> ReuseState<H> {
         self.sweep.idling = false;
     }
 
-    /// The first record at or after `start` in `(live_from, slot)` order.
+    /// The first record at or after `start` in the order the index holds.
     fn first_record_from(&self, start: Bound<Seq>) -> Option<SweptRecord<H>> {
         self.live_from_index
             .range((start, Bound::Unbounded))
-            .find_map(|(&live_from, group)| {
-                group
-                    .iter()
-                    .next()
-                    .map(|(&slot, &probe)| (live_from, slot, probe))
-            })
+            .find_map(|(&live_from, group)| group.first().map(|&probe| (live_from, probe)))
     }
 
     /// The next record a sweep step should examine: the smallest
-    /// `(live_from, slot)` still recorded strictly after the cursor's own
+    /// `(live_from, handle)` still recorded strictly after the cursor's own
     /// last visit, or, once the cursor has passed every record currently
     /// recorded, the smallest one overall — a ring that revisits every
     /// record in turn however long any one of them stays legitimately kept,
@@ -323,12 +321,12 @@ impl<H: Handle> ReuseState<H> {
     /// cursor back to the smallest record rather than continuing past the
     /// one last visited.
     fn next_sweep_record(&self) -> (Option<SweptRecord<H>>, bool) {
-        let after_cursor = self.sweep.cursor.and_then(|(live_from, slot)| {
+        let after_cursor = self.sweep.cursor.and_then(|(live_from, probe)| {
             let within_group = self.live_from_index.get(&live_from).and_then(|group| {
                 group
-                    .range((Bound::Excluded(slot), Bound::Unbounded))
+                    .range((Bound::Excluded(probe), Bound::Unbounded))
                     .next()
-                    .map(|(&slot, &probe)| (live_from, slot, probe))
+                    .map(|&next| (live_from, next))
             });
             within_group.or_else(|| self.first_record_from(Bound::Excluded(live_from)))
         });
@@ -343,8 +341,9 @@ impl<H: Handle> ReuseState<H> {
         )
     }
 
-    /// Examines up to [`SWEEP_STEP`] records, in `(live_from, slot)` order
-    /// from wherever the cursor [`next_sweep_record`](Self::next_sweep_record)
+    /// Examines up to [`SWEEP_STEP`] records, in the index's own order —
+    /// `live_from`, then slot, then generation — from wherever the cursor
+    /// [`next_sweep_record`](Self::next_sweep_record)
     /// reads left off, so one call costs the same bounded amount of work
     /// however large the table it walks.
     ///
@@ -393,7 +392,7 @@ impl<H: Handle> ReuseState<H> {
                 #[cfg(test)]
                 self.note(Regime::SweepCursorWrapped);
             }
-            let Some((live_from, slot, probe)) = next else {
+            let Some((live_from, probe)) = next else {
                 self.sweep.cursor = None;
                 self.sweep.close();
                 return;
@@ -402,13 +401,13 @@ impl<H: Handle> ReuseState<H> {
                 self.sweep.close();
                 return;
             }
-            self.sweep.cursor = Some((live_from, slot));
+            self.sweep.cursor = Some((live_from, probe));
             #[cfg(test)]
             {
                 self.sweep_visits += 1;
             }
             let bound = live_from_bound(&mut memo, registry, arena, live_from);
-            if needed(bound, Seq(0), slot) {
+            if needed(bound, Seq(0), probe.slot()) {
                 #[cfg(test)]
                 self.note(Regime::SweepKeptForLiveFrom);
             } else if self
@@ -422,7 +421,7 @@ impl<H: Handle> ReuseState<H> {
                 #[cfg(test)]
                 self.note(Regime::SweepDroppedEntries);
             }
-            if self.sweep.closed_at((live_from, slot)) {
+            if self.sweep.closed_at((live_from, probe)) {
                 self.sweep.close();
                 return;
             }

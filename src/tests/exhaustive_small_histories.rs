@@ -122,6 +122,7 @@ fn assert_invariants(
         map.recomputed_dead_tracking_bytes(),
         "history {history:?}: dead_tracking_bytes must match a full recount"
     );
+    map.assert_reuse_index_matches_tables();
 
     let (dead, free) = map.reusable_positions();
     let (live_nodes, live_entries, live_children) = map.reachable_from_current();

@@ -139,6 +139,7 @@ fn run(seed: u64, steps: u64) -> u64 {
             model,
             "seed {seed} step {step}: content diverged from the model"
         );
+        map.assert_reuse_index_matches_tables();
     }
     panics_caught
 }

@@ -156,6 +156,13 @@ impl<K, V> ChampMap<K, V> {
         self.store.budget_evictions()
     }
 
+    /// Asserts, in every arena, that a record of the live-history table and
+    /// the index entry naming it are one and the same record.
+    #[cfg(test)]
+    pub(crate) fn assert_reuse_index_matches_tables(&self) {
+        self.store.assert_reuse_index_matches_tables();
+    }
+
     /// Positions each arena currently records in `live_history`, nodes then
     /// entries then children.
     #[cfg(test)]

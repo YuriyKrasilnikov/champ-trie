@@ -4,14 +4,16 @@
 
 use std::mem::size_of;
 
-use safe_bump::Arena;
+use safe_bump::{Arena, Idx};
 
 use crate::registry::Seq;
 
 use super::{DeadBlock, Handle, ReuseState, dead_gaps_bytes, live_entry_bytes};
 
-/// Every `live_history` record as `(slot, live_from, stretches)`.
-pub(super) type LiveHistorySnapshot = Vec<(usize, Seq, Vec<(Seq, Seq)>)>;
+/// Every `live_history` record as `(stamped handle, live_from, stretches)`:
+/// the handle rather than its slot alone, so two positions an arena
+/// truncation and a later regrowth put at the same slot stay apart.
+pub(super) type LiveHistorySnapshot<T> = Vec<(Idx<T>, Seq, Vec<(Seq, Seq)>)>;
 
 impl<H: Handle> ReuseState<H> {
     /// Recomputes [`tracking_bytes`](Self::tracking_bytes) from scratch by
@@ -75,12 +77,47 @@ impl<H: Handle> ReuseState<H> {
         self.live_history.len()
     }
 
+    /// Asserts that a record of the live-history table and the index entry
+    /// naming it are one and the same record: every index entry names a
+    /// stamped handle the table holds, under exactly the `live_from` that
+    /// handle's own record carries; every record is named by exactly one
+    /// index entry; and every position carrying a stretch table is one of
+    /// those records.
+    pub(in crate::arena) fn assert_index_matches_table(&self) {
+        let mut indexed = 0;
+        for (&live_from, group) in &self.live_from_index {
+            for &probe in group {
+                let entry = self.live_history.get(&probe).unwrap_or_else(|| {
+                    panic!("the index names {probe:?}, which the table does not hold")
+                });
+                assert_eq!(
+                    entry.live_from, live_from,
+                    "the index files {probe:?} under {live_from:?}, the table under {:?}",
+                    entry.live_from
+                );
+                indexed += 1;
+            }
+        }
+        assert_eq!(
+            indexed,
+            self.live_history.len(),
+            "the table holds {} records against {indexed} index entries",
+            self.live_history.len()
+        );
+        for probe in &self.gapped {
+            assert!(
+                self.live_history.contains_key(probe),
+                "{probe:?} carries a stretch table with no record of its own"
+            );
+        }
+    }
+
     /// Every `live_history` record, in the order the table holds them: the
     /// oracle a test compares two runs of one schedule against.
-    pub(super) fn live_history_snapshot(&self) -> LiveHistorySnapshot {
+    pub(super) fn live_history_snapshot(&self) -> LiveHistorySnapshot<H::Item> {
         self.live_history
             .iter()
-            .map(|(probe, entry)| (probe.slot(), entry.live_from, entry.gaps.0.clone()))
+            .map(|(&probe, entry)| (probe, entry.live_from, entry.gaps.0.clone()))
             .collect()
     }
 

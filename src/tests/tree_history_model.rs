@@ -87,6 +87,7 @@ fn assert_strict_identity(map: &ChampMap<u64, u64>, seed: u64, step: usize) {
         map.recomputed_dead_tracking_bytes(),
         "seed {seed} step {step}: dead_tracking_bytes must match a full recount"
     );
+    map.assert_reuse_index_matches_tables();
 }
 
 /// Runs one randomized history of `steps` steps over `keys` distinct keys,

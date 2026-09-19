@@ -241,7 +241,7 @@ impl<H: Handle> ReuseState<H> {
             .live_from_index
             .range((Bound::Excluded(target.target_seq), Bound::Unbounded))
         {
-            stale.extend(group.values().copied().map(|probe| (probe, false)));
+            stale.extend(group.iter().copied().map(|probe| (probe, false)));
         }
         let gapped: Vec<_> = self.gapped.iter().copied().collect();
         #[cfg(test)]
