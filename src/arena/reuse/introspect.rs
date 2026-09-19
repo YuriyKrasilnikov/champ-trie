@@ -8,7 +8,7 @@ use safe_bump::{Arena, Idx};
 
 use crate::registry::Seq;
 
-use super::{DeadBlock, Handle, ReuseState, dead_gaps_bytes, live_entry_bytes};
+use super::{DeadBlock, DeadGaps, Handle, ReuseState, dead_gaps_bytes, live_entry_bytes};
 
 /// Every `live_history` record as `(stamped handle, live_from, stretches)`:
 /// the handle rather than its slot alone, so two positions an arena
@@ -81,8 +81,8 @@ impl<H: Handle> ReuseState<H> {
     /// naming it are one and the same record: every index entry names a
     /// stamped handle the table holds, under exactly the `live_from` that
     /// handle's own record carries; every record is named by exactly one
-    /// index entry; and every position carrying a stretch table is one of
-    /// those records.
+    /// index entry; and `gapped` names exactly the table's records whose
+    /// own stretch table is non-empty, checked in both directions.
     pub(in crate::arena) fn assert_index_matches_table(&self) {
         let mut indexed = 0;
         for (&live_from, group) in &self.live_from_index {
@@ -105,10 +105,22 @@ impl<H: Handle> ReuseState<H> {
             self.live_history.len()
         );
         for probe in &self.gapped {
+            let entry = self
+                .live_history
+                .get(probe)
+                .unwrap_or_else(|| panic!("gapped names {probe:?}, which the table does not hold"));
             assert!(
-                self.live_history.contains_key(probe),
-                "{probe:?} carries a stretch table with no record of its own"
+                !entry.gaps.is_empty(),
+                "gapped names {probe:?}, whose record carries no stretch table"
             );
+        }
+        for (&probe, entry) in &self.live_history {
+            if !entry.gaps.is_empty() {
+                assert!(
+                    self.gapped.contains(&probe),
+                    "{probe:?} carries a stretch table that gapped does not name"
+                );
+            }
         }
     }
 
@@ -173,5 +185,45 @@ impl<H: Handle> ReuseState<H> {
             })
             .collect();
         (dead, free)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `gapped` naming a position whose record carries no stretch table is
+    /// exactly as wrong as the table holding no record at all for it: the
+    /// oracle must reject both.
+    #[test]
+    #[should_panic(expected = "carries no stretch table")]
+    fn gapped_naming_a_record_with_no_stretch_table_is_caught() {
+        let mut arena: Arena<u64> = Arena::new();
+        let mut state: ReuseState<Idx<u64>> = ReuseState::new();
+        let handle = arena.alloc(0);
+        state.live_history_insert(handle, Seq(0), DeadGaps::none(), usize::MAX);
+        // Forge the inconsistency directly: `gapped` names a record whose
+        // own stretch table is empty, something no production path leaves
+        // behind.
+        state.gapped.insert(handle);
+
+        state.assert_index_matches_table();
+    }
+
+    /// A record carrying a real stretch table that `gapped` fails to name
+    /// is the mirror mistake, and the oracle must reject it as well.
+    #[test]
+    #[should_panic(expected = "gapped does not name")]
+    fn a_stretch_table_gapped_omits_is_caught() {
+        let mut arena: Arena<u64> = Arena::new();
+        let mut state: ReuseState<Idx<u64>> = ReuseState::new();
+        let handle = arena.alloc(0);
+        state.live_history_insert(handle, Seq(0), DeadGaps(vec![(Seq(0), Seq(1))]), usize::MAX);
+        // Forge the inconsistency directly: the record keeps its stretch
+        // table but `gapped` is made to forget it, something no production
+        // path leaves behind.
+        state.gapped.remove(&handle);
+
+        state.assert_index_matches_table();
     }
 }
