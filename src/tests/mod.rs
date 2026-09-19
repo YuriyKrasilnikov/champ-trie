@@ -17,6 +17,7 @@ mod dead_discard_scale;
 mod distinctness_bitmaps;
 mod driver_regimes;
 mod equality;
+mod exhaustive_small_histories;
 mod inplace;
 mod live_history_bound;
 mod live_history_rollback_scale;
