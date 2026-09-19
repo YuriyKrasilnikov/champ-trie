@@ -269,14 +269,23 @@ fn checkpoints(count: u64, policy: MemoryPolicy) -> Windows {
     ]
 }
 
-/// Holds the very first checkpoint for the whole run and additionally rolls
-/// a second one every 1000 inserts, releasing the previous rolling
-/// checkpoint each time it takes a new one.
+/// Builds a tenth of `count` keys, then holds a checkpoint over the rest
+/// of the run and additionally rolls a second one every 1000 inserts,
+/// releasing the previous rolling checkpoint each time it takes a new
+/// one: the held checkpoint's own saved length reaches the first tenth,
+/// so this shows both what holding it genuinely costs — every one of
+/// those keys' own nodes, entry and child blocks that a later insert
+/// copies away stays allocated for the rest of the run — and that nothing
+/// past that length is held down with it.
 fn anchor_rolling(count: u64, policy: MemoryPolicy) -> Windows {
+    let boundary = count / 10;
     let mut map: ChampMap<u64, u64> = ChampMap::with_policy(policy);
+    for key in keys(boundary) {
+        map.insert(key, key);
+    }
     let anchor = map.checkpoint();
     let mut rolling: Option<ChampCheckpoint<u64, u64>> = None;
-    for key in keys(count) {
+    for key in boundary..count {
         if key % 1000 == 0 {
             rolling = Some(map.checkpoint());
         }
