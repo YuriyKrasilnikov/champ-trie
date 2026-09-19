@@ -105,7 +105,7 @@ fn pair_with_distinct_next_fragment(bucket: &[ForcedKey]) -> Option<(ForcedKey, 
 
 /// Three disjoint top-level fragments, each with a pair of keys forking
 /// cleanly into a two-entry child, found in ascending fragment order.
-fn three_forkable_pairs(
+pub(super) fn three_forkable_pairs(
     buckets: &HashMap<u32, Vec<ForcedKey>>,
 ) -> Vec<(u32, (ForcedKey, ForcedKey))> {
     let mut candidates: Vec<u32> = buckets

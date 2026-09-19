@@ -81,9 +81,10 @@ pub(super) struct SweepLap {
     cursor: Option<(Seq, usize)>,
     /// The cursor as the current lap began.
     anchor: Option<(Seq, usize)>,
-    /// Whether this lap has already passed the end of the order and come
-    /// back to its start.
-    wrapped: bool,
+    /// Times this lap has passed the end of the order and come back to the
+    /// smallest record, counted up to the two that complete a lap on their
+    /// own (see [`closed_at_wrap`](Self::closed_at_wrap)).
+    wraps: u8,
     /// The release epoch this lap began under.
     epoch: u64,
     /// Whether the current lap closed without the epoch moving, so nothing
@@ -101,7 +102,7 @@ impl SweepLap {
         Self {
             cursor: None,
             anchor: None,
-            wrapped: false,
+            wraps: 0,
             epoch: 0,
             idle: false,
             #[cfg(test)]
@@ -114,9 +115,15 @@ impl SweepLap {
     /// away since.
     const fn restart(&mut self, epoch: u64) {
         self.anchor = self.cursor;
-        self.wrapped = false;
+        self.wraps = 0;
         self.epoch = epoch;
         self.idle = false;
+    }
+
+    /// Counts one pass over the end of the order, back to the smallest
+    /// record.
+    const fn wrap(&mut self) {
+        self.wraps = self.wraps.saturating_add(1);
     }
 
     /// Closes the current lap: every record was examined under one epoch,
@@ -125,24 +132,32 @@ impl SweepLap {
         #[cfg(test)]
         if !self.idling {
             self.anchor = self.cursor;
-            self.wrapped = false;
+            self.wraps = 0;
             return;
         }
         self.idle = true;
     }
 
-    /// Whether the walk has come back to the start of a lap that began
-    /// before the first record of the order: such a lap closes at the wrap
-    /// itself, before the record it wrapped to is examined a second time.
+    /// Whether the walk has come round to where the lap began without
+    /// examining a record it has already examined this lap.
+    ///
+    /// A lap that began before the first record of the order is back at its
+    /// start the moment the walk first passes the end. A lap that began at
+    /// a record is back at its start the moment the walk passes the end a
+    /// second time, whether or not that record is still there to be met on
+    /// the way: everything above it was examined before the first pass and
+    /// everything below it between the two, so a record the lap has not
+    /// examined is one filed since it began — and a record filed under this
+    /// epoch was tested as needed when it was filed.
     const fn closed_at_wrap(&self) -> bool {
-        self.wrapped && self.anchor.is_none()
+        self.wraps >= 2 || (self.wraps >= 1 && self.anchor.is_none())
     }
 
     /// Whether the record just examined, at `at`, was the start of a lap
     /// that began at one — or the first record past that start, once it is
     /// gone — so the lap closes with it.
     fn closed_at(&self, at: (Seq, usize)) -> bool {
-        self.wrapped && self.anchor.is_some_and(|anchor| at >= anchor)
+        self.wraps >= 1 && self.anchor.is_some_and(|anchor| at >= anchor)
     }
 }
 
@@ -374,7 +389,7 @@ impl<H: Handle> ReuseState<H> {
         for _ in 0..SWEEP_STEP {
             let (next, wrapped) = self.next_sweep_record();
             if wrapped {
-                self.sweep.wrapped = true;
+                self.sweep.wrap();
                 #[cfg(test)]
                 self.note(Regime::SweepCursorWrapped);
             }

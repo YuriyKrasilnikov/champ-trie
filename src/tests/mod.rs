@@ -45,6 +45,7 @@ mod reuse_revival;
 mod reuse_undo_redo;
 mod rollback_retention;
 mod stress;
+mod sweep_idle_bound;
 mod sync;
 mod trace;
 mod traits;

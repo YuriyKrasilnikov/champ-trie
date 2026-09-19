@@ -29,12 +29,13 @@ fn lens(nodes: usize) -> ArenaCounts {
 /// A table of [`RECORDS`] records sharing one `live_from` of zero, each
 /// carrying the stretch `[1, 2)`, over an arena of that many slots. The
 /// registry holds two checkpoints: one at sequence number zero and one at
-/// sequence number one, whose saved length reaches every slot, so every
-/// stretch has an audience member and no record is droppable.
-fn table_kept_by_one_stretch() -> (Registry, Arena<u64>, ReuseState<Idx<u64>>, Ticket) {
+/// sequence number one, whose saved length is `reach`, so every stretch
+/// over a slot below `reach` has an audience member and no such record is
+/// droppable. A `reach` of [`RECORDS`] keeps them all.
+fn table_kept_by_one_stretch(reach: usize) -> (Registry, Arena<u64>, ReuseState<Idx<u64>>, Ticket) {
     let registry = Registry::new();
     let _oldest = registry.register(lens(0));
-    let holder = registry.register(lens(RECORDS));
+    let holder = registry.register(lens(reach));
     assert_eq!(holder.seq(), Seq(1), "the stretch below names this holder");
 
     let mut arena: Arena<u64> = Arena::new();
@@ -59,7 +60,7 @@ fn one_lap() -> usize {
 /// same bounded amount of work.
 #[test]
 fn ten_sweep_calls_examine_at_most_ten_steps_worth_of_records() {
-    let (registry, _arena, mut state, _holder) = table_kept_by_one_stretch();
+    let (registry, _arena, mut state, _holder) = table_kept_by_one_stretch(RECORDS);
 
     for _ in 0..10 {
         state.sweep(NODES, Some(&registry), registry.release_epoch());
@@ -85,7 +86,7 @@ fn ten_sweep_calls_examine_at_most_ten_steps_worth_of_records() {
 /// examining a record or reading the registry at all.
 #[test]
 fn a_closed_lap_examines_nothing_until_the_epoch_moves() {
-    let (registry, _arena, mut state, _holder) = table_kept_by_one_stretch();
+    let (registry, _arena, mut state, _holder) = table_kept_by_one_stretch(RECORDS);
     let epoch = registry.release_epoch();
 
     for _ in 0..one_lap() {
@@ -119,7 +120,7 @@ fn a_closed_lap_examines_nothing_until_the_epoch_moves() {
 /// calls is enough for the whole table to drain.
 #[test]
 fn a_release_drains_the_table_within_one_further_lap() {
-    let (registry, _arena, mut state, holder) = table_kept_by_one_stretch();
+    let (registry, _arena, mut state, holder) = table_kept_by_one_stretch(RECORDS);
     for _ in 0..one_lap() {
         state.sweep(NODES, Some(&registry), registry.release_epoch());
     }
@@ -251,5 +252,61 @@ fn a_death_and_a_settle_pay_one_registry_lock_each() {
         registry.locks() - before_settle,
         1,
         "the settling decision and the epoch come from one look"
+    );
+}
+
+/// A lap that begins at the last record of the order and finds it gone —
+/// every record left over sorts below where the lap began — never meets
+/// its own start again, however often it goes round. It is complete all
+/// the same once the walk has been past the end twice: everything that was
+/// there when it began and is there still has been examined, so it must
+/// close rather than examine the same records on every call for ever.
+#[test]
+fn a_lap_closes_when_its_own_start_is_gone() {
+    // The one record past the holder's saved length is dropped by the
+    // first lap, which leaves the cursor exactly there: the next lap
+    // begins at a record that no longer exists, with every survivor below
+    // it.
+    let (registry, _arena, mut state, _holder) = table_kept_by_one_stretch(RECORDS - 1);
+    for _ in 0..one_lap() {
+        state.sweep(NODES, Some(&registry), registry.release_epoch());
+    }
+    let kept = state.live_history_len();
+    assert_eq!(
+        kept,
+        RECORDS - 1,
+        "only the record past the holder's own reach is droppable"
+    );
+
+    // A release that leaves every stretch its audience opens a new lap
+    // from that cursor.
+    let spare = registry.register(lens(RECORDS - 1));
+    registry.release(spare);
+    let epoch = registry.release_epoch();
+
+    for _ in 0..(kept.div_ceil(SWEEP_STEP) + 2) {
+        state.sweep(NODES, Some(&registry), epoch);
+    }
+    let visits = state.sweep_visits();
+    let locks = registry.locks();
+    for _ in 0..10 {
+        state.sweep(NODES, Some(&registry), epoch);
+    }
+
+    assert_eq!(
+        state.sweep_visits(),
+        visits,
+        "a lap that has been round the whole order must close, not keep \
+         examining records"
+    );
+    assert_eq!(
+        registry.locks(),
+        locks,
+        "a closed lap must not read the registry at all"
+    );
+    assert_eq!(
+        state.live_history_len(),
+        kept,
+        "nothing about what is needed changed, so nothing may be dropped"
     );
 }
