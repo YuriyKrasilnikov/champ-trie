@@ -25,6 +25,15 @@ use crate::store::ChampStore;
 /// order, so it never allocates a per-node index or bucket to do either, and
 /// it moves each entry into place directly from this one vector instead of
 /// copying it into a second one first.
+///
+/// # Panics
+///
+/// Panics if one route hash gathers more than `u32::MAX` of this batch's
+/// own keys — the boundary a collision node's length field sets — checked
+/// here, as bulk preparation checks its own input, before any arena
+/// mutation begins. What preparation cannot see from here is a bucket the
+/// map already holds: a batch that carries one past the boundary is refused
+/// by the merge that rebuilds it.
 pub fn collect_batch<K, V, S, I>(store: &mut S, iter: I) -> Vec<Entry<K, V>>
 where
     K: Hash + Eq + Clone,
@@ -56,7 +65,11 @@ where
 
     sort_by_trie_order(&mut entries);
     // No entry of a raw batch is known distinct from the ones before it.
-    let _largest_bucket = collapse_duplicate_keys(&mut entries, 0, store.tracer_mut());
+    let largest_bucket = collapse_duplicate_keys(&mut entries, 0, store.tracer_mut());
+    assert!(
+        u32::try_from(largest_bucket).is_ok(),
+        "collision node length exceeds u32 capacity"
+    );
     store.tracer_mut().batch_dedup();
     entries
 }

@@ -59,6 +59,13 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMapSync<K, V> {
     ///
     /// Duplicate keys keep their first structural position and the last
     /// key-value representation wins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u32::MAX` of the keys it is given share one
+    /// 64-bit hash, which is past what a full-hash collision bucket can
+    /// hold. Preparation sees every one of those keys and raises it before
+    /// any storage is written.
     #[must_use]
     pub fn build_from_iter<I>(iter: I) -> Self
     where
@@ -119,12 +126,26 @@ impl<K: Hash + Eq, V: Hash + Eq> Hash for ChampMapSync<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> Extend<(K, V)> for ChampMapSync<K, V> {
+    /// Extends the map, one key at a time for one or two pairs and through
+    /// [`batch_extend`](ChampMap::batch_extend) beyond that.
+    ///
+    /// # Panics
+    ///
+    /// Panics where `batch_extend` does: on more than `u32::MAX` keys
+    /// sharing one 64-bit hash.
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
         self.0.extend(iter);
     }
 }
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> FromIterator<(K, V)> for ChampMapSync<K, V> {
+    /// Builds a map through
+    /// [`build_from_iter`](ChampMapSync::build_from_iter).
+    ///
+    /// # Panics
+    ///
+    /// Panics where `build_from_iter` does: on more than `u32::MAX` of the
+    /// keys it is given sharing one 64-bit hash.
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
         Self(ChampMap::build_from_iter(iter))
     }

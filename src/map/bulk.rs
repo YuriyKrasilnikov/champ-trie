@@ -14,6 +14,13 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     /// Builds a map directly from an iterator without repeated COW inserts.
     ///
     /// Duplicate keys keep their first structural position and the last key-value representation wins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u32::MAX` of the keys it is given share one
+    /// 64-bit hash, which is past what a full-hash collision bucket can
+    /// hold. Preparation sees every one of those keys and raises it before
+    /// any storage is written.
     #[must_use]
     pub fn build_from_iter<I>(iter: I) -> Self
     where
@@ -43,6 +50,19 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     ///
     /// Duplicate keys in the batch keep their first structural position and
     /// the last key-value representation wins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u32::MAX` of the batch's own keys share one
+    /// 64-bit hash, which is past what a full-hash collision bucket can
+    /// hold: preparation sees those keys and raises it before any storage
+    /// is written. A batch that stays under the bound by itself but carries
+    /// a bucket the map already holds past it is refused later, by the
+    /// merge that rebuilds that bucket — the plan is discarded and every
+    /// allocation it made is rewound, so the map keeps the contents, the
+    /// length and the fingerprint it had, and the batch's own prepared
+    /// entries are destroyed as the panic unwinds, as they are for any
+    /// panic raised inside a merge.
     pub fn batch_extend<I>(&mut self, iter: I)
     where
         I: IntoIterator<Item = (K, V)>,
@@ -127,8 +147,11 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     ///
     /// # Panics
     ///
-    /// Panics if a single 64-bit hash would gather more than `u32::MAX`
-    /// colliding entries.
+    /// Panics if more than `u32::MAX` keys share one 64-bit hash once the
+    /// live entries and the given pairs are counted together, which is past
+    /// what a full-hash collision bucket can hold. Preparation sees both
+    /// halves and raises it before any storage is written, so the map keeps
+    /// the contents, the length and the fingerprint it had.
     pub fn extend_rebuild_whole_map<I>(&mut self, iter: I)
     where
         I: IntoIterator<Item = (K, V)>,

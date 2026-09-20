@@ -309,6 +309,13 @@ impl<K, V> fmt::Debug for ChampMap<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> Extend<(K, V)> for ChampMap<K, V> {
+    /// Extends the map, one key at a time for one or two pairs and through
+    /// [`batch_extend`](ChampMap::batch_extend) beyond that.
+    ///
+    /// # Panics
+    ///
+    /// Panics where `batch_extend` does: on more than `u32::MAX` keys
+    /// sharing one 64-bit hash.
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
         self.store.assert_usable();
         let mut iter = iter.into_iter();
@@ -328,6 +335,12 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> Extend<(K, V)> for ChampMap<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> FromIterator<(K, V)> for ChampMap<K, V> {
+    /// Builds a map through [`build_from_iter`](ChampMap::build_from_iter).
+    ///
+    /// # Panics
+    ///
+    /// Panics where `build_from_iter` does: on more than `u32::MAX` of the
+    /// keys it is given sharing one 64-bit hash.
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
         Self::build_from_iter(iter)
     }
