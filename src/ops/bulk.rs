@@ -5,8 +5,8 @@ use std::hash::Hash;
 use safe_bump::Idx;
 
 use crate::adhash;
-use crate::node::{self, Node};
-use crate::ops::tree_builder::{PreparedEntry, build_prepared_node};
+use crate::node::Node;
+use crate::ops::tree_builder::{PreparedEntries, PreparedEntry, build_prepared_node};
 use crate::ops::trie_order;
 use crate::store::ChampStore;
 
@@ -41,7 +41,7 @@ where
     S: ChampStore<K, V>,
     I: IntoIterator<Item = (K, V)>,
 {
-    let prepared = prepare_entries(store, Vec::new(), iter);
+    let prepared = prepare_entries(store, PreparedEntries::new(), iter);
     build_prepared_root(store, prepared)
 }
 
@@ -69,7 +69,7 @@ where
 /// a bucket its map already carried at that length.
 pub fn prepare_entries<K, V, S, I>(
     store: &mut S,
-    seed: Vec<PreparedEntry<K, V>>,
+    seed: PreparedEntries<K, V>,
     iter: I,
 ) -> PreparedBuildInput<K, V>
 where
@@ -78,10 +78,10 @@ where
     S: ChampStore<K, V>,
     I: IntoIterator<Item = (K, V)>,
 {
-    let mut entries = seed;
-    let seeded = entries.len();
+    let mut prepared = seed;
+    let seeded = prepared.len();
     let iter = iter.into_iter();
-    entries.reserve(iter.size_hint().0);
+    prepared.reserve(iter.size_hint().0);
 
     for (key, value) in iter {
         store.tracer_mut().hash_key();
@@ -90,16 +90,9 @@ where
         let value_fingerprint = adhash::value_fingerprint(&value);
         let contribution = adhash::entry_adhash(key_hashes.fingerprint, value_fingerprint);
         store.tracer_mut().create_entry();
-        let arrival = entries.len();
-        entries.push(PreparedEntry {
-            route_hash: key_hashes.route_hash,
-            order_key: node::trie_order_key(key_hashes.route_hash),
-            key,
-            value,
-            contribution,
-            arrival,
-        });
+        prepared.push_observed(key_hashes.route_hash, key, value, contribution);
     }
+    let mut entries = prepared.into_entries();
 
     trie_order::sort_by_trie_order(&mut entries);
     if entries.len() > seeded {

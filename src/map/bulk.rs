@@ -4,6 +4,7 @@
 use std::hash::Hash;
 
 use crate::arena::ChampArena;
+use crate::ops::tree_builder::PreparedEntries;
 use crate::ops::{batch, bulk, rebuild};
 use crate::store::{ChampStore, rollback_allocations_on_unwind};
 
@@ -60,7 +61,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         // construction/merge step that follows allocates and needs
         // `rollback_allocations_on_unwind`.
         let Some(old_root) = self.root else {
-            let prepared = bulk::prepare_entries(&mut self.store, Vec::new(), iter);
+            let prepared = bulk::prepare_entries(&mut self.store, PreparedEntries::new(), iter);
             if prepared.entries.is_empty() {
                 return;
             }

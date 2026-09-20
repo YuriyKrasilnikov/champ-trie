@@ -6,7 +6,7 @@ use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
 use crate::ops::bulk::{self, PreparedBuildInput};
-use crate::ops::tree_builder::PreparedEntry;
+use crate::ops::tree_builder::PreparedEntries;
 use crate::store::ChampStore;
 
 /// Prepares merged contents for a whole-map rebuild before storage is reset.
@@ -37,7 +37,7 @@ where
         return None;
     }
 
-    let mut live = Vec::new();
+    let mut live = PreparedEntries::new();
     if let Some(root) = root {
         collect_live_entries(store, root, &mut live);
     }
@@ -51,7 +51,7 @@ where
 fn collect_live_entries<K, V, S>(
     store: &mut S,
     node_idx: Idx<Node<K, V>>,
-    out: &mut Vec<PreparedEntry<K, V>>,
+    out: &mut PreparedEntries<K, V>,
 ) where
     K: Clone,
     V: Clone,
@@ -75,7 +75,7 @@ fn collect_live_entries<K, V, S>(
                 store.tracer_mut().read_entry();
                 store.tracer_mut().create_entry();
                 let entry: &Entry<K, V> = store.get_entry(node::block_index(data, position));
-                out.push(prepared_from_live(entry, out.len()));
+                out.push_stored(entry);
             }
             for position in 0..children_len {
                 store.tracer_mut().read_child();
@@ -88,26 +88,9 @@ fn collect_live_entries<K, V, S>(
                 store.tracer_mut().read_entry();
                 store.tracer_mut().create_entry();
                 let entry: &Entry<K, V> = store.get_entry(node::block_index(entries, position));
-                out.push(prepared_from_live(entry, out.len()));
+                out.push_stored(entry);
             }
         }
-    }
-}
-
-/// Clones one live entry's key and value into the prepared form, keeping the
-/// route hash and contribution the stored entry carries and taking the place
-/// `arrival` gives it.
-fn prepared_from_live<K: Clone, V: Clone>(
-    entry: &Entry<K, V>,
-    arrival: usize,
-) -> PreparedEntry<K, V> {
-    PreparedEntry {
-        route_hash: entry.route_hash,
-        order_key: node::trie_order_key(entry.route_hash),
-        key: entry.key.clone(),
-        value: entry.value.clone(),
-        contribution: entry.contribution,
-        arrival,
     }
 }
 

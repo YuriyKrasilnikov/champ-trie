@@ -7,7 +7,7 @@ use std::mem;
 use safe_bump::Idx;
 
 use crate::node::{self, Entry};
-use crate::ops::tree_builder::{self, NodeBuildOutcome, PreparedEntry};
+use crate::ops::tree_builder::{self, NodeBuildOutcome};
 use crate::store::ChampStore;
 
 use super::{InnerParts, MergeAccumulator, MergeCtx, PendingInlineEntry, merge_node};
@@ -36,11 +36,8 @@ pub fn merge_empty_position<K, V, S>(
         store.tracer_mut().rebuild_subtree();
         let mut bucket = mem::take(ctx.subtree_entries_mut());
         debug_assert!(bucket.is_empty(), "subtree scratch starts each build empty");
-        for position in 0..count {
-            bucket.push(PreparedEntry::from_entry(
-                ctx.prepared.next(store),
-                position,
-            ));
+        for _ in 0..count {
+            bucket.push(ctx.prepared.next(store));
         }
         let (child, bucket) = build_subtree(store, bucket, shift);
         *ctx.subtree_entries_mut() = bucket;
@@ -97,9 +94,9 @@ pub fn merge_inline_position<K, V, S>(
 /// `ctx`'s pooled subtree-entries buffer.
 fn build_subtree<K, V, S>(
     store: &mut S,
-    mut bucket: Vec<PreparedEntry<K, V>>,
+    mut bucket: Vec<Entry<K, V>>,
     shift: u32,
-) -> (NodeBuildOutcome<K, V>, Vec<PreparedEntry<K, V>>)
+) -> (NodeBuildOutcome<K, V>, Vec<Entry<K, V>>)
 where
     S: ChampStore<K, V>,
 {
@@ -180,7 +177,7 @@ where
     let mut bucket = mem::take(ctx.subtree_entries_mut());
     debug_assert!(bucket.is_empty(), "subtree scratch starts each build empty");
 
-    for position in 0..count {
+    for _ in 0..count {
         let entry = ctx.prepared.next(store);
         let route_hash_matches = store.get_entry(old_entry_idx).route_hash == entry.route_hash;
         let matches_old = route_hash_matches && {
@@ -194,9 +191,7 @@ where
             );
             overwrite = Some(entry);
         } else {
-            // The entry already in the map takes arrival zero below, so the
-            // incoming keys follow it.
-            bucket.push(PreparedEntry::from_entry(entry, position + 1));
+            bucket.push(entry);
         }
     }
 
@@ -226,8 +221,8 @@ where
         sum.wrapping_add(entry.contribution)
     });
     let order_key = node::trie_order_key(old_prepared.route_hash);
-    let at = bucket.partition_point(|entry| entry.order_key < order_key);
-    bucket.insert(at, PreparedEntry::from_entry(old_prepared, 0));
+    let at = bucket.partition_point(|entry| node::trie_order_key(entry.route_hash) < order_key);
+    bucket.insert(at, old_prepared);
     *ctx.subtree_entries_mut() = bucket;
 
     InlineMerge {

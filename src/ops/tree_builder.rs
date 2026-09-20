@@ -6,7 +6,12 @@ use crate::node::{self, Entry, Node};
 use crate::ops::trie_order;
 use crate::store::ChampStore;
 
-/// Entry with a precomputed route hash and `AdHash` contribution.
+/// Entry with a precomputed route hash and `AdHash` contribution, standing
+/// at the position it was handed to a [`PreparedEntries`].
+///
+/// The ordinal is what decides this entry's place against every entry it
+/// shares a route hash with, and only [`PreparedEntries`] ever writes one:
+/// an entry cannot be built or renumbered anywhere else.
 pub struct PreparedEntry<K, V> {
     /// Precomputed 64-bit route hash.
     pub route_hash: u64,
@@ -19,15 +24,116 @@ pub struct PreparedEntry<K, V> {
     pub value: V,
     /// Precomputed `AdHash` contribution for this key-value pair.
     pub contribution: u64,
-    /// Position this entry holds among the entries prepared with it, which
-    /// decides its place against every entry that shares its route hash.
-    pub arrival: usize,
+    /// Entries handed over before this one.
+    arrival: usize,
 }
 
 impl<K, V> PreparedEntry<K, V> {
-    /// Converts the prepared entry into the stored CHAMP entry form.
+    /// Entries handed over before this one, which is its place among the
+    /// entries it shares a route hash with.
     #[must_use]
-    pub fn into_entry(self) -> Entry<K, V> {
+    pub const fn arrival(&self) -> usize {
+        self.arrival
+    }
+}
+
+/// Entries one preparation has been handed, in the order it was handed
+/// them.
+///
+/// This is the only place an arrival ordinal is ever assigned: a caller
+/// hands over entries, never numbers. Three facts the ordering and the
+/// collapse both rest on follow from that and hold by construction — no two
+/// entries share an ordinal, an entry's ordinal ascends with the position
+/// it takes here, and everything handed over before the incoming pairs (a
+/// whole map's live entries seeding a rebuild) carries a smaller ordinal
+/// than any of them.
+pub struct PreparedEntries<K, V> {
+    entries: Vec<PreparedEntry<K, V>>,
+}
+
+impl<K, V> PreparedEntries<K, V> {
+    /// Returns an empty sequence, which numbers from zero.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Reserves room for `additional` more entries.
+    pub fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
+    /// Entries handed over so far.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Hands over one entry a map already holds, cloning its key and value
+    /// and keeping the route hash and contribution the stored entry carries.
+    pub fn push_stored(&mut self, entry: &Entry<K, V>)
+    where
+        K: Clone,
+        V: Clone,
+    {
+        self.push(
+            entry.route_hash,
+            entry.key.clone(),
+            entry.value.clone(),
+            entry.contribution,
+        );
+    }
+
+    /// Hands over one freshly observed pair.
+    pub fn push_observed(&mut self, route_hash: u64, key: K, value: V, contribution: u64) {
+        self.push(route_hash, key, value, contribution);
+    }
+
+    fn push(&mut self, route_hash: u64, key: K, value: V, contribution: u64) {
+        let arrival = self.entries.len();
+        self.entries.push(PreparedEntry {
+            route_hash,
+            order_key: node::trie_order_key(route_hash),
+            key,
+            value,
+            contribution,
+            arrival,
+        });
+    }
+
+    /// The entries handed over, for ordering them and for collapsing
+    /// repeated keys among them: both move whole entries about, and neither
+    /// can change what any of them was numbered.
+    #[must_use]
+    pub fn into_entries(self) -> Vec<PreparedEntry<K, V>> {
+        self.entries
+    }
+}
+
+impl<K, V> Default for PreparedEntries<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// An item a CHAMP subtree can be built from: the place the trie gives it,
+/// what it contributes to an `AdHash`, and the stored entry it becomes.
+pub trait Buildable<K, V>: trie_order::Routed {
+    /// This item's `AdHash` contribution.
+    fn contribution(&self) -> u64;
+
+    /// Converts the item into the stored CHAMP entry form.
+    fn into_entry(self) -> Entry<K, V>;
+}
+
+impl<K, V> Buildable<K, V> for PreparedEntry<K, V> {
+    fn contribution(&self) -> u64 {
+        self.contribution
+    }
+
+    fn into_entry(self) -> Entry<K, V> {
         Entry {
             route_hash: self.route_hash,
             key: self.key,
@@ -35,19 +141,15 @@ impl<K, V> PreparedEntry<K, V> {
             contribution: self.contribution,
         }
     }
+}
 
-    /// Builds a prepared entry from an already-stored entry, taking the
-    /// place `arrival` gives it among the entries prepared with it.
-    #[must_use]
-    pub fn from_entry(entry: Entry<K, V>, arrival: usize) -> Self {
-        Self {
-            order_key: node::trie_order_key(entry.route_hash),
-            route_hash: entry.route_hash,
-            key: entry.key,
-            value: entry.value,
-            contribution: entry.contribution,
-            arrival,
-        }
+impl<K, V> Buildable<K, V> for Entry<K, V> {
+    fn contribution(&self) -> u64 {
+        self.contribution
+    }
+
+    fn into_entry(self) -> Self {
+        self
     }
 }
 
@@ -163,14 +265,15 @@ impl<K, V> Default for BuildScratch<K, V> {
 /// the same technique batch merging uses on its own already-ordered input, so
 /// it touches `scratch`'s per-depth buffers instead of allocating a fresh set
 /// of 32 fragment buckets at every node.
-pub fn build_prepared_node<K, V, S>(
+pub fn build_prepared_node<K, V, S, T>(
     store: &mut S,
-    entries: &mut Vec<PreparedEntry<K, V>>,
+    entries: &mut Vec<T>,
     shift: u32,
     scratch: &mut BuildScratch<K, V>,
 ) -> NodeBuildOutcome<K, V>
 where
     S: ChampStore<K, V>,
+    T: Buildable<K, V>,
 {
     debug_assert!(!entries.is_empty());
     debug_assert!(
@@ -185,19 +288,20 @@ where
 /// Builds one subtree from `count` entries at the front of `iter`, already
 /// sorted by [`node::trie_order_key`], consuming exactly that many before
 /// returning.
-fn build_range<K, V, S>(
+fn build_range<K, V, S, T>(
     store: &mut S,
-    iter: &mut std::vec::Drain<'_, PreparedEntry<K, V>>,
+    iter: &mut std::vec::Drain<'_, T>,
     count: usize,
     shift: u32,
     scratch: &mut BuildScratch<K, V>,
 ) -> NodeBuildOutcome<K, V>
 where
     S: ChampStore<K, V>,
+    T: Buildable<K, V>,
 {
     debug_assert!(count > 0);
     if shift > node::MAX_SHIFT {
-        let entries: Vec<PreparedEntry<K, V>> = iter.by_ref().take(count).collect();
+        let entries: Vec<T> = iter.by_ref().take(count).collect();
         return build_prepared_collision_node(store, entries);
     }
     scratch.reserve_level(shift, count);
@@ -212,10 +316,10 @@ where
     // this call's own share, finds each fragment's bucket length without a
     // per-fragment collection.
     while remaining > 0 {
-        let frag = node::fragment(iter.as_slice()[0].route_hash, shift);
+        let frag = node::fragment(iter.as_slice()[0].route_hash(), shift);
         let bucket_count = iter.as_slice()[..remaining]
             .iter()
-            .take_while(|entry| node::fragment(entry.route_hash, shift) == frag)
+            .take_while(|entry| node::fragment(entry.route_hash(), shift) == frag)
             .count();
         remaining -= bucket_count;
         let bit = node::mask(frag);
@@ -254,21 +358,22 @@ where
     NodeBuildOutcome { node, adhash }
 }
 
-fn build_prepared_collision_node<K, V, S>(
+fn build_prepared_collision_node<K, V, S, T>(
     store: &mut S,
-    entries: Vec<PreparedEntry<K, V>>,
+    entries: Vec<T>,
 ) -> NodeBuildOutcome<K, V>
 where
     S: ChampStore<K, V>,
+    T: Buildable<K, V>,
 {
     debug_assert!(entries.len() >= 2);
-    let route_hash = entries[0].route_hash;
-    debug_assert!(entries.iter().all(|entry| entry.route_hash == route_hash));
+    let route_hash = entries[0].route_hash();
+    debug_assert!(entries.iter().all(|entry| entry.route_hash() == route_hash));
     let _serialized_len =
         u32::try_from(entries.len()).expect("collision node length exceeds u32 capacity");
     let mut adhash = 0_u64;
     let entries = entries.into_iter().map(|entry| {
-        adhash = adhash.wrapping_add(entry.contribution);
+        adhash = adhash.wrapping_add(entry.contribution());
         entry.into_entry()
     });
     let entries = store.alloc_entries(entries);

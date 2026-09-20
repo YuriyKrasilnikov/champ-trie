@@ -64,7 +64,7 @@ impl<K, V> Routed for PreparedEntry<K, V> {
     }
 
     fn arrival(&self) -> Option<usize> {
-        Some(self.arrival)
+        Some(Self::arrival(self))
     }
 }
 
@@ -96,6 +96,15 @@ const IN_PLACE_LEN: usize = 20;
 /// from an ordered sequence — cost one comparison per item and no move at
 /// all.
 pub fn sort_by_trie_order<T: Routed>(items: &mut [T]) {
+    debug_assert!(
+        items.windows(2).all(|pair| {
+            match (pair[0].arrival(), pair[1].arrival()) {
+                (Some(earlier), Some(later)) => earlier < later,
+                _ => true,
+            }
+        }),
+        "items carrying an arrival ordinal reach the ordering in the order they were handed over"
+    );
     if is_in_trie_order(items) {
         return;
     }
@@ -450,11 +459,15 @@ mod tests {
         sort_by_trie_order(&mut silent);
         assert_eq!(silent, ordered);
 
-        let mut carried: Vec<Carried> = arrivals(&scattered);
+        // An item that carries its ordinal reaches the ordering in the
+        // order it was handed over, so an already-ordered input of that
+        // shape is one whose route hashes ascend from the start.
+        let mut ascending = scattered;
+        ascending.sort_by_key(|&route_hash| node::trie_order_key(route_hash));
+        let mut carried: Vec<Carried> = arrivals(&ascending);
+        let handed_over = carried.clone();
         sort_by_trie_order(&mut carried);
-        let ordered = carried.clone();
-        sort_by_trie_order(&mut carried);
-        assert_eq!(carried, ordered);
+        assert_eq!(carried, handed_over);
     }
 
     #[test]

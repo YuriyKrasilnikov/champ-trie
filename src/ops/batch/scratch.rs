@@ -5,7 +5,6 @@ use std::mem;
 use safe_bump::Idx;
 
 use crate::node::{self, Entry, Node};
-use crate::ops::tree_builder::PreparedEntry;
 use crate::store::ChampStore;
 
 use super::PendingInlineEntry;
@@ -65,15 +64,14 @@ pub struct MergeScratch<K, V> {
     growth_rebuild: Vec<Entry<K, V>>,
     /// Entries a batch bucket contributes to a freshly built subtree, when a
     /// batch key lands on a previously unoccupied fragment or splits a
-    /// single inline entry into a subtree: converted to [`PreparedEntry`]
-    /// here and handed to
+    /// single inline entry into a subtree: gathered here and handed to
     /// [`tree_builder::build_prepared_node`](crate::ops::tree_builder::build_prepared_node)
     /// by the drain, which empties it. Such a build never nests inside
     /// another one — it recurses through
     /// [`BuildScratch`](crate::ops::tree_builder::BuildScratch) instead of
     /// this pool — so one buffer serves every subtree the whole operation
     /// builds this way. Empty between builds.
-    subtree_entries: Vec<PreparedEntry<K, V>>,
+    subtree_entries: Vec<Entry<K, V>>,
 }
 
 impl<K, V> MergeScratch<K, V> {
@@ -161,7 +159,7 @@ impl<K, V> MergeScratch<K, V> {
     }
 
     /// Returns the freshly-built-subtree input buffer.
-    const fn subtree_entries_mut(&mut self) -> &mut Vec<PreparedEntry<K, V>> {
+    const fn subtree_entries_mut(&mut self) -> &mut Vec<Entry<K, V>> {
         &mut self.subtree_entries
     }
 
@@ -183,7 +181,7 @@ impl<K, V> MergeScratch<K, V> {
             + self.collision_rebuilt.capacity() * mem::size_of::<Entry<K, V>>()
             + self.collision_incoming.capacity() * mem::size_of::<Entry<K, V>>()
             + self.growth_rebuild.capacity() * mem::size_of::<Entry<K, V>>()
-            + self.subtree_entries.capacity() * mem::size_of::<PreparedEntry<K, V>>()
+            + self.subtree_entries.capacity() * mem::size_of::<Entry<K, V>>()
     }
 }
 
@@ -301,7 +299,7 @@ impl<K, V> MergeCtx<K, V> {
     }
 
     /// Returns the freshly-built-subtree input buffer.
-    pub(super) const fn subtree_entries_mut(&mut self) -> &mut Vec<PreparedEntry<K, V>> {
+    pub(super) const fn subtree_entries_mut(&mut self) -> &mut Vec<Entry<K, V>> {
         self.scratch.subtree_entries_mut()
     }
 
@@ -340,7 +338,7 @@ mod tests {
             + scratch.collision_rebuilt.capacity() * mem::size_of::<Entry<u32, u32>>()
             + scratch.collision_incoming.capacity() * mem::size_of::<Entry<u32, u32>>()
             + scratch.growth_rebuild.capacity() * mem::size_of::<Entry<u32, u32>>()
-            + scratch.subtree_entries.capacity() * mem::size_of::<PreparedEntry<u32, u32>>();
+            + scratch.subtree_entries.capacity() * mem::size_of::<Entry<u32, u32>>();
         let levels_array_bytes =
             scratch.levels.capacity() * mem::size_of::<LevelScratch<u32, u32>>();
 
