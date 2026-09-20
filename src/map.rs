@@ -323,8 +323,8 @@ impl<K, V> fmt::Debug for ChampMap<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V: Hash + Clone> Extend<(K, V)> for ChampMap<K, V> {
-    /// Extends the map, one key at a time for one or two pairs and through
-    /// [`batch_extend`](ChampMap::batch_extend) beyond that.
+    /// Extends the map through [`insert`](ChampMap::insert) for one pair and
+    /// [`batch_extend`](ChampMap::batch_extend) for two or more pairs.
     ///
     /// # Panics
     ///
