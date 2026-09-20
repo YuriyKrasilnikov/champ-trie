@@ -346,23 +346,23 @@ maps always hash equally.
   live trie references 1.0 million and 0.3 million; nodes are allocated
   once. Measured on one host with `examples/memprobe.rs` (release build;
   `VmHWM` from `/proc`, where kB means 1024 bytes): the process peaks at
-  68 MiB resident, against 2031 MiB for the same inserts on 0.3.0 and
-  105 MiB for `build_from_iter` on the same entries. Overwriting every key
+  approximately 68 MiB resident, against approximately 2032 MiB for the same
+  inserts on 0.3.0 and approximately 105 MiB for `build_from_iter` on the
+  same entries. Overwriting every key
   afterwards allocates nothing; on 0.3.0 the same pass grows the arenas
   again. A checkpoint taken and released every 1000 inserts raises the
-  peak to 76 MiB, since each release lets the blocks it alone protected be
+  peak to approximately 75 MiB, since each release lets the blocks it alone protected be
   reused again; holding one more checkpoint from the first 100 000 inserts
   to the end raises it to 96 to 99 MiB, the arenas allocating 76 MiB for
   56 MiB live: a long-held checkpoint costs what it protects and nothing
   for what is reused above it. Holding every one of those 1000 checkpoints
   to the end instead forces every node touched after each to stay copied
-  and never reused: the arenas allocate 739 MiB, and the process peaks at
-  854 to 869 MiB under the default `MemoryPolicy::dead_tracking_bytes`
-  ceiling on that bookkeeping, or 1138 to 1165 MiB with the ceiling
-  disabled (three runs each: this profile's resident peak moves by tens of
-  MiB between runs whose arenas allocate the same bytes).
+  and never reused: the arenas allocate about 739 MiB, and the process peaks at
+  approximately 853 MiB under the default `MemoryPolicy::dead_tracking_bytes`
+  ceiling on one host, or approximately 1133 MiB with the ceiling disabled.
   The arenas' reserved capacity is larger than their resident pages: the
-  allocator holds 110 MiB for the million-insert map, of which 63 MiB are
+  allocator holds approximately 110 MiB for the million-insert map, of which
+  approximately 63 MiB are
   allocated slots. Build in bulk with `build_from_iter` or `batch_extend`;
   use checkpoint/rollback for speculative operations and
   `extend_rebuild_whole_map` for long-lived maps; `memory_report` shows the

@@ -16,9 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same `insert` call when they were rewritten in place; previously every
   displaced entry stayed in the arena until a rollback, a rebuild or the
   map's drop. Below a live checkpoint nothing changes. One million single
-  inserts of `u64` pairs peak at 68 MiB resident against 2031 MiB on
-  0.3.0 — the in-place rewrite alone accounts for 2031 to 327 MiB, the
-  dead-block reuse described below for the rest — measured on one host
+  inserts of `u64` pairs peak at approximately 68 MiB resident against
+  approximately 2032 MiB on
+  0.3.0 — measured on one host
   with `examples/memprobe.rs`, and overwriting existing keys afterwards
   allocates nothing.
 - **Breaking:** `batch_extend` follows the same rule: it prepares the whole
@@ -115,15 +115,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   way, only the bookkeeping for it is skipped. `MemoryReport` gains
   `dead_tracking_bytes: ArenaCounts`, included in `capacity_bytes`. A
   build of 1 000 000 single inserts holding every one of 1000 checkpoints
-  to the end allocates 738 to 739 MiB in its arenas whatever the ceiling
-  and peaks at 854 to 869 MiB resident under the eight-mebibyte default,
-  991 to 1049 MiB at thirty-two mebibytes, 1094 to 1146 MiB at sixty-four
-  and 1138 to 1165 MiB with the cap disabled (three runs each, the arenas'
-  bytes identical between them; only the nodes arena's bookkeeping reaches
-  sixty-four mebibytes on this build): with every checkpoint held, nothing
+  to the end allocates about 739 MiB in its arenas whatever the ceiling
+  and peaks at approximately 853 MiB resident under the eight-mebibyte
+  default, approximately 972 MiB at thirty-two mebibytes, approximately
+  1122 MiB at sixty-four mebibytes and approximately 1133 MiB with the cap
+  disabled on one host. With every checkpoint held, nothing
   the bookkeeping tracks can be reused yet, so on this build the ceiling
-  only bounds a cost, and the default is the lowest of the three measured.
-  A build releasing each checkpoint before the next one peaks at 76 MiB
+  only bounds a cost, and the default is the lowest of the four measured settings.
+  A build releasing each checkpoint before the next one peaks at approximately 75 MiB
   either way, since a live-history record is discarded as soon as no held
   checkpoint could still need it, well before any cap is reached. A build
   that also holds one checkpoint from its first 100 000 inserts on peaks
@@ -162,12 +161,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starts from an empty map and the rebuild all order their prepared
   entries by route hash with the arrival position as the tiebreak, and
   collapse a repeated key onto its first position within that order.
-  Against 0.3.0, medians of seven over three interleaved rounds across
-  hosts: building a map from 1 000 000 `u64` pairs takes 0.25 to 0.33 s
-  against 0.43 to 0.59 s; extending a 500 000-entry map by 500 000 pairs
-  takes 0.19 to 0.26 s against 0.27 to 0.36 s; building 1 000 000 keys
-  that each arrive four times takes 0.71 to 0.87 s against 2.3 to
-  3.1 s.
+  Against published 0.3.0, three interleaved rounds on one host observed
+  seven-iteration build and duplicate medians of 0.26 to 0.29 s for
+  building 1 000 000 `u64` pairs, against 0.52 to 0.61 s; fifteen-iteration
+  batch medians of 0.20 to 0.24 s for extending 500 000 entries by 500 000,
+  against 0.30 to 0.36 s; and seven-iteration duplicate medians of 0.74 to
+  0.85 s for building 1 000 000 keys that each arrive four times, against
+  2.60 to 2.98 s.
 - A batch or single-key write plan checks that no two planned writes into
   the same arena name the same slot, using one bit per slot: a repeat is
   rejected wherever it sits among interleaved writes, and every bit a
@@ -213,13 +213,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tree_builder::build_prepared_node` drains its caller's buffer in place
   instead of taking ownership of it, so the pooled buffer comes back
   empty for the next node. Measured with `examples/opsprobe.rs` on one
-  host, allocations per operation: a 100 000-entry direct build 0.373 to
-  0.001, a 100 000-entry full-overlap overwrite batch 0.0009 to 0.0008,
-  a 100 000-entry disjoint extend against an existing map 0.864 to
-  0.003, a batch of forced full-hash collisions 0.379 to 0.004, a
-  50 000-entry batch half overlapping an existing map under one held
-  checkpoint 0.941 to 0.006, and a warmed single-key overwrite allocates
-  nothing under the default memory policy, at any map size: the
+  host, allocations per operation: a 100 000-entry direct build 0.000700,
+  a 100 000-entry full-overlap overwrite batch 0.000480, a 100 000-entry
+  disjoint extend against an existing map 0.002630, forced full-hash
+  collisions 0.003900, a 50 000-entry batch half overlapping an existing
+  map under one held checkpoint 0.005700, and a warmed single-key overwrite
+  allocates nothing under the default memory policy, at any map size: the
   retention ceiling governs only plan-proportional scratch, never the
   per-arena distinctness bitmaps.
 - A destructor that panics while displaced entries are dropped leaves the
