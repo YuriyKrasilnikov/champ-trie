@@ -146,6 +146,15 @@ fn sort_by_carried_arrival<T: Routed>(items: &mut [T]) {
 /// so none of them is compared against anything; every later item is
 /// compared against the keys its run has kept, those included.
 ///
+/// What comes back keeps each surviving key's first position, and with it
+/// the place its route hash's bucket gives that key, and the key and value
+/// of the occurrence that won. What it does not keep is the ordinal at that
+/// position: the winner's ordinal travels with the key and value, so the
+/// sequence is still in [`node::trie_order_key`] order but no longer in
+/// (order key, arrival) order. Ordering it by that pair again would carry a
+/// collapsed key past the keys its first occurrence was kept ahead of, which
+/// is why nothing orders it again: the builder takes it as it is left here.
+///
 /// Returns the longest run of items that share a route hash once the repeats
 /// are gone — the size of the largest full-hash collision bucket these items
 /// form.
