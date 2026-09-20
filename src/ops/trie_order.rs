@@ -302,7 +302,7 @@ fn permute_through<T: Routed, P: Position>(items: &mut [T]) {
 mod tests {
     use std::fmt::Debug;
 
-    use super::{IN_PLACE_LEN, Routed, sort_by_trie_order};
+    use super::{IN_PLACE_LEN, Position, Routed, permute_through, sort_by_trie_order};
     use crate::node;
 
     /// Item built from a route hash and the position it arrived in.
@@ -393,6 +393,27 @@ mod tests {
         assert_one_shape_matches_a_stable_sort::<Carried>(route_hashes);
     }
 
+    fn assert_one_width_matches_a_stable_sort<P: Position>(route_hashes: &[u64], width: &str) {
+        let mut expected: Vec<Silent> = arrivals(route_hashes);
+        expected.sort_by_key(|item| (node::trie_order_key(item.route_hash()), item.position()));
+        let mut actual: Vec<Silent> = arrivals(route_hashes);
+        permute_through::<Silent, P>(&mut actual);
+        assert_eq!(
+            actual, expected,
+            "{width} destination over route hashes {route_hashes:?}"
+        );
+    }
+
+    /// A permutation holds one destination index per item, in the narrowest
+    /// type the slice's own length allows. Only a slice longer than
+    /// `u32::MAX` would reach the machine-width form in a running map, so
+    /// the width is chosen here instead and both forms answer for the same
+    /// ordinary inputs.
+    fn assert_both_widths_match_a_stable_sort(route_hashes: &[u64]) {
+        assert_one_width_matches_a_stable_sort::<u32>(route_hashes, "narrow");
+        assert_one_width_matches_a_stable_sort::<usize>(route_hashes, "machine-width");
+    }
+
     #[test]
     fn ties_keep_their_arrival_order_on_both_sides_of_the_in_place_length() {
         // A deliberately small route-hash domain forces repeated ties, which
@@ -402,6 +423,7 @@ mod tests {
                 .map(|index| u64::try_from(len - index).expect("test size fits u64") % 7)
                 .collect();
             assert_matches_a_stable_sort(&descending);
+            assert_both_widths_match_a_stable_sort(&descending);
 
             let mut state = 0x243F_6A88_85A3_08D3_u64;
             let scattered: Vec<u64> = (0..len)
@@ -413,6 +435,7 @@ mod tests {
                 })
                 .collect();
             assert_matches_a_stable_sort(&scattered);
+            assert_both_widths_match_a_stable_sort(&scattered);
         }
     }
 
@@ -443,5 +466,6 @@ mod tests {
             route_hashes[index] = 0xFEED;
         }
         assert_matches_a_stable_sort(&route_hashes);
+        assert_both_widths_match_a_stable_sort(&route_hashes);
     }
 }
