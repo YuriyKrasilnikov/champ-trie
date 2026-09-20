@@ -33,6 +33,37 @@ fn a_one_entry_build_leaves_a_pool_sized_for_one_entry() {
     );
 }
 
+/// A node holds at most one inline entry and at most one child per fragment
+/// position, so neither buffer of a depth may ever reserve past the node
+/// width, however many entries the node is built from. The input here is
+/// small enough that the retention ceiling never fires and so cannot hide
+/// an over-wide reservation behind a pool it emptied, and wide enough that
+/// the top depths do build nodes of a full thirty-two positions.
+#[test]
+fn no_depth_buffer_reserves_past_the_node_width() {
+    let levels = usize::try_from(node::MAX_SHIFT / node::BITS_PER_LEVEL + 1)
+        .expect("a trie depth count fits usize");
+    let widest = levels
+        * node::NODE_WIDTH
+        * (size_of::<Entry<u64, u64>>() + size_of::<safe_bump::Idx<node::Node<u64, u64>>>())
+        + empty_pool_bytes::<u64, u64>();
+
+    let map: ChampMap<u64, u64> = ChampMap::build_from_iter(
+        (0..2_000_u64).map(|index| (index.wrapping_mul(0x9E37_79B9_7F4A_7C15), index)),
+    );
+    let build_scratch = map.memory_report().scratch.build_scratch_bytes;
+
+    assert!(
+        build_scratch > 0,
+        "the build pool stays warm here, or this proves nothing"
+    );
+    assert!(
+        build_scratch <= widest,
+        "build pool of {build_scratch} bytes over the {widest} bytes \
+         a buffer pair per depth at the node width comes to"
+    );
+}
+
 /// The same for a batch that merges into an existing map: the pools a two
 /// entry batch leaves are the ones its next call reuses, not allocations
 /// the retention ceiling undoes the moment they are made.
