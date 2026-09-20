@@ -347,7 +347,7 @@ maps always hash equally.
   once. Measured on one host with `examples/memprobe.rs` (release build;
   `VmHWM` from `/proc`, where kB means 1024 bytes): the process peaks at
   68 MiB resident, against 2031 MiB for the same inserts on 0.3.0 and
-  129 MiB for `build_from_iter` on the same entries. Overwriting every key
+  105 MiB for `build_from_iter` on the same entries. Overwriting every key
   afterwards allocates nothing; on 0.3.0 the same pass grows the arenas
   again. A checkpoint taken and released every 1000 inserts raises the
   peak to 76 MiB, since each release lets the blocks it alone protected be
