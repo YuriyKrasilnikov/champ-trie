@@ -5,7 +5,7 @@ use std::hash::Hash;
 use safe_bump::Idx;
 
 use crate::adhash;
-use crate::node::Node;
+use crate::node::{self, Node};
 use crate::ops::tree_builder::{PreparedEntry, build_prepared_node};
 use crate::ops::trie_order;
 use crate::store::ChampStore;
@@ -93,6 +93,7 @@ where
         let arrival = entries.len();
         entries.push(PreparedEntry {
             route_hash: key_hashes.route_hash,
+            order_key: node::trie_order_key(key_hashes.route_hash),
             key,
             value,
             contribution,

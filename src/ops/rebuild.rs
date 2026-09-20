@@ -103,6 +103,7 @@ fn prepared_from_live<K: Clone, V: Clone>(
 ) -> PreparedEntry<K, V> {
     PreparedEntry {
         route_hash: entry.route_hash,
+        order_key: node::trie_order_key(entry.route_hash),
         key: entry.key.clone(),
         value: entry.value.clone(),
         contribution: entry.contribution,

@@ -226,7 +226,7 @@ where
         sum.wrapping_add(entry.contribution)
     });
     let order_key = node::trie_order_key(old_prepared.route_hash);
-    let at = bucket.partition_point(|entry| node::trie_order_key(entry.route_hash) < order_key);
+    let at = bucket.partition_point(|entry| entry.order_key < order_key);
     bucket.insert(at, PreparedEntry::from_entry(old_prepared, 0));
     *ctx.subtree_entries_mut() = bucket;
 

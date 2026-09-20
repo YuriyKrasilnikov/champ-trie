@@ -10,6 +10,9 @@ use crate::store::ChampStore;
 pub struct PreparedEntry<K, V> {
     /// Precomputed 64-bit route hash.
     pub route_hash: u64,
+    /// Precomputed [`node::trie_order_key`] of `route_hash`, which every
+    /// comparison of this entry against another reads.
+    pub order_key: u64,
     /// Entry key.
     pub key: K,
     /// Entry value.
@@ -38,6 +41,7 @@ impl<K, V> PreparedEntry<K, V> {
     #[must_use]
     pub fn from_entry(entry: Entry<K, V>, arrival: usize) -> Self {
         Self {
+            order_key: node::trie_order_key(entry.route_hash),
             route_hash: entry.route_hash,
             key: entry.key,
             value: entry.value,

@@ -10,6 +10,16 @@ pub trait Routed {
     /// The route hash this item is placed by.
     fn route_hash(&self) -> u64;
 
+    /// The key this item's place in the trie ascends by, which is
+    /// [`node::trie_order_key`] of its route hash.
+    ///
+    /// An ordering asks for it once per comparison, so an item type that
+    /// already holds it answers with that instead of reordering the route
+    /// hash's fragments again.
+    fn order_key(&self) -> u64 {
+        node::trie_order_key(self.route_hash())
+    }
+
     /// The position this item arrived in, for an item type that carries one.
     ///
     /// Every item of a type that carries it holds a distinct ordinal,
@@ -49,6 +59,10 @@ impl<K, V> Routed for PreparedEntry<K, V> {
         self.route_hash
     }
 
+    fn order_key(&self) -> u64 {
+        self.order_key
+    }
+
     fn arrival(&self) -> Option<usize> {
         Some(self.arrival)
     }
@@ -73,10 +87,10 @@ const IN_PLACE_LEN: usize = 20;
 /// the ordering has to keep it. An item that carries its own arrival
 /// position sorts on the pair (order key, arrival), which is a strict total
 /// order over the items themselves. An item that does not — a stored entry,
-/// where four bytes per key would be paid for the whole arena's lifetime —
-/// is ordered through a separate permutation: an unstable sort of such items
-/// would lose arrival order as soon as it moved two tied items past each
-/// other, and a stable sort would take a merge buffer of whole items.
+/// which would pay for those bytes per key for as long as the arena holds
+/// it — is ordered through a separate permutation: an unstable sort of such
+/// items would lose arrival order as soon as it moved two tied items past
+/// each other, and a stable sort would take a merge buffer of whole items.
 ///
 /// Items already in that order — a range handed over by a caller that took it
 /// from an ordered sequence — cost one comparison per item and no move at
@@ -100,7 +114,7 @@ pub fn sort_by_trie_order<T: Routed>(items: &mut [T]) {
 /// follow afterwards. No two items share that pair, so the sequence this
 /// leaves is the one every sort of it leaves.
 fn sort_by_carried_arrival<T: Routed>(items: &mut [T]) {
-    items.sort_unstable_by_key(|item| (node::trie_order_key(item.route_hash()), item.arrival()));
+    items.sort_unstable_by_key(|item| (item.order_key(), item.arrival()));
 }
 
 /// Collapses `items`, in [`node::trie_order_key`] order with items that share
@@ -172,9 +186,9 @@ pub fn collapse_duplicate_keys<T: Keyed>(
 
 /// Whether every item's order key is at least its predecessor's.
 pub fn is_in_trie_order<T: Routed>(items: &[T]) -> bool {
-    items.windows(2).all(|pair| {
-        node::trie_order_key(pair[0].route_hash()) <= node::trie_order_key(pair[1].route_hash())
-    })
+    items
+        .windows(2)
+        .all(|pair| pair[0].order_key() <= pair[1].order_key())
 }
 
 /// Orders a short slice by moving each item back past every item that sorts
@@ -182,9 +196,9 @@ pub fn is_in_trie_order<T: Routed>(items: &[T]) -> bool {
 /// own.
 fn order_in_place<T: Routed>(items: &mut [T]) {
     for position in 1..items.len() {
-        let key = node::trie_order_key(items[position].route_hash());
+        let key = items[position].order_key();
         let mut at = position;
-        while at > 0 && node::trie_order_key(items[at - 1].route_hash()) > key {
+        while at > 0 && items[at - 1].order_key() > key {
             items.swap(at - 1, at);
             at -= 1;
         }
@@ -207,7 +221,7 @@ fn permute_into_trie_order<T: Routed>(items: &mut [T]) {
         let mut order: Vec<(u64, usize)> = items
             .iter()
             .enumerate()
-            .map(|(index, item)| (node::trie_order_key(item.route_hash()), index))
+            .map(|(index, item)| (item.order_key(), index))
             .collect();
         order.sort_unstable();
 
