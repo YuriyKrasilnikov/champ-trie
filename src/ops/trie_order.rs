@@ -205,40 +205,90 @@ fn order_in_place<T: Routed>(items: &mut [T]) {
     }
 }
 
-/// Orders a long slice by sorting one (order key, arrival index) pair per
-/// item, so tied items sort by arrival, inverting the sorted pairs into the
-/// destination of each arrival position, and moving every item there
-/// directly by following that permutation's cycles.
+/// Orders a long slice by sorting one 128-bit key per item — the order key
+/// above the item's arrival index, so tied items sort by arrival — inverting
+/// the sorted keys into the destination of each arrival position, and moving
+/// every item there directly by following that permutation's cycles.
 ///
-/// The sort itself therefore reads one contiguous array of plain integers
-/// rather than reaching back into the items for every comparison, and each
-/// item moves exactly once. The pairs hold an index as wide as the slice can
-/// be indexed, so no length beyond the slice's own is ruled out.
+/// The sort itself therefore compares one integer per step over a contiguous
+/// array rather than reaching back into the items, and each item moves
+/// exactly once. Sixty-four bits below the order key hold any index a slice
+/// can have, so no length beyond the slice's own is ruled out.
+///
+/// The destination array is written once and read once per item, both at
+/// positions the permutation scatters, so it is held in the narrowest index
+/// the slice's own length allows — chosen once here, for the whole array.
 fn permute_into_trie_order<T: Routed>(items: &mut [T]) {
+    if u32::try_from(items.len()).is_ok() {
+        permute_through::<T, u32>(items);
+    } else {
+        permute_through::<T, usize>(items);
+    }
+}
+
+/// An index into the slice a permutation orders, held in a destination array
+/// one entry wide per item.
+trait Position: Copy {
+    /// The index `position` names, which the caller has checked fits.
+    fn narrow(position: usize) -> Self;
+
+    /// The index this names.
+    fn widen(self) -> usize;
+}
+
+impl Position for u32 {
+    fn narrow(position: usize) -> Self {
+        Self::try_from(position).expect("a checked slice index fits u32")
+    }
+
+    fn widen(self) -> usize {
+        Self::try_into(self).expect("a u32 index fits usize")
+    }
+}
+
+impl Position for usize {
+    fn narrow(position: usize) -> Self {
+        position
+    }
+
+    fn widen(self) -> usize {
+        self
+    }
+}
+
+/// Orders `items` through a destination array of `P`, which must be wide
+/// enough for every index of `items`.
+fn permute_through<T: Routed, P: Position>(items: &mut [T]) {
     let len = items.len();
 
     let mut destination = {
-        let mut order: Vec<(u64, usize)> = items
+        let mut order: Vec<u128> = items
             .iter()
             .enumerate()
-            .map(|(index, item)| (item.order_key(), index))
+            .map(|(index, item)| {
+                let index = u128::try_from(index).expect("a slice index fits u128");
+                (u128::from(item.order_key()) << u64::BITS) | index
+            })
             .collect();
         order.sort_unstable();
 
-        // `order[new]` names the arrival position of the item that belongs
-        // at sorted position `new`. Inverted, `destination[arrival]` names
-        // where that item must end up — the form the swap loop below needs
-        // to walk each permutation cycle and place every item directly.
-        let mut destination = vec![0_usize; len];
-        for (new, &(_, arrival)) in order.iter().enumerate() {
-            destination[arrival] = new;
+        // `order[new]` carries, in its low 64 bits, the arrival position of
+        // the item that belongs at sorted position `new`. Inverted,
+        // `destination[arrival]` names where that item must end up — the
+        // form the swap loop below needs to walk each permutation cycle and
+        // place every item directly.
+        let mut destination = vec![P::narrow(0); len];
+        for (new, packed) in order.iter().enumerate() {
+            let arrival = usize::try_from(packed & u128::from(u64::MAX))
+                .expect("an index packed from a slice index fits usize");
+            destination[arrival] = P::narrow(new);
         }
         destination
     };
 
     for index in 0..len {
         loop {
-            let target = destination[index];
+            let target = destination[index].widen();
             if target == index {
                 break;
             }
