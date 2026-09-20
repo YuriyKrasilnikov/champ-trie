@@ -117,6 +117,13 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     /// earlier updates left behind. It is not the default `Extend` behavior and
     /// invalidates checkpoints taken before a rebuild that actually runs.
     ///
+    /// Every live entry keeps the route hash and the `AdHash` contribution it
+    /// was stored with, so the keys and values this call hashes are the ones
+    /// it is given and no others: a rebuild that adds nothing publishes the
+    /// fingerprint the map already held, and asks nothing of a live key
+    /// beyond comparing it against an incoming key that shares its route
+    /// hash.
+    ///
     /// # Panics
     ///
     /// Panics if a single 64-bit hash would gather more than `u32::MAX`

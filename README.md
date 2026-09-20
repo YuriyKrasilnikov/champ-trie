@@ -377,7 +377,10 @@ maps always hash equally.
   `MemoryPolicy::retained_scratch_bytes` (one mebibyte by default) drops
   every one of them instead; the three per-arena distinctness bitmaps stay
   warm regardless, since their size follows the arena rather than any one
-  plan. A 1 000 000-key batch overwrite under the default policy leaves
+  plan. Both per-depth pools reserve room only at the depths a call
+  actually reaches, and there only for the one node built or rebuilt at
+  each, so what a small mutation leaves warm is measured in the entries it
+  touched rather than in the trie's full depth times a node's full width. A 1 000 000-key batch overwrite under the default policy leaves
   that scratch at zero and the map's live bytes unchanged from before the
   batch; construct a map with `ChampMap::with_policy` or call
   `set_memory_policy` to raise the ceiling for a workload of consistently

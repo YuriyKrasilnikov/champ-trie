@@ -133,6 +133,9 @@ impl<K, V> ChampMap<K, V> {
     /// stored, so the `AdHash` reflects the key-value multiset as of each
     /// insert or replace. Mutating a value in place afterwards — through a
     /// shared-mutability wrapper — is not tracked and does not update it.
+    /// Compaction leaves it alone as well: a whole-map rebuild takes each
+    /// entry's captured amount from the entry itself, so it publishes the
+    /// fingerprint the map already held.
     #[must_use]
     pub fn adhash(&self) -> u64 {
         self.store.assert_usable();
