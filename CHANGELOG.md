@@ -259,7 +259,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process's live bytes unchanged from before the batch;
   `retained_scratch_bytes = usize::MAX` keeps the batch's own peak
   instead, visible in `MemoryReport.scratch`, and `0` frees every
-  plan-proportional buffer after every operation.
+  plan-proportional buffer after every successful mutation. An occupied
+  entry buffer remains until its one-at-a-time cleanup debt drain ends;
+  other plan buffers over the ceiling release before that panic resumes.
   `ChampMap::with_policy`, `set_memory_policy` and
   `memory_policy` construct, set and read the policy; `ChampMapSync`
   mirrors `with_policy`. `dead_tracking_bytes` and `with_dead_tracking_bytes`

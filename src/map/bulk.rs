@@ -36,7 +36,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             t.update_root();
             t.update_adhash();
         }
-        map.store.enforce_scratch_retention();
+        map.finish_successful_mutation();
         map
     }
 
@@ -73,7 +73,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         // runs arbitrary `Hash`/`Eq`/`Clone` user code, and adopting the
         // fresh batch afterward must never put it behind a leftover
         // destructor on the unwind path.
-        self.store.drop_displaced();
+        self.drop_displaced_protected();
         // Hashing and duplicate-key collapsing (`bulk::prepare_entries` /
         // `batch::collect_batch`) touch only the input iterator and plain
         // scratch space (a `Vec`, plus a `HashMap` for a first build), never
@@ -83,6 +83,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         let Some(old_root) = self.root else {
             let prepared = bulk::prepare_entries(&mut self.store, PreparedEntries::new(), iter);
             if prepared.entries.is_empty() {
+                self.finish_successful_mutation();
                 return;
             }
             self.store.begin_operation();
@@ -99,13 +100,13 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
                 t.update_adhash();
             }
             self.store.end_write();
-            self.store.drop_displaced();
-            self.store.enforce_scratch_retention();
+            self.finish_successful_mutation();
             return;
         };
 
         let entries = batch::collect_batch(&mut self.store, iter);
         if entries.is_empty() {
+            self.finish_successful_mutation();
             return;
         }
         let count = entries.len();
@@ -128,8 +129,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
             t.update_adhash();
         }
         self.store.end_write();
-        self.store.drop_displaced();
-        self.store.enforce_scratch_retention();
+        self.finish_successful_mutation();
     }
 
     /// Extends the map by rebuilding all live entries into compact storage.
@@ -160,6 +160,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         let entries: Vec<(K, V)> = iter.into_iter().collect();
         let Some(prepared) = rebuild::prepare_rebuild_input(&mut self.store, self.root, entries)
         else {
+            self.finish_successful_mutation();
             return;
         };
 
@@ -191,5 +192,6 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         self.store.adopt_cleanup_debt(debt);
         self.store.enforce_scratch_retention();
         drop(retired);
+        self.finish_successful_mutation();
     }
 }

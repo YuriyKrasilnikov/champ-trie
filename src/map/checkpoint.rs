@@ -297,8 +297,7 @@ impl<K, V> ChampMap<K, V> {
         self.store.tracer_mut().rollback_arena();
         self.store.rollback_structure(store);
         self.store.rollback_entries(store);
-        self.store.drop_displaced();
-        self.store.enforce_scratch_retention();
+        self.finish_successful_mutation();
         Ok(())
     }
 

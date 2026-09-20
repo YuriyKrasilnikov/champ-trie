@@ -327,12 +327,11 @@ fn map_owing_cleanup_debt(ledger: &Arc<Ledger>) -> (ChampMap<u64, Tracked>, Vec<
 }
 
 /// A whole-map rebuild retires the storage the map was using, cleanup debt
-/// and all. Dropping that storage would destroy every value still owed a
-/// destructor in one call; the debt belongs to the map that replaces it,
-/// where the ordinary drain takes it one value at a time. Checked with each
-/// debt position in turn armed to panic.
+/// and all. The replacement drains that debt only after retired storage has
+/// gone away, one value at a time. Checked with every debt position armed to
+/// panic without assuming a destructor order.
 #[test]
-fn a_rebuild_hands_its_cleanup_debt_to_the_storage_that_replaces_it() {
+fn a_rebuild_drains_inherited_cleanup_debt_one_value_at_a_time() {
     let positions = {
         let ledger = Ledger::new();
         let (_, arms) = map_owing_cleanup_debt(&ledger);
@@ -348,21 +347,26 @@ fn a_rebuild_hands_its_cleanup_debt_to_the_storage_that_replaces_it() {
             map.extend_rebuild_whole_map(std::iter::empty());
         }));
         assert!(
-            rebuilt.is_ok(),
-            "position {position}: handing the debt over runs no destructor of its own"
+            rebuilt.is_err(),
+            "position {position}: the armed inherited value must panic while draining"
         );
         assert_eq!(
             ledger.values_during_unwind(),
             0,
             "position {position}: a value owed a destructor was destroyed while a panic unwound"
         );
-        assert_eq!(
-            map.displaced_len(),
-            owed,
-            "position {position}: the debt is the live map's to drain now"
+        assert!(
+            map.displaced_len() < owed,
+            "position {position}: the panicking drain must remove a value first"
         );
 
         arms[position].store(false, Ordering::SeqCst);
+        map.batch_extend(std::iter::empty());
+        assert_eq!(
+            map.displaced_len(),
+            0,
+            "position {position}: a later successful call drains the remainder"
+        );
         drop(map);
         let (made, dropped) = ledger.values();
         assert_eq!(

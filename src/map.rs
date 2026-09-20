@@ -67,7 +67,9 @@ mod test_support;
 /// still waiting in the buffer destroyed while a panic unwinds: it is drained
 /// one value at a time, and a destructor that panics leaves the rest in
 /// place for a later call, never swept away together in bulk to keep the
-/// buffer's own reserved capacity down.
+/// buffer's own reserved capacity down. Before that panic resumes, the map
+/// releases every other plan buffer over its retention ceiling while keeping
+/// the occupied entry buffer intact.
 /// [`extend_rebuild_whole_map`](Self::extend_rebuild_whole_map) hands what
 /// the storage it retires still owes to the storage that takes over, so
 /// the same drain owns it afterwards. That promise holds for as long as
@@ -99,6 +101,21 @@ pub struct ChampMap<K, V> {
 // ---------------------------------------------------------------------------
 
 impl<K, V> ChampMap<K, V> {
+    fn drop_displaced_protected(&mut self) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.store.drop_displaced();
+        }));
+        if let Err(payload) = result {
+            self.store.enforce_scratch_retention();
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn finish_successful_mutation(&mut self) {
+        self.drop_displaced_protected();
+        self.store.enforce_scratch_retention();
+    }
+
     /// Creates an empty map.
     #[must_use]
     pub const fn new() -> Self {
@@ -203,8 +220,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         }
         self.store.end_write();
         let old_value = self.store.unpark();
-        self.store.drop_displaced();
-        self.store.enforce_scratch_retention();
+        self.finish_successful_mutation();
         old_value
     }
 
@@ -212,11 +228,10 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     /// the key was not present.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.store.assert_usable();
-        // A map with no root holds no key to remove, and this returns
-        // without reserving anything, so there is nothing for the end of
-        // the call to settle against the retention ceiling — the one thing
-        // the return below would skip.
-        let root = self.root?;
+        let Some(root) = self.root else {
+            self.finish_successful_mutation();
+            return None;
+        };
         self.store.reserve_plan(1);
         self.store.tracer_mut().hash_key();
         let route_hash = adhash::route_hash(key);
@@ -269,8 +284,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
         }
         self.store.end_write();
         let removed_value = self.store.unpark();
-        self.store.drop_displaced();
-        self.store.enforce_scratch_retention();
+        self.finish_successful_mutation();
         removed_value
     }
 }
@@ -320,6 +334,7 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> Extend<(K, V)> for ChampMap<K, V> {
         self.store.assert_usable();
         let mut iter = iter.into_iter();
         let Some(first) = iter.next() else {
+            self.finish_successful_mutation();
             return;
         };
         let Some(second) = iter.next() else {

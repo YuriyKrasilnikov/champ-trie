@@ -18,7 +18,10 @@ pub struct MemoryPolicy {
     /// buffers (the same three kinds, on loan from the persistent reuse
     /// state). A mutation or a rollback that leaves them over this bound
     /// drops every one of those buffers instead of keeping it warm for the
-    /// next call. The three per-arena distinctness bitmaps are not governed
+    /// next call. An entry buffer holding cleanup debt stays allocated until
+    /// its one-at-a-time drain reaches every entry; the other plan buffers
+    /// still drop before that destructor panic resumes. The three per-arena
+    /// distinctness bitmaps are not governed
     /// by this ceiling: their size follows the arena's own reserved slots —
     /// one bit per slot, at most the larger of `⌈reserved / 8⌉` bytes and
     /// 32 bytes each — not any one plan, so they stay warm regardless of

@@ -387,8 +387,11 @@ maps always hash equally.
   `ChampMap::with_policy` or call
   `set_memory_policy` to raise the ceiling for a workload of consistently
   large batches, or lower it — `retained_scratch_bytes = 0` frees the
-  scratch after every call — for a workload that mixes one large batch with
-  many small ones.
+  scratch after every successful mutation — for a workload that mixes one large batch with
+  many small ones. If a displaced key or value panics while its destructor
+  runs, the occupied entry buffer remains as one-at-a-time cleanup debt and
+  every other plan buffer over the ceiling is released before the panic
+  resumes.
 - **Displaced values**: an overwrite that rewrites an entry's slot in place —
   an `insert` of a key already in the map, or a `batch_extend` overwrite in a
   block the same batch does not also grow — drops the previous key and value at
