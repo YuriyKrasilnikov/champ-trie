@@ -5,10 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-09-20
 
 ### Changed
 
+- **Breaking:** `ChampMap::len`, `ChampMap::is_empty`, and
+  `ChampMap::adhash` are no longer `const`, so they cannot be called from a
+  downstream `const` context.
+- `MemoryPolicy`, `MemoryReport`, and `ScratchCounts` are new public APIs in
+  this release.
 - **Breaking:** `insert` and `remove` rewrite the nodes on their route in
   place when no live checkpoint covers the nodes' arena slots, and copy them
   only below a live checkpoint. The old value an overwrite returns is still a
@@ -38,9 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   match favors the many smaller entry blocks an insert loop leaves behind
   over the few larger ones a batch allocates up front for a newly built
   subtree.
-- A mutation prepares all of its user-facing work — hashing, comparing,
-  cloning, allocating — before it writes anything, so a panic in user code
-  still leaves the map exactly as it was. An internal panic between the
+- A mutation runs user `Hash`, `Eq`, and `Clone` work while it prepares,
+  before it writes anything, so a panic in those operations still leaves the
+  map's logical contents unchanged. Cleanup after publication can run `Drop`;
+  a cleanup panic does not roll back the successfully published mutation. An
+  internal panic between the
   first structural write and the publication of the new root, length and
   fingerprint leaves the storage unusable, and every later operation that
   reads or changes it — lookups, the indexing operator, iteration,
@@ -449,3 +456,6 @@ fingerprint, and O(1) checkpoint / O(k) rollback. `ChampMap::new` and
 `ChampMapSync::new` are `const fn`; `ChampCheckpoint` is `Copy` with public
 fields; full-hash collision buckets are bounded by `u8` (panics past 255
 entries); `insert` returns `InsertResult`, `remove` returns `bool`.
+
+[Unreleased]: https://github.com/YuriyKrasilnikov/champ-trie/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/YuriyKrasilnikov/champ-trie/compare/v0.3.0...v0.4.0

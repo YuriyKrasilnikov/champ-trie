@@ -163,14 +163,15 @@ distinguish the CHAMP implementation:
 - construction and first/last/missing lookup under deliberate full-hash
   collision buckets.
 
-Run the current v0.3 suite with:
+Run the current candidate suite with:
 
 ```console
 cargo bench --locked
 ```
 
-A separate release harness compares the published v0.2.0 implementation with
-the current v0.3 source in one process on identical common-operation inputs:
+A separate release harness compares the current candidate source with both
+published v0.2.0 and v0.3.0 implementations in one process on identical
+common-operation inputs:
 
 ```console
 cargo bench --locked --manifest-path benchmarks/release-comparison/Cargo.toml
@@ -182,12 +183,15 @@ updates, speculative rollback, and full-collision lookup. The end-to-end
 build-plus-extend group includes base construction in the timed region. The
 two update-only groups instead construct a fresh equivalent base outside each
 timed region and measure only `extend`; separating those projections prevents
-construction cost from being misattributed to mutation. The v0.3-only bulk
-APIs remain in the current suite, where each is compared with its real
-insert-loop or rebuild alternative instead of inventing a v0.2 API that never
-existed.
+construction cost from being misattributed to mutation. The current candidate
+and v0.3 use their native bulk APIs; the v0.2 participant uses its standard
+`FromIterator`/`Extend` insert-loop fallback. Candidate-only operations remain
+in the current suite, where each is compared with its real insert-loop or
+rebuild alternative.
 
-On the four-core runner the workflow uses, v0.3.0 builds a 65536-entry map in
+The following v0.3.0-versus-v0.2.0 results are historical benchmark records,
+not measurements of the current candidate. On the four-core runner used for
+those records, v0.3.0 builds a 65536-entry map in
 0.43 to 0.51 of v0.2.0's time and merges one in 0.42 to 0.62; `ChampMapSync`
 builds 16384 entries in 0.14, a figure that grows with core count. It costs
 1.11 to 1.34 for lookup at every size, 1.09 to 1.42 inside a collision
