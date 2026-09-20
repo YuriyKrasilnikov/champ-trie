@@ -54,9 +54,10 @@ fn a_two_entry_batch_leaves_both_pools_warm_under_the_default_ceiling() {
     );
 }
 
-/// The depths a build of these route hashes reaches, each holding the most
-/// any one node built at that depth can name: the same bound the pool
-/// reserves, derived here from the route hashes alone.
+/// The depths a build of these route hashes reaches, each holding what the
+/// widest node built at that depth asks for rounded up to a power of two:
+/// the same bound the pool reserves, derived here from the route hashes
+/// alone.
 fn reserved_per_depth(route_hashes: &[u64]) -> Vec<usize> {
     let mut ordered = route_hashes.to_vec();
     ordered.sort_unstable_by_key(|&hash| node::trie_order_key(hash));
@@ -75,7 +76,8 @@ fn record_depth(ordered: &[u64], shift: u32, per_depth: &mut Vec<usize>) {
     if per_depth.len() <= depth {
         per_depth.resize(depth + 1, 0);
     }
-    per_depth[depth] = per_depth[depth].max(ordered.len().min(node::NODE_WIDTH));
+    per_depth[depth] =
+        per_depth[depth].max(ordered.len().min(node::NODE_WIDTH).next_power_of_two());
 
     let mut start = 0;
     while start < ordered.len() {

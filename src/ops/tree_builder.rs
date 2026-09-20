@@ -103,19 +103,19 @@ impl<K, V> BuildScratch<K, V> {
     ///
     /// Such a node names at most one fragment position per entry and at most
     /// one per bitmap position, so `min(entries, NODE_WIDTH)` bounds its
-    /// inline entries and its children alike. Growing a buffer only when it
-    /// holds less than that, and then to exactly that, leaves each depth
-    /// holding what the widest node built there needed: a build that stops
-    /// at two entries per node never reserves for thirty-two, and one that
-    /// does reach thirty-two grows to it a handful of times over the whole
-    /// pool's life.
+    /// inline entries and its children alike. Rounded up to a power of two,
+    /// that bound takes one of the six sizes up to the node width, so a
+    /// buffer reaches the width of the widest node its depth ever holds in
+    /// at most six steps rather than one per node that is wider than every
+    /// node before it — and a build that stops at two entries per node
+    /// still never reserves for thirty-two.
     fn reserve_level(&mut self, shift: u32, entries: usize) -> &mut LevelBuildScratch<K, V> {
         let level = self.level_mut(shift);
         debug_assert!(
             level.inline_entries.is_empty() && level.children.is_empty(),
             "a depth's buffers are empty when the node built there starts"
         );
-        let bound = entries.min(node::NODE_WIDTH);
+        let bound = entries.min(node::NODE_WIDTH).next_power_of_two();
         if level.inline_entries.capacity() < bound {
             level.inline_entries.reserve_exact(bound);
         }

@@ -107,10 +107,11 @@ impl<K, V> MergeScratch<K, V> {
     /// the ones its share of the batch lands on, which is every position the
     /// rebuilt node can hold an inline entry or a child at.
     ///
-    /// Growing a buffer only when it holds less than that, and then to
-    /// exactly that, leaves each depth holding what the widest node rebuilt
-    /// there needed: a merge that touches two positions per node never
-    /// reserves for thirty-two.
+    /// Rounded up to a power of two, that bound takes one of the six sizes
+    /// up to the node width, so a buffer reaches the width of the widest
+    /// node its depth ever holds in at most six steps rather than one per
+    /// node that is wider than every node before it — and a merge that
+    /// touches two positions per node still never reserves for thirty-two.
     fn reserve_level(&mut self, shift: u32, positions: usize) {
         let level = self.level_mut(shift);
         debug_assert!(
@@ -120,6 +121,7 @@ impl<K, V> MergeScratch<K, V> {
             "a depth's buffers are empty when the node rebuilt there starts"
         );
         debug_assert!(positions <= node::NODE_WIDTH);
+        let positions = positions.next_power_of_two();
         if level.inline_entries.capacity() < positions {
             level.inline_entries.reserve_exact(positions);
         }
