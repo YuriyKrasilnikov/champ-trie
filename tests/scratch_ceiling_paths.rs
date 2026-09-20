@@ -211,38 +211,65 @@ fn extend_rebuild_whole_map_settles_the_ceiling_before_the_retired_store_drops()
     assert!(map.get(&1_u64).is_some());
 }
 
+/// A value wide enough that the depths one build fills reserve more than
+/// the default ceiling between them, so a build that leaves its pools warm
+/// is over the ceiling and a build that settles them is not. Pools sized
+/// for the work alone cross it only on values this wide.
+type WideValue = [u64; 4096];
+
+/// Keys enough for the build to fill two depths with nodes of the full
+/// thirty-two fragment positions an inner node names.
+const WIDE_KEYS: u64 = 1_024;
+
+#[expect(
+    clippy::large_stack_arrays,
+    reason = "the value is deliberately wide enough for one build's pools to cross the ceiling"
+)]
+fn wide_pairs() -> impl Iterator<Item = (u64, WideValue)> {
+    (0..WIDE_KEYS).map(|index| (index.wrapping_mul(0x9E37_79B9_7F4A_7C15), [0_u64; 4096]))
+}
+
+/// Bytes those two depths hold once reserved, counting only the values in
+/// them: what the build leaves warm unless it settles the ceiling itself.
+const fn wide_build_reservation() -> usize {
+    const POSITIONS_PER_NODE: usize = 32;
+    2 * POSITIONS_PER_NODE * size_of::<WideValue>()
+}
+
+fn assert_settles_a_crossing_build(path: &str, ceiling: usize, left_warm: usize) {
+    assert!(
+        wide_build_reservation() > ceiling,
+        "this build must reserve more than the {ceiling}-byte ceiling for \
+         the assertion below to mean anything, not {}",
+        wide_build_reservation()
+    );
+    assert!(
+        left_warm <= ceiling,
+        "{path} left {left_warm} bytes of scratch over the {ceiling} ceiling"
+    );
+}
+
 #[test]
 fn build_from_iter_settles_at_the_default_ceiling() {
-    let map: ChampMap<u64, [u8; 4096]> = ChampMap::build_from_iter([(1_u64, [0_u8; 4096])]);
+    let map: ChampMap<u64, WideValue> = ChampMap::build_from_iter(wide_pairs());
     let ceiling = map.memory_policy().retained_scratch_bytes;
-    assert!(
-        plan_scratch_bytes(&map) <= ceiling,
-        "build_from_iter left {} bytes of scratch over the {} ceiling",
-        plan_scratch_bytes(&map),
-        ceiling
-    );
+    assert_settles_a_crossing_build("build_from_iter", ceiling, plan_scratch_bytes(&map));
 }
 
 #[test]
 fn from_iterator_reaches_the_same_ceiling_as_build_from_iter() {
-    let map: ChampMap<u64, [u8; 4096]> = std::iter::once((1_u64, [0_u8; 4096])).collect();
+    let map: ChampMap<u64, WideValue> = wide_pairs().collect();
     let ceiling = map.memory_policy().retained_scratch_bytes;
-    assert!(
-        plan_scratch_bytes(&map) <= ceiling,
-        "FromIterator left {} bytes of scratch over the {} ceiling",
-        plan_scratch_bytes(&map),
-        ceiling
-    );
+    assert_settles_a_crossing_build("FromIterator", ceiling, plan_scratch_bytes(&map));
 }
 
 #[test]
 fn champ_map_sync_build_from_iter_reaches_the_same_ceiling() {
-    let map: ChampMapSync<u64, [u8; 4096]> = ChampMapSync::build_from_iter([(1_u64, [0_u8; 4096])]);
+    let map: ChampMapSync<u64, WideValue> = ChampMapSync::build_from_iter(wide_pairs());
     let ceiling = map.memory_policy().retained_scratch_bytes;
-    assert!(
-        plan_scratch_bytes(&map) <= ceiling,
-        "ChampMapSync::build_from_iter left {} bytes of scratch over the {} ceiling",
-        plan_scratch_bytes(&map),
-        ceiling
+    assert_settles_a_crossing_build(
+        "ChampMapSync::build_from_iter",
+        ceiling,
+        map.memory_report().scratch.plan_scratch_bytes(),
     );
 }
