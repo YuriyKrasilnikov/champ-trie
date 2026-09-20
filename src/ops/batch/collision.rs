@@ -26,6 +26,10 @@ use super::{BatchMergeOutcome, MergeCtx};
 /// Every scratch buffer this merge uses comes from `ctx`, on loan for the
 /// whole operation, so a full-hash collision never allocates its own working
 /// storage.
+///
+/// The node's old entries hold each key at most once too — every path that
+/// builds or extends a bucket leaves them that way — so a given key matches
+/// at most one old position.
 pub fn merge_collision<K, V, S>(
     store: &mut S,
     idx: Idx<Node<K, V>>,
