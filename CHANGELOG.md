@@ -162,11 +162,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starts from an empty map and the rebuild all order their prepared
   entries by route hash with the arrival position as the tiebreak, and
   collapse a repeated key onto its first position within that order.
-  Against 0.3.0 on one host, medians of seven over three interleaved
-  rounds: building a map from 1 000 000 `u64` pairs takes 0.28 to 0.31 s
-  against 0.49 to 0.58 s; extending a 500 000-entry map by 500 000 pairs
-  takes 0.22 to 0.26 s against 0.30 to 0.36 s; building 1 000 000 keys
-  that each arrive four times takes 0.75 to 0.82 s against 2.3 to
+  Against 0.3.0, medians of seven over three interleaved rounds across
+  hosts: building a map from 1 000 000 `u64` pairs takes 0.25 to 0.33 s
+  against 0.43 to 0.59 s; extending a 500 000-entry map by 500 000 pairs
+  takes 0.19 to 0.26 s against 0.27 to 0.36 s; building 1 000 000 keys
+  that each arrive four times takes 0.71 to 0.87 s against 2.3 to
   3.1 s.
 - A batch or single-key write plan checks that no two planned writes into
   the same arena name the same slot, using one bit per slot: a repeat is
@@ -188,8 +188,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   there only for the one node built or rebuilt at each depth, rounded up
   to a power of two: a `build_from_iter` of one entry with a 4 KiB value
   leaves 4 760 bytes of build scratch warm, 8 880 bytes of scratch in
-  all. A warmed, full-overlap 100 000-entry overwrite batch performs 3
-  allocation events against 57 on 0.3.0; measured on one host.
+  all. A warmed, full-overlap 100 000-entry overwrite batch performs 49
+  allocation events against 189 515 on 0.3.0; measured on one host.
   `ScratchCounts` gains `merge_scratch_bytes` and `build_scratch_bytes`.
 - `ScratchCounts` gains `dying_nodes`, `dying_entries`, `dying_children`,
   `claimed_nodes`, `claimed_entries`, and `claimed_children`: capacity and
