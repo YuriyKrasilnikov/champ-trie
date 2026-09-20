@@ -156,21 +156,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hashes are the pairs it is given and no others. A rebuild that adds
   nothing publishes the fingerprint the map already held — for a value
   mutated in place through a shared-mutability wrapper as well — and
-  completes over keys whose `Hash` would panic. It compares a live key
-  only against an incoming key that shares its route hash, and a rebuild
-  of a 96-entry map with five pairs, two of them overwriting live keys,
-  hashes five keys and five values and compares two keys.
+  completes over keys whose `Hash` would panic. User `Eq` runs only
+  where an incoming key can repeat a key already prepared.
 - One ordering serves both bulk paths: `build_from_iter`, the batch that
   starts from an empty map and the rebuild all order their prepared
   entries by route hash with the arrival position as the tiebreak, and
   collapse a repeated key onto its first position within that order.
-  Building a map from 1 000 000 `u64` pairs takes 0.33 s against 0.57 s
-  on 0.3.0, and extending a 500 000-entry map by 500 000 pairs 0.26 s
-  against 0.34 s; measured on one host, medians of interleaved runs. An
-  input that repeats every key four times pays for ordering its repeats
-  before collapsing them: a 65 536-entry duplicate-heavy build is 13 %
-  slower, against 21 % to 39 % faster for the same sizes without
-  repeats.
+  Against 0.3.0 on one host, medians of seven over three interleaved
+  rounds: building a map from 1 000 000 `u64` pairs takes 0.28 to 0.31 s
+  against 0.49 to 0.58 s; extending a 500 000-entry map by 500 000 pairs
+  takes 0.22 to 0.26 s against 0.30 to 0.36 s; building 1 000 000 keys
+  that each arrive four times takes 0.75 to 0.82 s against 2.3 to
+  3.1 s.
 - A batch or single-key write plan checks that no two planned writes into
   the same arena name the same slot, using one bit per slot: a repeat is
   rejected wherever it sits among interleaved writes, and every bit a
@@ -188,12 +185,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subtree, and both are governed by the same
   `MemoryPolicy::retained_scratch_bytes` ceiling as the plan's other
   scratch. Each pool reserves room at the depths its work reaches, and
-  there only for the one node built or rebuilt at each depth: a
-  `build_from_iter` of one entry with a 4 KiB value leaves under 5 KiB of
-  build scratch warm, where thirty-two slots at each of the thirteen
-  depths came to 1.7 MiB and were dropped by the default ceiling at the
-  end of every such call. A warmed, full-overlap 100 000-entry overwrite batch performs 3
-  allocation events against 57 before this change; measured on one host.
+  there only for the one node built or rebuilt at each depth, rounded up
+  to a power of two: a `build_from_iter` of one entry with a 4 KiB value
+  leaves 4 760 bytes of build scratch warm, 8 880 bytes of scratch in
+  all. A warmed, full-overlap 100 000-entry overwrite batch performs 3
+  allocation events against 57 on 0.3.0; measured on one host.
   `ScratchCounts` gains `merge_scratch_bytes` and `build_scratch_bytes`.
 - `ScratchCounts` gains `dying_nodes`, `dying_entries`, `dying_children`,
   `claimed_nodes`, `claimed_entries`, and `claimed_children`: capacity and

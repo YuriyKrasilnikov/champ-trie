@@ -379,10 +379,12 @@ maps always hash equally.
   warm regardless, since their size follows the arena rather than any one
   plan. Both per-depth pools reserve room only at the depths a call
   actually reaches, and there only for the one node built or rebuilt at
-  each, so what a small mutation leaves warm is measured in the entries it
-  touched rather than in the trie's full depth times a node's full width. A 1 000 000-key batch overwrite under the default policy leaves
-  that scratch at zero and the map's live bytes unchanged from before the
-  batch; construct a map with `ChampMap::with_policy` or call
+  each, rounded up to a power of two, so what a small mutation leaves
+  warm is measured in the entries it touched rather than in the trie's
+  full depth times a node's full width. A 1 000 000-key batch overwrite
+  under the default policy leaves that scratch at zero and the map's live
+  bytes unchanged from before the batch; construct a map with
+  `ChampMap::with_policy` or call
   `set_memory_policy` to raise the ceiling for a workload of consistently
   large batches, or lower it — `retained_scratch_bytes = 0` frees the
   scratch after every call — for a workload that mixes one large batch with
