@@ -53,6 +53,10 @@ name = "batch_reserve_allocation"
 harness = false
 
 [[test]]
+name = "bitmap_growth_allocation"
+harness = false
+
+[[test]]
 name = "repeated_disjoint_batch_allocation"
 harness = false
 

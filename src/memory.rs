@@ -157,11 +157,10 @@ impl ScratchCounts {
     }
 
     /// Bytes reserved by the three per-arena distinctness bitmaps: one bit
-    /// per slot up to the highest slot a plan has ever named there, its own
-    /// word capacity exactly that many words, or four if that comes to
-    /// fewer, so at most the larger of `⌈reserved / 8⌉` bytes and 32 bytes
-    /// per arena, where `reserved` is that arena's reserved slot count.
-    /// Their size follows the arena, not any one plan, so
+    /// per slot in an arena's reserved capacity. An active bitmap requests
+    /// eight times the larger of `⌈reserved / 64⌉` words and four words.
+    /// Its reported capacity is the allocator's actual capacity, which can
+    /// exceed that request. Their size follows the arena, not any one plan, so
     /// `MemoryPolicy::retained_scratch_bytes` does not bound this sum.
     #[must_use]
     pub const fn distinctness_bitmap_bytes(self) -> usize {
@@ -244,7 +243,7 @@ pub struct MemoryReport {
     pub slot_bytes: ArenaCounts,
     /// Records kept for checkpoint handles.
     pub checkpoints: CheckpointCounts,
-    /// Capacity of the map's scratch buffers: the plan-proportional ones
+    /// Actual capacity of the map's scratch buffers: the plan-proportional ones
     /// the memory policy governs and the per-arena distinctness bitmaps it
     /// does not; see [`ScratchCounts`].
     pub scratch: ScratchCounts,

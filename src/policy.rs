@@ -23,9 +23,11 @@ pub struct MemoryPolicy {
     /// still drop before that destructor panic resumes. The three per-arena
     /// distinctness bitmaps are not governed
     /// by this ceiling: their size follows the arena's own reserved slots —
-    /// one bit per slot, at most the larger of `⌈reserved / 8⌉` bytes and
-    /// 32 bytes each — not any one plan, so they stay warm regardless of
-    /// how this field is set.
+    /// one bit per slot. Their minimum reservation target is eight times
+    /// the larger of `⌈reserved / 64⌉` words and four words. The allocator
+    /// may retain more capacity than that request, which `MemoryReport`
+    /// reports exactly. They are not tied to any one plan, so they stay
+    /// warm regardless of how this field is set.
     pub retained_scratch_bytes: usize,
     /// Ceiling, in bytes, on each arena's own dead-block and reuse
     /// bookkeeping — the dead deque, the deferred deque, the free lists,

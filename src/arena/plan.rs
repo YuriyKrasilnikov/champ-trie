@@ -37,6 +37,8 @@ fn width_map_capacity<T>(map: &BTreeMap<usize, Vec<T>>) -> usize {
 #[derive(Default)]
 pub(super) struct SlotBits {
     words: Vec<u64>,
+    #[cfg(test)]
+    last_reserve_exact_request: Option<usize>,
 }
 
 /// Bits held by one word of a [`SlotBits`].
@@ -47,9 +49,19 @@ const BITS_PER_WORD: usize = 64;
 /// already reserve more than the bits in use call for.
 const MIN_WORDS: usize = 4;
 
+/// The minimum word request for an active bitmap whose arena has this
+/// reserved slot capacity. The allocator may return more words.
+fn reservation_words(arena_capacity: usize) -> usize {
+    arena_capacity.div_ceil(BITS_PER_WORD).max(MIN_WORDS)
+}
+
 impl SlotBits {
     pub(super) const fn new() -> Self {
-        Self { words: Vec::new() }
+        Self {
+            words: Vec::new(),
+            #[cfg(test)]
+            last_reserve_exact_request: None,
+        }
     }
 
     /// Words reserved by the backing storage.
@@ -64,25 +76,35 @@ impl SlotBits {
         self.words.len()
     }
 
-    /// Reserves exactly enough capacity to name any slot below
-    /// `arena_len` without a further reallocation, or the `MIN_WORDS`
+    /// The most recent logical request passed to `Vec::reserve_exact`.
+    #[cfg(test)]
+    pub(super) const fn last_reserve_exact_request(&self) -> Option<usize> {
+        self.last_reserve_exact_request
+    }
+
+    /// Requests enough capacity to name any slot below
+    /// `arena_capacity` without a further reallocation, or the `MIN_WORDS`
     /// floor if that comes to fewer. Called once per plan, before its own
     /// distinctness scan below names anything: a plan naming many slots a
     /// prior one never reached then costs this one reservation instead of
     /// one for every word [`set`](Self::set)'s own bit-setting loop
-    /// crosses into as it goes, the difference between the word count
-    /// this converges to depending only on the highest slot ever named,
-    /// and the count of separate reservations it took to get there.
-    pub(super) fn reserve_for(&mut self, arena_len: usize) {
-        let target = arena_len.div_ceil(BITS_PER_WORD).max(MIN_WORDS);
+    /// crosses into as it goes. The request follows observed arena capacity
+    /// growth, so it does not grow one word at a time across small plans.
+    pub(super) fn reserve_for(&mut self, arena_capacity: usize) {
+        let target = reservation_words(arena_capacity);
         if target > self.words.capacity() {
-            self.words.reserve_exact(target - self.words.len());
+            let additional = target - self.words.len();
+            #[cfg(test)]
+            {
+                self.last_reserve_exact_request = Some(additional);
+            }
+            self.words.reserve_exact(additional);
         }
     }
 
     /// Sets the bit for `slot`, growing the backing storage if `slot`
     /// falls past it — [`reserve_for`](Self::reserve_for) already covers
-    /// every slot an arena's current length allows, so this only ever
+    /// every slot an arena's current reserved capacity allows, so this only ever
     /// reallocates for a slot named past that, which never happens through
     /// [`assert_distinct`] — and reports whether the bit was already set.
     fn set(&mut self, slot: usize) -> bool {
@@ -203,7 +225,7 @@ impl<K, V> ChampArena<K, V> {
         }
 
         if !self.entry_targets.is_empty() {
-            self.entry_target_bits.reserve_for(self.entries.len());
+            self.entry_target_bits.reserve_for(self.entries.capacity());
         }
         let entry_targets = &self.entry_targets;
         assert_distinct(
@@ -217,7 +239,7 @@ impl<K, V> ChampArena<K, V> {
         let node_patches = &self.node_patches;
         let fingerprint_len = fingerprint_patches.len();
         if fingerprint_len + node_patches.len() > 0 {
-            self.node_patch_bits.reserve_for(self.nodes.len());
+            self.node_patch_bits.reserve_for(self.nodes.capacity());
         }
         assert_distinct(
             &mut self.node_patch_bits,
@@ -233,7 +255,7 @@ impl<K, V> ChampArena<K, V> {
         );
 
         if !self.child_patches.is_empty() {
-            self.child_patch_bits.reserve_for(self.children.len());
+            self.child_patch_bits.reserve_for(self.children.capacity());
         }
         let child_patches = &self.child_patches;
         assert_distinct(
@@ -422,5 +444,29 @@ impl<K, V> ChampArena<K, V> {
             self.merge_scratch = None;
             self.build_scratch = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_bits_tests {
+    use super::{MIN_WORDS, SlotBits, reservation_words};
+
+    #[test]
+    fn reservation_request_rounds_reserved_slots_to_words() {
+        assert_eq!(reservation_words(0), MIN_WORDS);
+        assert_eq!(reservation_words(256), MIN_WORDS);
+        assert_eq!(reservation_words(257), 5);
+        let mut bits = SlotBits::new();
+        bits.reserve_for(257);
+        assert_eq!(bits.last_reserve_exact_request(), Some(5));
+        assert!(bits.capacity() >= 5);
+        assert_eq!(bits.len(), 0);
+        let retained_capacity = bits.capacity();
+        bits.words.resize(4, 0);
+        bits.reserve_for((retained_capacity + 1) * 64);
+        assert_eq!(
+            bits.last_reserve_exact_request(),
+            Some(retained_capacity + 1 - bits.len())
+        );
     }
 }
