@@ -212,8 +212,12 @@ impl<K: Hash + Eq + Clone, V: Hash + Clone> ChampMap<K, V> {
     /// the key was not present.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.store.assert_usable();
-        self.store.reserve_plan(1);
+        // A map with no root holds no key to remove, and this returns
+        // without reserving anything, so there is nothing for the end of
+        // the call to settle against the retention ceiling — the one thing
+        // the return below would skip.
         let root = self.root?;
+        self.store.reserve_plan(1);
         self.store.tracer_mut().hash_key();
         let route_hash = adhash::route_hash(key);
         self.store.begin_operation();

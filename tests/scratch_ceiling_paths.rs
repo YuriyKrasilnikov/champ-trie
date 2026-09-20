@@ -15,6 +15,108 @@ fn plan_scratch_bytes<K, V>(map: &ChampMap<K, V>) -> usize {
     map.memory_report().scratch.plan_scratch_bytes()
 }
 
+const fn zero_ceiling_map() -> ChampMap<u64, u64> {
+    ChampMap::with_policy(MemoryPolicy::new().with_retained_scratch_bytes(0))
+}
+
+/// A ceiling of zero bytes frees the plan-proportional scratch after every
+/// call, so every public mutating path — each one that returns early
+/// included — must leave nothing behind.
+#[test]
+fn every_public_mutating_path_settles_at_the_zero_ceiling() {
+    let mut left_behind: Vec<String> = Vec::new();
+    let mut record = |path: &str, bytes: usize| {
+        if bytes != 0 {
+            left_behind.push(format!("{path} left {bytes} bytes"));
+        }
+    };
+
+    let mut single = zero_ceiling_map();
+    single.insert(1, 10);
+    record("insert of a new key", plan_scratch_bytes(&single));
+    single.insert(1, 11);
+    record("insert over a key it holds", plan_scratch_bytes(&single));
+    single.remove(&1);
+    record("remove of a key it holds", plan_scratch_bytes(&single));
+    single.remove(&99);
+    record(
+        "remove of a key it does not hold",
+        plan_scratch_bytes(&single),
+    );
+
+    let mut empty = zero_ceiling_map();
+    empty.remove(&1);
+    record(
+        "remove from a map that holds nothing",
+        plan_scratch_bytes(&empty),
+    );
+
+    let mut batched = zero_ceiling_map();
+    batched.batch_extend((0..64_u64).map(|key| (key, key)));
+    record(
+        "batch_extend into an empty map",
+        plan_scratch_bytes(&batched),
+    );
+    batched.batch_extend((0..64_u64).map(|key| (key, key + 1)));
+    record(
+        "batch_extend into a populated map",
+        plan_scratch_bytes(&batched),
+    );
+    batched.batch_extend(std::iter::empty());
+    record(
+        "batch_extend of an empty iterator",
+        plan_scratch_bytes(&batched),
+    );
+
+    let mut extended = zero_ceiling_map();
+    extended.extend((0..64_u64).map(|key| (key, key)));
+    record("Extend", plan_scratch_bytes(&extended));
+
+    let mut rebuilt = zero_ceiling_map();
+    rebuilt.extend_rebuild_whole_map((0..64_u64).map(|key| (key, key)));
+    record(
+        "extend_rebuild_whole_map with pairs",
+        plan_scratch_bytes(&rebuilt),
+    );
+    rebuilt.extend_rebuild_whole_map(std::iter::empty());
+    record(
+        "extend_rebuild_whole_map with no pairs",
+        plan_scratch_bytes(&rebuilt),
+    );
+
+    let mut rolled = zero_ceiling_map();
+    rolled.batch_extend((0..64_u64).map(|key| (key, key)));
+    let checkpoint = rolled.checkpoint();
+    rolled.batch_extend((64..128_u64).map(|key| (key, key)));
+    rolled.rollback(checkpoint);
+    record("rollback", plan_scratch_bytes(&rolled));
+
+    let mut tried = zero_ceiling_map();
+    tried.batch_extend((0..64_u64).map(|key| (key, key)));
+    let checkpoint = tried.checkpoint();
+    tried.insert(100, 100);
+    let restored = tried.try_rollback(checkpoint);
+    assert!(restored.is_ok());
+    record("try_rollback", plan_scratch_bytes(&tried));
+
+    // A map an iterator builds takes the default ceiling, which can only be
+    // lowered afterwards; the next mutation on it settles what the build
+    // left warm.
+    let mut built: ChampMap<u64, u64> =
+        ChampMap::build_from_iter((0..64_u64).map(|key| (key, key)));
+    built.set_memory_policy(MemoryPolicy::new().with_retained_scratch_bytes(0));
+    built.insert(1_000, 1);
+    record(
+        "insert at a lowered ceiling after build_from_iter",
+        plan_scratch_bytes(&built),
+    );
+
+    assert!(
+        left_behind.is_empty(),
+        "paths that left scratch over a zero ceiling: {left_behind:#?}"
+    );
+}
+
 /// A value whose drop panics once while armed, then disarms itself, so a
 /// caller can inject exactly one destructor panic into a call without a
 /// second panicking destructor aborting the process while the first
