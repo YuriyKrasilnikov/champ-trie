@@ -351,6 +351,32 @@ mod with_test_counters {
         assert_eq!(five_pairs.get(&1_000), Some(&1));
     }
 
+    /// Every key of this map shares one route hash, so preparation gathers
+    /// all of them into a single run and a rebuild that compared live keys
+    /// with each other would pay one comparison per pair of them. It
+    /// compares a live key only against an incoming key that shares its
+    /// route hash: none at all for an incoming key of another hash, and one
+    /// per key the bucket already holds, up to the one it repeats, for an
+    /// incoming key inside the bucket.
+    #[test]
+    fn a_rebuild_compares_no_two_live_keys_with_each_other() {
+        let bucket = full_collision_entries(64);
+        let mut map = ChampMap::build_from_iter(bucket);
+        assert_eq!(map.len(), 64);
+
+        map.tracer_mut().reset();
+        map.extend_rebuild_whole_map([(ControlledHashKey::new(1, 0x0BAD_0BAD), 1_u32)]);
+        assert_eq!(map.tracer().compare_key, 0);
+        assert_eq!(map.tracer().hash_key, 1);
+        assert_eq!(map.len(), 65);
+
+        map.tracer_mut().reset();
+        map.extend_rebuild_whole_map([(ControlledHashKey::new(7, 0xC011_1510), 700_u32)]);
+        assert_eq!(map.tracer().compare_key, 8);
+        assert_eq!(map.len(), 65);
+        assert_eq!(map.get(&ControlledHashKey::new(7, 0xC011_1510)), Some(&700));
+    }
+
     #[test]
     fn pristine_empty_noop_records_no_rebuild_trace() {
         let mut map = ChampMap::<u32, u32>::new();
