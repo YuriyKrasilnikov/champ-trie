@@ -1,0 +1,29 @@
+name: Change request
+description: Describe the need and observable result.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: Need and current behavior
+      description: Who or what is affected? For a bug, include conditions and actual behavior. For research, state the question and evidence gap.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome and scope
+      description: State expected behavior, material constraints, and research boundaries where applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: criteria
+    attributes:
+      label: Acceptance criteria
+      description: State conditions and observable results; for research identify the observation that distinguishes explanations and its limits.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Relationships and open questions
+      description: Identify prerequisites, affected work, unblock conditions and unresolved decisions. Use available native metadata where known; leave unknown values unset.
